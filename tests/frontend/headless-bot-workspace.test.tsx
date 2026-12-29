@@ -551,6 +551,30 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('API review · Agent · Needs attention')
   })
 
+  it('opens native approval details in place and isolates decisions by request', async () => {
+    const row = { id: 'task', task: 'Review', source: 'agent', sessionId: 'coding:first', generation: 1,
+      agent: 'codex', status: 'running', canContinue: false, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z',
+      approvalId: 'first', approval: { projectId: 'project-a', action: 'Run command', resource: 'npm test', risk: 'Runs code' },
+    } satisfies BotRecoveryResult
+    let notify: (() => void) | undefined
+    const decideProjectApproval = vi.fn()
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [{ ...row }], decideProjectApproval,
+      onBotResultsChanged: (listener: () => void) => { notify = listener; return () => {} } })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    expect(openOriginal).not.toHaveBeenCalled()
+    expect(decideProjectApproval).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('npm test')
+    const approve = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Approve once')!
+    await act(async () => approve().click())
+    expect(decideProjectApproval).toHaveBeenCalledWith('project-a', 'first', 'approve')
+    expect(approve().disabled).toBe(true)
+    row.approvalId = 'second'
+    await act(async () => notify?.())
+    expect(container.textContent).not.toContain('Submitted')
+    expect(approve().disabled).toBe(false)
+  })
+
   it('opens the original Bot session without submitting an approval or changing the draft', async () => {
     const row = { id: 'job:first', task: 'Review', source: 'bot', sessionId: 'coding:first', generation: 1,
       agent: 'codex', status: 'idle', canContinue: true, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult

@@ -81,6 +81,10 @@ const fakeServer = [
   "    }",
   "  } else if (frame.id === 'approval-1') {",
   "    if (frame.result?.decision !== 'decline') process.exit(13)",
+  "    if (prompt === 'approve' || prompt === 'reject') {",
+  "      send({ method: 'serverRequest/resolved', params: { threadId, requestId: frame.id } })",
+  "      send({ id: frame.id, method: 'item/commandExecution/requestApproval', params: { command: 'echo test', threadId, turnId: 'turn-1' } })",
+  "    }",
   "    send({ method: 'error', params: { threadId, turnId: 'turn-1', willRetry: true, error: { message: 'Reconnecting... 2/5' } } })",
   "    send({ method: 'item/agentMessage/delta', params: { delta: 'hello ', itemId: 'i', threadId, turnId: 'turn-1' } })",
   "    send({ method: 'item/agentMessage/delta', params: { delta: 'world', itemId: 'i', threadId, turnId: 'turn-1' } })",
@@ -122,7 +126,7 @@ afterEach(async () => {
   }
 })
 
-async function fixture(): Promise<{ cwd: string; executable: string }> {
+async function fixture(projectApproval = false): Promise<{ cwd: string; executable: string }> {
   const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-adapter-'))
   fixtureDirectories.push(cwd)
   const script = fakeServer
@@ -132,7 +136,13 @@ async function fixture(): Promise<{ cwd: string; executable: string }> {
     .replaceAll("'model:' + frame.params.model + '" + String.fromCharCode(10) + "'", "'model:' + frame.params.model + String.fromCharCode(10)")
     .replaceAll("'thread/resume" + String.fromCharCode(10) + "'", "'thread/resume' + String.fromCharCode(10)")
     .replaceAll("'turn/start" + String.fromCharCode(10) + "'", "'turn/start' + String.fromCharCode(10)")
-  await writeFile(join(cwd, 'app-server'), script, 'utf8')
+  const server = projectApproval ? script
+    .replaceAll("approvalPolicy !== 'never'", "approvalPolicy !== 'on-request'")
+    .replaceAll("sandbox !== 'danger-full-access'", "sandbox !== 'workspace-write'")
+    .replace("policy.type !== 'dangerFullAccess'", "policy.type !== 'workspaceWrite'")
+    .replace("itemId: 'tool', startedAtMs", "command: 'echo test', itemId: 'tool', startedAtMs")
+    .replace("decision !== 'decline'", "decision !== (prompt === 'approve' ? 'accept' : 'decline')") : script
+  await writeFile(join(cwd, 'app-server'), server, 'utf8')
   return { cwd, executable: process.execPath }
 }
 
@@ -180,6 +190,20 @@ describe('Codex app-server adapter', () => {
     expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world', finalText: 'hello world' })
     expect(deltas).toEqual(['hello ', 'world'])
     expect(progress).toEqual(['connecting', 'waiting', 'reconnecting'])
+  })
+
+  it.each(['approve', 'reject'])('routes a project command only once even after native replay (%s)', async (prompt) => {
+    const { cwd, executable } = await fixture(true)
+    const resources: string[] = []
+    await expect(runCodex({
+      cwd, executable, prompt, signal: new AbortController().signal, onDelta: () => undefined,
+      onApproval: request => {
+        resources.push(request.resource)
+        queueMicrotask(() => request.respond(prompt === 'approve'))
+        return () => {}
+      },
+    })).resolves.toMatchObject({ text: 'hello world' })
+    expect(resources).toEqual([JSON.stringify([cwd, 'echo test'])])
   })
 
   it('sends image inputs through the native app-server protocol', async () => {

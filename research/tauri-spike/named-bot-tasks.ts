@@ -20,6 +20,7 @@ export function isContinuationId(value: unknown): value is string {
 }
 
 export interface NamedBotTaskSummary {
+  codexReasoningEffort?: string
   replayed?: boolean
   task: string
   agent: NamedBotTaskAgent
@@ -92,6 +93,8 @@ interface RecoveryOptions {
 }
 
 export interface NamedBotTaskRun {
+  projectReceipt?: { owner: string; task: string; generation: number }
+  codexReasoningEffort?: string
   nativeCommand?: string
   recoveryId?: string
   agent: NamedBotTaskAgent
@@ -110,6 +113,7 @@ export type NamedBotTaskRunner = (turn: NamedBotTaskRun) => Promise<NamedBotTask
 export type NamedBotWorkspaceResolver = (cwd: string, projectId?: string) => Promise<NamedBotWorkspaceIdentity>
 
 export interface StartNamedBotTaskInput {
+  codexReasoningEffort?: string
   admissionSignal?: AbortSignal
   task: string
   agent: NamedBotTaskAgent
@@ -264,6 +268,7 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
   return {
     ownerId: value.ownerId, task: value.task, agent: value.agent, cwd: value.cwd,
     projectId: value.projectId, model: value.model, resume: value.resume,
+    codexReasoningEffort: typeof value.codexReasoningEffort === 'string' ? value.codexReasoningEffort : undefined,
     dispatchId: value.dispatchId, dispatchHash: value.dispatchHash, replaces: value.replaces,
     unconfirmed: value.status === 'running' || value.unconfirmed === true ? true : undefined,
     status: value.status === 'running' ? 'failed' : value.status,
@@ -617,6 +622,7 @@ export class NamedBotTaskService {
     const now = new Date().toISOString()
     const task: StoredNamedBotTask = {
       ownerId, task: input.task, agent: input.agent, cwd, projectId, model: input.model,
+      codexReasoningEffort: input.codexReasoningEffort,
       ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
       ...(input.dispatchHash ? { dispatchHash: input.dispatchHash } : {}),
       ...(input.replaces ? { replaces: input.replaces } : {}),
@@ -837,6 +843,10 @@ export class NamedBotTaskService {
         }
         admission.throwIfAborted()
         const result = await this.runners[task.agent]({
+          ...(task.ownerId.startsWith('project:') ? {
+            projectReceipt: { owner: task.ownerId, task: task.task, generation: task.generation },
+            codexReasoningEffort: task.codexReasoningEffort,
+          } : {}),
           agent: task.agent, cwd: task.cwd, projectId: task.projectId, model: task.model,
           prompt: command ? roundPrompt(command, round) : prompt,
           nativeCommand: operation,

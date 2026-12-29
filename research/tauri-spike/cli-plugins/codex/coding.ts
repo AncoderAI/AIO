@@ -296,6 +296,9 @@ class CodexRpcClient {
   private disposed = false
   private initialized = false
   private activeTurn?: CodingTurn
+  // Keep settled IDs until turn teardown so replay cannot reopen a decision.
+  private readonly approvalCleanup = new Map<number | string, (() => void) | undefined>()
+  private readonly earlyApprovals = new Map<number | string, RpcMessage>()
   private abortListener?: () => void
 
   constructor(private readonly child: ChildProcessWithoutNullStreams, maxStderrBytes: number) {
@@ -440,15 +443,15 @@ class CodexRpcClient {
             threadId: turn.nativeId,
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: 'never',
-            sandbox: 'danger-full-access',
+            approvalPolicy: turn.onApproval ? 'on-request' : 'never',
+            sandbox: turn.onApproval ? 'workspace-write' : 'danger-full-access',
             excludeTurns: true,
           }
         : {
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: 'never',
-            sandbox: 'danger-full-access',
+            approvalPolicy: turn.onApproval ? 'on-request' : 'never',
+            sandbox: turn.onApproval ? 'workspace-write' : 'danger-full-access',
             ephemeral: false,
           },
       REQUEST_TIMEOUT_MS,
@@ -502,8 +505,8 @@ class CodexRpcClient {
       model: turn.model,
       effort: turn.codexReasoningEffort,
       cwd: turn.cwd,
-      approvalPolicy: 'never',
-      sandboxPolicy: { type: 'dangerFullAccess' },
+      approvalPolicy: turn.onApproval ? 'on-request' : 'never',
+      sandboxPolicy: turn.onApproval ? { type: 'workspaceWrite' } : { type: 'dangerFullAccess' },
       input: [
         { type: 'text', text: turn.prompt, text_elements: [] },
         ...(turn.images ?? []).map((image) => ({
@@ -515,6 +518,11 @@ class CodexRpcClient {
     const turnId = readString(result, ['turn', 'id'])
     if (!turnId) throw new CodexAdapterError('protocol', 'Codex did not return a turn id')
     this.turnId = turnId
+    // The response and the first approval can arrive in the same stdout chunk.
+    for (const [id, request] of this.earlyApprovals) {
+      this.earlyApprovals.delete(id)
+      this.handleServerRequest(request)
+    }
     turn.onProgress?.('waiting')
     if (turn.signal.aborted) {
       throw new CodexAdapterError('aborted', 'Codex turn cancelled: ' + abortMessage(turn.signal))
@@ -551,6 +559,9 @@ class CodexRpcClient {
       if (this.abortListener) turn.signal.removeEventListener('abort', this.abortListener)
       this.abortListener = undefined
       this.activeTurn = undefined
+      for (const cleanup of this.approvalCleanup.values()) cleanup?.()
+      this.approvalCleanup.clear()
+      this.earlyApprovals.clear()
       this.turnId = undefined
       this.turnCompletion = undefined
     }
@@ -642,7 +653,7 @@ class CodexRpcClient {
 
   private handleMessage(message: RpcMessage): void {
     if (message.id !== undefined && message.method) {
-      this.denyServerRequest(message)
+      this.handleServerRequest(message)
       return
     }
     if (typeof message.id === 'number') {
@@ -659,6 +670,16 @@ class CodexRpcClient {
     }
     if (!message.method) return
     const params = message.params as Record<string, unknown> | undefined
+    if (message.method === 'serverRequest/resolved' && params?.threadId === this.threadId) {
+      const id = params?.requestId
+      if ((typeof id === 'number' || typeof id === 'string') &&
+        (this.earlyApprovals.has(id) || this.approvalCleanup.has(id))) {
+        this.earlyApprovals.delete(id)
+        this.approvalCleanup.get(id)?.()
+        this.approvalCleanup.set(id, undefined)
+      }
+      return
+    }
     if (message.method === 'model/rerouted' && params?.threadId === this.threadId) this.actualModel = undefined
     if (message.method === 'error') {
       if ((params?.threadId && params.threadId !== this.threadId)
@@ -797,9 +818,40 @@ class CodexRpcClient {
     }
   }
 
-  private denyServerRequest(message: RpcMessage): void {
+  private handleServerRequest(message: RpcMessage): void {
     const method = message.method ?? ''
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+      const turn = this.activeTurn
+      const id = message.id
+      const params = message.params as Record<string, unknown> | undefined
+      const command = method === 'item/commandExecution/requestApproval'
+      const resource = command ? params?.command : params?.grantRoot
+      if (id !== undefined && (this.approvalCleanup.has(id) || this.earlyApprovals.has(id))) return
+      if (turn?.onApproval && id !== undefined && !this.turnId && this.threadId &&
+        params?.threadId === this.threadId && params.turnId && !turn.signal.aborted && this.earlyApprovals.size < 32) {
+        this.earlyApprovals.set(id, message)
+        return
+      }
+      if (turn?.onApproval && id !== undefined && this.turnId && this.threadId &&
+        params?.turnId === this.turnId && params.threadId === this.threadId &&
+        typeof resource === 'string' && resource.trim() && resource.length <= 4096 &&
+        !params.additionalPermissions && !params.networkApprovalContext && !turn.signal.aborted) {
+        const valid = () => this.activeTurn === turn && this.turnId === params.turnId &&
+          !turn.signal.aborted && this.child.stdin.writable && !!this.approvalCleanup.get(id)
+        const cleanup = turn.onApproval({
+          action: command ? 'Run command' : 'Allow file changes',
+          resource: command ? JSON.stringify([params.cwd ?? turn.cwd, resource]) : resource,
+          risk: command ? 'May execute code and change files' : 'May overwrite files in the requested directory',
+          valid,
+          respond: accept => {
+            if (!valid()) throw new Error('Native approval expired')
+            this.approvalCleanup.set(id, undefined)
+            this.write({ id, result: { decision: accept ? 'accept' : 'decline' } })
+          },
+        })
+        this.approvalCleanup.set(id, cleanup)
+        return
+      }
       this.write({ id: message.id, result: { decision: 'decline' } })
     } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
       this.write({ id: message.id, result: { decision: { denied: { rejection: 'AIO does not grant additional sandbox permissions' } } } })

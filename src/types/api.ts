@@ -1066,6 +1066,7 @@ export interface BotRecoveryResult {
   accepted?: true
   /** Native approval request when the executor exposes one. */
   approvalId?: string
+  approval?: { projectId: string; action: string; resource: string; risk: string }
 }
 
 export interface FeishuState {
@@ -1383,6 +1384,8 @@ export interface PrimeWorkApi {
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>
+    decideProjectApproval?(projectId: string, id: string, decision: 'approve' | 'reject'): Promise<unknown>
+    projectBotDefaults?(projectId: string): Promise<{ agent?: HeadlessProvider; model?: string; reasoningEffort?: string }>
     onBotResultsChanged?(listener: () => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>

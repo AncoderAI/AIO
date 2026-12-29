@@ -188,6 +188,12 @@ function domainApi(domain: DesktopDomain): object {
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'headless' && property === 'decideProjectApproval') {
+        return (...args: unknown[]) => request('headless:decide-project-approval', args)
+      }
+      if (domain === 'headless' && property === 'projectBotDefaults') {
+        return (...args: unknown[]) => request('headless:project-bot-defaults', args)
+      }
       if (domain === 'headless' && property === 'listBotResults') {
         return async (projectId: string, cwd: string, conversationId: string) => {
           const key = JSON.stringify([projectId, cwd, conversationId])

@@ -24,12 +24,19 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
+// <define:AIO_PROJECT_TOOLS>
+var init_define_AIO_PROJECT_TOOLS = __esm({
+  "<define:AIO_PROJECT_TOOLS>"() {
+  }
+});
+
 // electron/main/validation.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var init_validation = __esm({
   "electron/main/validation.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
@@ -99,6 +106,7 @@ function claudeFeatures(operation) {
 }
 var init_command = __esm({
   "research/tauri-spike/cli-plugins/claude/command.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
@@ -110,6 +118,7 @@ function appendDiagnosticTail(previous, chunk, limit) {
 }
 var init_diagnostic_tail = __esm({
   "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
@@ -179,6 +188,7 @@ function createAdmissionQueue(options) {
 }
 var init_async = __esm({
   "electron/main/lib/async.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
@@ -202,6 +212,7 @@ function safeChildEnvironment(extra = {}, options = {}) {
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
   "electron/main/process-utils.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
     PROCESS_QUEUE_LIMIT = 64;
@@ -229,6 +240,7 @@ function fileToolDetails(name, args) {
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
   "src/lib/coding-activities.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
@@ -253,6 +265,7 @@ function splitTerminalContextBlock(text) {
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
   "src/lib/terminal-context.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
     LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
@@ -293,6 +306,7 @@ function summarizeCodingTask(value) {
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
   "src/lib/coding-task-summary.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
@@ -569,6 +583,7 @@ async function runClaudeCommand(turn, command, decorate) {
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
   "research/tauri-spike/cli-plugins/claude/coding.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     init_command();
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
@@ -1018,6 +1033,7 @@ function systemProxyEnvironment(options = {}) {
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
   "research/tauri-spike/system-proxy.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
@@ -1332,6 +1348,7 @@ async function killWindowsTree(pid) {
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
   "research/tauri-spike/cli-plugins/codex/coding.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
     import_node_path4 = require("node:path");
@@ -1395,6 +1412,9 @@ var init_coding2 = __esm({
       disposed = false;
       initialized = false;
       activeTurn;
+      // Keep settled IDs until turn teardown so replay cannot reopen a decision.
+      approvalCleanup = /* @__PURE__ */ new Map();
+      earlyApprovals = /* @__PURE__ */ new Map();
       abortListener;
       get pid() {
         return this.child.pid;
@@ -1502,14 +1522,14 @@ var init_coding2 = __esm({
             threadId: turn.nativeId,
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: "never",
-            sandbox: "danger-full-access",
+            approvalPolicy: turn.onApproval ? "on-request" : "never",
+            sandbox: turn.onApproval ? "workspace-write" : "danger-full-access",
             excludeTurns: true
           } : {
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: "never",
-            sandbox: "danger-full-access",
+            approvalPolicy: turn.onApproval ? "on-request" : "never",
+            sandbox: turn.onApproval ? "workspace-write" : "danger-full-access",
             ephemeral: false
           },
           REQUEST_TIMEOUT_MS
@@ -1561,8 +1581,8 @@ var init_coding2 = __esm({
             model: turn.model,
             effort: turn.codexReasoningEffort,
             cwd: turn.cwd,
-            approvalPolicy: "never",
-            sandboxPolicy: { type: "dangerFullAccess" },
+            approvalPolicy: turn.onApproval ? "on-request" : "never",
+            sandboxPolicy: turn.onApproval ? { type: "workspaceWrite" } : { type: "dangerFullAccess" },
             input: [
               { type: "text", text: turn.prompt, text_elements: [] },
               ...(turn.images ?? []).map((image) => ({
@@ -1574,6 +1594,10 @@ var init_coding2 = __esm({
           const turnId = readString(result, ["turn", "id"]);
           if (!turnId) throw new CodexAdapterError("protocol", "Codex did not return a turn id");
           this.turnId = turnId;
+          for (const [id, request2] of this.earlyApprovals) {
+            this.earlyApprovals.delete(id);
+            this.handleServerRequest(request2);
+          }
           turn.onProgress?.("waiting");
           if (turn.signal.aborted) {
             throw new CodexAdapterError("aborted", "Codex turn cancelled: " + abortMessage(turn.signal));
@@ -1610,6 +1634,9 @@ var init_coding2 = __esm({
           if (this.abortListener) turn.signal.removeEventListener("abort", this.abortListener);
           this.abortListener = void 0;
           this.activeTurn = void 0;
+          for (const cleanup of this.approvalCleanup.values()) cleanup?.();
+          this.approvalCleanup.clear();
+          this.earlyApprovals.clear();
           this.turnId = void 0;
           this.turnCompletion = void 0;
         }
@@ -1701,7 +1728,7 @@ var init_coding2 = __esm({
       }
       handleMessage(message) {
         if (message.id !== void 0 && message.method) {
-          this.denyServerRequest(message);
+          this.handleServerRequest(message);
           return;
         }
         if (typeof message.id === "number") {
@@ -1718,6 +1745,15 @@ var init_coding2 = __esm({
         }
         if (!message.method) return;
         const params = message.params;
+        if (message.method === "serverRequest/resolved" && params?.threadId === this.threadId) {
+          const id = params?.requestId;
+          if ((typeof id === "number" || typeof id === "string") && (this.earlyApprovals.has(id) || this.approvalCleanup.has(id))) {
+            this.earlyApprovals.delete(id);
+            this.approvalCleanup.get(id)?.();
+            this.approvalCleanup.set(id, void 0);
+          }
+          return;
+        }
         if (message.method === "model/rerouted" && params?.threadId === this.threadId) this.actualModel = void 0;
         if (message.method === "error") {
           if (params?.threadId && params.threadId !== this.threadId || this.turnId && params?.turnId && params.turnId !== this.turnId) return;
@@ -1862,9 +1898,35 @@ var init_coding2 = __esm({
           completion.resolve({ nativeId: this.threadId, text, finalText, ...this.actualModel ? { actualModel: this.actualModel } : {} });
         }
       }
-      denyServerRequest(message) {
+      handleServerRequest(message) {
         const method = message.method ?? "";
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+          const turn = this.activeTurn;
+          const id = message.id;
+          const params = message.params;
+          const command = method === "item/commandExecution/requestApproval";
+          const resource = command ? params?.command : params?.grantRoot;
+          if (id !== void 0 && (this.approvalCleanup.has(id) || this.earlyApprovals.has(id))) return;
+          if (turn?.onApproval && id !== void 0 && !this.turnId && this.threadId && params?.threadId === this.threadId && params.turnId && !turn.signal.aborted && this.earlyApprovals.size < 32) {
+            this.earlyApprovals.set(id, message);
+            return;
+          }
+          if (turn?.onApproval && id !== void 0 && this.turnId && this.threadId && params?.turnId === this.turnId && params.threadId === this.threadId && typeof resource === "string" && resource.trim() && resource.length <= 4096 && !params.additionalPermissions && !params.networkApprovalContext && !turn.signal.aborted) {
+            const valid = () => this.activeTurn === turn && this.turnId === params.turnId && !turn.signal.aborted && this.child.stdin.writable && !!this.approvalCleanup.get(id);
+            const cleanup = turn.onApproval({
+              action: command ? "Run command" : "Allow file changes",
+              resource: command ? JSON.stringify([params.cwd ?? turn.cwd, resource]) : resource,
+              risk: command ? "May execute code and change files" : "May overwrite files in the requested directory",
+              valid,
+              respond: (accept) => {
+                if (!valid()) throw new Error("Native approval expired");
+                this.approvalCleanup.set(id, void 0);
+                this.write({ id, result: { decision: accept ? "accept" : "decline" } });
+              }
+            });
+            this.approvalCleanup.set(id, cleanup);
+            return;
+          }
           this.write({ id: message.id, result: { decision: "decline" } });
         } else if (method === "execCommandApproval" || method === "applyPatchApproval") {
           this.write({ id: message.id, result: { decision: { denied: { rejection: "AIO does not grant additional sandbox permissions" } } } });
@@ -1914,17 +1976,24 @@ __export(bot_cli_exports, {
   runBotCli: () => runBotCli
 });
 module.exports = __toCommonJS(bot_cli_exports);
+init_define_AIO_PROJECT_TOOLS();
 var import_node_crypto3 = require("node:crypto");
 
 // research/tauri-spike/named-bot-tasks.ts
+init_define_AIO_PROJECT_TOOLS();
 init_validation();
 
+// research/tauri-spike/cli-plugins/adapters.ts
+init_define_AIO_PROJECT_TOOLS();
+
 // research/tauri-spike/cli-plugins/claude/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
 // research/tauri-spike/cli-plugins/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
 function bracketedSubmission(text, bracketedPasteMode) {
@@ -1958,6 +2027,7 @@ function codingCliExecutableCandidates(name, env, platform) {
 }
 
 // research/tauri-spike/cli-plugins/resource-limits.ts
+init_define_AIO_PROJECT_TOOLS();
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
@@ -2045,6 +2115,7 @@ var claudeAdapter = {
 };
 
 // research/tauri-spike/cli-plugins/codex/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
@@ -2115,6 +2186,7 @@ var codexAdapter = {
 };
 
 // research/tauri-spike/cli-plugins/omp/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
   native: {
@@ -2157,6 +2229,7 @@ var ompAdapter = {
 };
 
 // research/tauri-spike/cli-plugins/pi/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
@@ -2429,6 +2502,7 @@ function codingCliAdapter(value) {
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
 // research/tauri-spike/named-bot-workspace.ts
+init_define_AIO_PROJECT_TOOLS();
 init_process_utils();
 
 // research/tauri-spike/named-bot-tasks.ts
@@ -2443,6 +2517,7 @@ var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
 // research/tauri-spike/project-bot/commands.ts
+init_define_AIO_PROJECT_TOOLS();
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
   "project-overview",
@@ -2505,7 +2580,7 @@ Usage:
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-overview|project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--depends-on <json>] [--json]
-  aio-bot project-bot-manage|project-task-manage|project-control|project-accept --stdin [--json]
+  aio-bot project-bot-manage|project-task-manage|project-control|project-accept|project-tool --stdin [--json]
   aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot project-agent-list [--json]
@@ -2579,7 +2654,7 @@ function parseBotCliArgs(argv) {
       values.splice(index, 2);
     }
   }
-  if (command === "project-bot-manage" || command === "project-task-manage" || command === "project-control" || command === "project-accept") {
+  if (command === "project-bot-manage" || command === "project-task-manage" || command === "project-control" || command === "project-accept" || command === "project-tool") {
     if (values.length !== 1 || values[0] !== "--stdin") fail(`${command} requires --stdin`);
     return { command, json, args: { stdin: true } };
   }
@@ -2833,7 +2908,7 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
   if (parsed.command === "project-memory" && parsed.args.action === "history") {
     return requestMemoryHistory(baseUrl, token, parsed.args);
   }
-  if (parsed.command === "project-send" || parsed.command === "project-memory" || parsed.command === "project-bot-manage" || parsed.command === "project-task-manage" || parsed.command === "project-control" || parsed.command === "project-accept") {
+  if (parsed.command === "project-send" || parsed.command === "project-memory" || parsed.command === "project-bot-manage" || parsed.command === "project-task-manage" || parsed.command === "project-control" || parsed.command === "project-accept" || parsed.command === "project-tool") {
     return request(baseUrl, token, `/v1/${parsed.command}`, "POST", parsed.args, 0);
   }
   if (isProjectBotCommand(parsed.command)) {
@@ -3221,7 +3296,7 @@ async function runBotCli(argv, env, stdin = process.stdin) {
     }
     if (!value.trim()) fail(`No ${parsed.command === "report" ? "report summary" : "task text"} on stdin`);
     delete parsed.args.stdin;
-    if (parsed.command === "project-bot-manage" || parsed.command === "project-task-manage" || parsed.command === "project-control" || parsed.command === "project-accept") {
+    if (parsed.command === "project-bot-manage" || parsed.command === "project-task-manage" || parsed.command === "project-control" || parsed.command === "project-accept" || parsed.command === "project-tool") {
       const input = JSON.parse(value);
       if (!input || typeof input !== "object" || Array.isArray(input)) fail("Expected a management JSON object");
       parsed.args = input;

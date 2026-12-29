@@ -100,6 +100,8 @@ async function fixture() {
   ])
   const manageProjectBot = vi.fn(async () => ({ id: 'coding:frontend' }))
   const control = new BotControlService(undefined, {
+    executorDefaults: async () => ({ model: 'gpt-project', reasoningEffort: 'high' }),
+    projectTool: async ({ projectId }, data) => ({ projectId, tool: data.tool }),
       projectControl: new ProjectBotControl(join(root, 'pb-control.json')),
     manageProjectBot,
     directory: '',
@@ -124,6 +126,19 @@ async function fixture() {
 }
 
 describe('Project Bot Agent control', () => {
+  it('routes project tools and executor preferences only through the authorized project capability', async () => {
+    const { alpha, ordinary, tasks, runs } = await fixture()
+    const help = (env: Record<string, string>) => runBotCli(['project-tool', '--stdin', '--json'], env,
+      Readable.from([JSON.stringify({ tool: 'policy', action: 'help' })]))
+    await expect(help(ordinary.env)).rejects.toThrow()
+    expect(JSON.parse(await help(alpha.env))).toEqual({ projectId: 'alpha', tool: 'policy' })
+    const plan = { tasks: [{ task: 'review', agent: 'codex', prompt: 'secret ' + randomUUID() }] }
+    await runBotCli(['project-task-plan', '--stdin', '--json'], alpha.env, Readable.from([JSON.stringify(plan)]))
+    await tasks.waitForProject('alpha')
+    expect(runs[0]).toMatchObject({ codexReasoningEffort: 'high', model: 'gpt-project' })
+    expect(runs[0].projectReceipt).toMatchObject({ task: 'review', generation: 1 })
+  })
+
   it('binds Bot management to the coordinator and rejects overrides or unavailable choices before creation', async () => {
     const { alpha, ordinary, manageProjectBot, workspaces, runs } = await fixture()
     const create = { action: 'create', name: '前端', agent: 'codex', model: 'gpt-project', prompt: '核对登录与导出', reason: '需要长期跟进' }

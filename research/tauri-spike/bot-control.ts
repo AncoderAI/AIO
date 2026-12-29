@@ -91,6 +91,8 @@ export interface BotQueueOptions {
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
   projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
+  executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal): Promise<{ model?: string; reasoningEffort?: string }>
+  projectTool?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
   acceptProject?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
@@ -880,7 +882,7 @@ export class BotControlService {
     return loading
   }
 
-  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string) {
+  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string, project = false) {
     const catalog = this.queueOptions?.catalog
     const namedTasks = this.queueOptions?.namedTasks
     if (!catalog || !namedTasks) throw new TypeError('Bot dispatch catalog is unavailable')
@@ -926,20 +928,23 @@ export class BotControlService {
         }
       }
       session.closed.signal.throwIfAborted()
-      const resolved = pending.map((choice) => ({
-        ...choice,
-        model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
+      const resolved = await Promise.all(pending.map(async choice => {
+        const defaults = project && session.projectId
+          ? await this.queueOptions?.executorDefaults?.(session.projectId, session.cwd, choice.agent, choice.model, session.closed.signal)
+          : undefined
+        return { ...choice, codexReasoningEffort: defaults?.reasoningEffort,
+          model: choice.model?.trim() ?? defaults?.model ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent) }
       }))
       const replayed = prior ? { replayed: true } : {}
       try {
-        for (const { task, agent, model, prompt, replaces } of resolved) {
+        for (const { task, agent, model, prompt, replaces, codexReasoningEffort } of resolved) {
           if (session.closed.signal.aborted) {
             return { id, status: 'failed', tasks: accepted(), ...replayed, error: 'Bot session closed during dispatch' }
           }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           try {
             started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-              task, agent, model, prompt, replaces, environment: {},
+              task, agent, model, prompt, replaces, environment: {}, ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
               dispatchId: id, dispatchHash: fingerprint,
               trustedEnvironment: delegated.environment, onSettled: delegated.release,
               onCapacityLease: delegated.bindCapacity,
@@ -1005,6 +1010,17 @@ export class BotControlService {
       const { session } = authorization
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
+      }
+      if (url.pathname === '/v1/project-tool') {
+        const tool = this.queueOptions?.projectTool
+        if (!authorization.projectBot || !session.projectId || !tool || request.method !== 'POST') {
+          return json(response, 403, { error: 'Project tools require a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Expected JSON body only')
+        const data = await body(request)
+        checkProjectCredentials(data, this.tokens.keys())
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response, signal => tool(scope, data, signal)))
       }
       if (url.pathname === '/v1/project-accept') {
         const accept = this.queueOptions?.acceptProject
@@ -1137,7 +1153,7 @@ export class BotControlService {
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
         if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
         const start = () => this.dispatchTasks(session, tasks.map(dispatchTask),
-          typeof requestId === 'string' ? requestId : undefined)
+          typeof requestId === 'string' ? requestId : undefined, Boolean(agentPath))
         return json(response, 202, await (agentPath ? this.projectDispatch(session, undefined, start, plan) : start()))
       }
       if (workflowRoute) {

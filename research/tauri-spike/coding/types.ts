@@ -1,6 +1,7 @@
 import type { CodingActivityUpdate } from '../../../src/types/coding'
 
 export interface CodingTurn {
+  onApproval?(request: import('../project-bot/approvals').NativeRequest): () => void
   executable: string
   cwd: string
   prompt: string

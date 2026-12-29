@@ -587,8 +587,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(targetProjectId, targetScope)
   }, [cwd, onNavigate, projectId, showDetail])
 
-  const openProjectBot = useCallback((ownerProjectId: string, primaryFolder: string, session?: HeadlessSession) => {
+  const openProjectBot = useCallback(async (ownerProjectId: string, primaryFolder: string, session?: HeadlessSession) => {
     const id = projectBotConversationId(ownerProjectId)
+    const defaults = session || scopesRef.current[id]?.tabs.length ? undefined
+      : await window.prime?.headless?.projectBotDefaults?.(ownerProjectId)
     setScopes((current) => {
       const existing = current[id]?.tabs[0]
       // A history selection can point to a different Agent even after the target has bound.
@@ -597,12 +599,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         ? undefined : session
       const previousScope = current[scopeKey(ownerProjectId, projectId === ownerProjectId ? cwd ?? primaryFolder : primaryFolder)!]
       const previousTab = previousScope?.tabs.find((tab) => tab.id === previousScope.activeId)
-      const provider = restored?.pluginId ?? existing?.provider ?? previousTab?.provider ?? defaultProvider ?? 'omp'
+      const provider = restored?.pluginId ?? existing?.provider ?? defaults?.agent ?? previousTab?.provider ?? defaultProvider ?? 'omp'
       const tab: HeadlessWorkspaceTab = {
         companionProvider: previousTab?.companionProvider ?? defaultProvider,
-        codexModel: previousTab?.codexModel ?? previousScope?.codexModel,
-        codexReasoningEffort: previousTab?.codexReasoningEffort ?? previousScope?.codexReasoningEffort,
-        grokBuildModel: previousTab?.grokBuildModel,
+        codexModel: defaults?.agent === 'codex' ? defaults.model : previousTab?.codexModel ?? previousScope?.codexModel,
+        codexReasoningEffort: defaults?.agent === 'codex' ? defaults.reasoningEffort : previousTab?.codexReasoningEffort ?? previousScope?.codexReasoningEffort,
+        grokBuildModel: defaults?.agent === 'grok-build' ? defaults.model : previousTab?.grokBuildModel,
         ...(existing ?? { ordinal: 0, running: false, submitted: false }),
         id, provider, role: 'bot', botConversationId: id, ownerProjectId, projectId: ownerProjectId,
         cwd: primaryFolder, sourceCwd: primaryFolder, closed: false, hydrationError: undefined,

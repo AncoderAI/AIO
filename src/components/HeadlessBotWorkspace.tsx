@@ -386,6 +386,21 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
 }) {
   const [expanded, setExpanded] = useState(false)
   const row = item.latest
+  const [decisionState, setDecisionState] = useState<{ id: string; message: string }>()
+  const handled = !!row.approvalId && decisionState?.id === row.approvalId
+  const decide = async (decision: 'approve' | 'reject') => {
+    const submit = window.prime?.headless?.decideProjectApproval
+    if (!row.approvalId || !row.approval || !submit || handled) return
+    const id = row.approvalId
+    setDecisionState({ id, message: chinese ? '提交中' : 'Submitting' })
+    const finish = (message: string) => setDecisionState(current => current?.id === id ? { id, message } : current)
+    try {
+      await submit(row.approval.projectId, row.approvalId, decision)
+      finish(chinese ? '已提交' : 'Submitted')
+    } catch {
+      finish(chinese ? '审批失效或提交失败，请刷新' : 'Expired or unavailable. Refresh to check.')
+    }
+  }
   const textRow = [...item.rows].reverse().find(({ result, error }) => result || error)
   const text = textRow?.result || textRow?.error || ''
   const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text
@@ -396,6 +411,10 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
           : (chinese ? '需要处理' : 'Needs attention')
   const source = item.sources.map((value) => value === 'bot' ? 'Bot' : 'Agent').join(' + ')
   const activate = async (action: OverviewAction) => {
+    if (action === 'approval' && row.approvalId && row.approval) {
+      setExpanded(true)
+      return
+    }
     try {
       if ((action === 'continue' || action === 'approval') && row.sessionId && onOpenOriginalSession
         && await onOpenOriginalSession(row.sessionId, row.cwd)) return
@@ -405,13 +424,21 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
     onAction(action, item)
   }
   return <article className="headless-bot-result" data-testid="project-bot-overview-item">
-    <details onToggle={(event) => setExpanded(event.currentTarget.open)}>
+    <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         {item.task} · {source} · {status}
         {!expanded && preview ? <small>{preview}</small> : null}
       </summary>
       {expanded ? <>
         <small>{PROVIDER_NAMES[row.agent]}{row.model ? ` · ${row.model}` : ''}</small>
+        {row.approval && row.approvalId ? <section key={row.approvalId}>
+          <strong>{row.approval.action}</strong>
+          <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{row.approval.resource}</pre>
+          <p>{row.approval.risk}</p>
+          <button type="button" disabled={handled} className="button button--compact" onClick={() => void decide('reject')}>{chinese ? '拒绝' : 'Reject'}</button>
+          <button type="button" disabled={handled} className="button button--compact" onClick={() => void decide('approve')}>{chinese ? '批准一次' : 'Approve once'}</button>
+          <small role="status">{handled ? decisionState?.message : ''}</small>
+        </section> : null}
         {row.decisionReason ? <small>{chinese ? '决策依据' : 'Decision basis'}: {row.decisionReason}</small> : null}
         {row.sessionId || row.cwd ? <small>{chinese ? '原会话' : 'Original session'}: {[row.sessionId, row.cwd].filter(Boolean).join(' · ')}</small> : null}
         <small><time dateTime={row.updatedAt}>{new Date(row.updatedAt).toLocaleString(chinese ? 'zh-CN' : 'en')}</time></small>

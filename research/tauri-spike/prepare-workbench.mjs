@@ -51,6 +51,7 @@ await esbuild.build({
   target: 'node24',
   format: 'cjs',
   define: {
+    AIO_PROJECT_TOOLS: JSON.stringify(await projectTools()),
     AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
     AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-overview/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
     AIO_PROJECT_CONTEXT_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-context/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
@@ -77,3 +78,17 @@ await esbuild.build({
   }],
   logLevel: 'info',
 })
+
+async function projectTools() {
+  const tools = {}
+  for (const [name, scripts] of Object.entries({
+    init: ['draft'], policy: ['policy'], approvals: ['pending'], git: ['status', 'track'],
+  })) {
+    const root = 'project-bot/skills/project-' + name + '/'
+    tools[name] = (await readFile(local(root + 'SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')
+    for (const script of scripts) {
+      tools[script + 'Script'] = await readFile(local(root + 'scripts/' + script + '.mjs'), 'utf8')
+    }
+  }
+  return tools
+}
