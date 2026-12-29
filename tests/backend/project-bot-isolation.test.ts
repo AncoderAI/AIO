@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -77,6 +77,28 @@ it('blocks overlapping Agent paths behind a Bot job and removes an aborted waite
   const next = await isolation.acquire(join(root, 'nested'))
   next()
   sibling()
+})
+
+it('rejects a queued directory redirected to another active worktree without leaking the original lease', async () => {
+  const root = await fixture()
+  const original = await fixture()
+  const other = await fixture()
+  const alias = join(root, 'current')
+  await symlink(original, alias, 'junction')
+  const isolation = new ProjectDirectoryIsolation()
+  const release = await isolation.acquire(original)
+  const releaseOther = await isolation.acquire(other)
+  const { signal } = new AbortController()
+  const listening = vi.spyOn(signal, 'addEventListener')
+  const pending = isolation.acquire(alias, signal)
+  await vi.waitFor(() => expect(listening).toHaveBeenCalled())
+  await unlink(alias)
+  await symlink(other, alias, 'junction')
+  release()
+  await expect(pending).rejects.toThrow(/directory changed/i)
+  const next = await isolation.acquire(original)
+  next()
+  releaseOther()
 })
 
 it('admits pause while a Bot waits and rechecks permission before starting', async () => {

@@ -33,7 +33,20 @@ export class ProjectDirectoryIsolation {
   private readonly jobs = new Map<string, () => void>()
 
   async acquire(cwd: string, signal?: AbortSignal): Promise<() => void> {
-    return this.enqueue(await normalized(cwd), signal)
+    return this.acquireChecked(cwd, await normalized(cwd), signal)
+  }
+
+  private async acquireChecked(cwd: string, path: string, signal?: AbortSignal) {
+    const release = await this.enqueue(path, signal)
+    try {
+      // A junction can be retargeted while this request waits for the lease.
+      if (await normalized(cwd) !== path) throw new Error('Project directory changed while waiting')
+      signal?.throwIfAborted()
+      return release
+    } catch (error) {
+      release()
+      throw error
+    }
   }
 
   async startJob<T extends { id: string }>(cwd: string, signal: AbortSignal, start: () => Promise<T>,
@@ -41,11 +54,11 @@ export class ProjectDirectoryIsolation {
     const path = await normalized(cwd)
     if ([...this.active].some(active => overlaps(active, path))) {
       throw new ProjectDirectoryBusy(async () => {
-        const release = await this.enqueue(path, signal)
+        const release = await this.acquireChecked(cwd, path, signal)
         release()
       })
     }
-    const release = await this.enqueue(path, signal)
+    const release = await this.acquireChecked(cwd, path, signal)
     try {
       signal.throwIfAborted()
       const job = await start()
