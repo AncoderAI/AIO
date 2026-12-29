@@ -37,7 +37,7 @@ async function request(environment: Record<string, string>, path: string, init: 
   })
 }
 
-async function fixture() {
+async function fixture(withDependency = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-project-agent-control-')))
   roots.push(root)
   const workspaces = await Promise.all(['alpha', 'beta'].map(async (projectId) => {
@@ -102,6 +102,10 @@ async function fixture() {
   const control = new BotControlService(undefined, {
     executorDefaults: async () => ({ model: 'gpt-project', reasoningEffort: 'high' }),
     projectTool: async ({ projectId }, data) => ({ projectId, tool: data.tool }),
+    projectReceipts: withDependency ? async () => [{
+      id: 'build-1', task: 'build', agent: 'codex', source: 'agent', status: 'completed', generation: 1,
+      updatedAt: new Date().toISOString(), canContinue: false, accepted: true,
+    }] : undefined,
       projectControl: new ProjectBotControl(join(root, 'pb-control.json')),
     manageProjectBot,
     directory: '',
@@ -225,9 +229,9 @@ describe('Project Bot Agent control', () => {
   })
 
   it('retries only unstarted rows after a partial project plan failure', async () => {
-    const { alpha, runs, tasks } = await fixture()
+    const { alpha, runs, tasks } = await fixture(true)
     const requestId = 'project-partial-pb04'
-    const plan = { requestId, tasks: [
+    const plan = { requestId, dependsOn: [{ id: 'build-1', generation: 1 }], tasks: [
       { task: 'inspect', agent: 'codex', prompt: `secret ${randomUUID()}` },
       { task: 'verify', agent: 'codex', prompt: `secret ${randomUUID()}` },
     ] }
@@ -248,6 +252,11 @@ describe('Project Bot Agent control', () => {
       error: 'Persistence failed mid-plan',
     })
     expect(await tasks.projectTasks(async () => true)).toHaveLength(1)
+    const changed = await request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify({ requestId, tasks: plan.tasks }),
+    })
+    expect(changed.status).toBe(409)
+    expect(spy).toHaveBeenCalledTimes(2)
     const retried = await send()
     expect(retried.status).toBe(202)
     expect(await retried.json()).toMatchObject({

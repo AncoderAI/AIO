@@ -895,8 +895,12 @@ export class BotControlService {
     }
     if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
     const id = requestId ?? randomUUID()
-    const fingerprint = repository === undefined ? dispatchFingerprint(tasks)
+    const planHash = repository === undefined ? dispatchFingerprint(tasks)
       : createHash('sha256').update(JSON.stringify([dispatchFingerprint(tasks), repository])).digest('hex')
+    // Dependency receipts are validated by checkDispatchContext before project admission.
+    const fingerprint = project && Array.isArray(refs)
+      ? createHash('sha256').update(JSON.stringify([planHash, refs.map(({ id, generation }) => [id, generation])])).digest('hex')
+      : planHash
     const previous = this.dispatchAdmissions.get(session.ownerId) ?? Promise.resolve()
     const admission = previous.then(async () => {
       session.closed.signal.throwIfAborted()
