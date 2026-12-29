@@ -119,12 +119,13 @@ interface ClaudeOptions {
 async function commandArgs(turn: CodingTurn, options?: ClaudeOptions): Promise<ClaudeCommand> {
   const { nativeId, model } = turn
   const bot = turn.role === 'bot'
-  const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
+  if (turn.diffReview && (bot || nativeId || options)) throw new Error('Review requires a fresh isolated turn')
+  const tools = turn.diffReview ? '' : bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
-    '--permission-mode', 'bypassPermissions', '--permission-prompts', 'none',
-    '--tools', tools, '--allowedTools', tools,
+    '--permission-mode', turn.diffReview ? 'dontAsk' : 'bypassPermissions', '--permission-prompts', 'none',
+    '--tools', tools, ...(turn.diffReview ? ['--no-session-persistence'] : ['--allowedTools', tools]),
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   ]
   let settingsFile: string | undefined
@@ -136,7 +137,8 @@ async function commandArgs(turn: CodingTurn, options?: ClaudeOptions): Promise<C
   } else {
     args.push('--safe-mode')
     if (!options?.nativeCommand) args.push('--disable-slash-commands')
-    const settings = claudeSettingsPath()
+    if (turn.diffReview) args.push('--setting-sources', '', '--settings', '{"hooks":{}}')
+    const settings = turn.diffReview ? undefined : claudeSettingsPath()
     if (settings) {
       try {
         if ((await stat(settings)).isFile()) args.push('--settings', settings)

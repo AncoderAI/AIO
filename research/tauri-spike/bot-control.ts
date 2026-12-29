@@ -10,6 +10,7 @@ import { dispatchFeatures, isContinuationId, NamedBotTaskConflict, type NamedBot
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
 import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
+import { assertReplacements } from './project-bot/handoff'
 import { manageProjectExecutor, type ProjectBotManagement, type ProjectTaskManagement } from './project-bot/management'
 import { checkProjectCredentials, checkProjectDependencies } from './project-bot/context'
 import { assertTakeoverGeneration, projectControlInput, type ProjectBotControl, type ProjectControlTarget } from './project-bot/control'
@@ -92,6 +93,7 @@ export interface BotQueueOptions {
   projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal): Promise<{ model?: string; reasoningEffort?: string }>
+  recoveryPrompt?(rows: NamedBotTaskSummary[], task: string, cwd: string, signal: AbortSignal, projectId: string, ownerId: string): Promise<string>
   projectRepository?(scope: { projectId: string; cwd: string }, value: unknown, signal: AbortSignal, task?: string): Promise<{ cwd: string; projectId: string } | undefined>
   projectTool?(scope: { projectId: string; cwd: string; ownerId: string }, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
   acceptProject?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
@@ -912,6 +914,7 @@ export class BotControlService {
       if (!pending.length) return { id, status: 'started', tasks: accepted(), replayed: true }
       const [agents, existing] = await Promise.all([catalog.listAgents(), namedTasks.list(session.ownerId)])
       const known = new Map(existing.map((row) => [row.task, row]))
+      if (project) assertReplacements(existing, pending)
       const ready = new Map(agents.filter(({ ready }) => ready).map((agent) => [agent.id, agent]))
       for (const { task, agent, replaces } of pending) {
         if (known.has(task)) throw new NamedBotTaskConflict(`Task ${task} already exists in this conversation`)
@@ -949,8 +952,16 @@ export class BotControlService {
               ? await this.queueOptions?.projectRepository?.({ cwd: session.cwd, projectId: session.projectId }, repository, session.closed.signal)
               : undefined
             if (repository !== undefined && !target) throw new Error('Repository admission unavailable')
+            let input = prompt
+            if (project && replaces && known.get(replaces)?.status === 'failed') {
+              const recover = this.queueOptions?.recoveryPrompt
+              if (!recover || !session.projectId || known.get(replaces)?.cwd !== (target?.cwd ?? session.cwd)) {
+                throw new Error('Recovery scope unavailable')
+              }
+              input = await recover(existing, replaces, session.cwd, session.closed.signal, session.projectId, session.ownerId)
+            }
             started.push(await namedTasks.start(session.ownerId, target?.cwd ?? session.cwd, target?.projectId ?? session.projectId, {
-              task, agent, model, prompt, replaces, environment: {}, ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
+              task, agent, model, prompt: input, replaces, environment: {}, ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
               dispatchId: id, dispatchHash: fingerprint,
               trustedEnvironment: delegated.environment, onSettled: delegated.release,
               onCapacityLease: delegated.bindCapacity,
@@ -993,6 +1004,10 @@ export class BotControlService {
     const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
     return control.run(scope, async () => {
       await control.assertDispatch(scope, target)
+      if (target?.kind === 'task' && this.queueOptions?.namedTasks) {
+        const rows = await this.queueOptions.namedTasks.list(scope.ownerId)
+        if (rows.some(row => row.replaces === target.task)) throw new NamedBotTaskConflict('Task already replaced')
+      }
       await this.checkDispatchContext(scope, data)
       if (target?.kind === 'task' && this.queueOptions?.projectRepository) {
         await this.queueOptions.projectRepository(scope, data.repository, session.closed.signal, target.task)

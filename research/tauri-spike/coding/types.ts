@@ -1,6 +1,8 @@
 import type { CodingActivityUpdate } from '../../../src/types/coding'
 
 export interface CodingTurn {
+  /** Host-only stateless review of a supplied diff, with all CLI tools disabled. */
+  diffReview?: true
   onApproval?(request: import('../project-bot/approvals').NativeRequest): () => void
   executable: string
   cwd: string

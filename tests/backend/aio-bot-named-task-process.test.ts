@@ -6,6 +6,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
+import { botConversationOwnerId } from '../../research/tauri-spike/bot-conversation'
+import { projectTaskOwner } from '../../research/tauri-spike/project-bot/agent-access'
+import { metadataPath } from '../../research/tauri-spike/project-bot/tools'
+import { writeProjectState } from '../../research/tauri-spike/project-bot/lifecycle'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -120,6 +124,12 @@ async function buildSidecars(directory: string): Promise<{ service: string }> {
     target: 'node24',
     format: 'cjs',
     define: {
+      AIO_PROJECT_TOOLS: JSON.stringify({
+        init: await readFile(resolve('research/tauri-spike/project-bot/skills/project-init/SKILL.md'), 'utf8'),
+        draftScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-init/scripts/draft.mjs'), 'utf8'),
+        handoff: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/SKILL.md'), 'utf8'),
+        handoffScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/scripts/handoff.mjs'), 'utf8'),
+      }),
       AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.'),
       AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
       AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-overview/SKILL.md'), 'utf8')),
@@ -255,6 +265,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       throw new Error('Login endpoint unavailable')
     } else if (prompt.includes('Check login form')) {
       text = 'Login form submits'
+    } else if (prompt.includes('Attempt unverified recovery')) {
+      text = await runCli(['project-task-plan', '--stdin', '--json'], JSON.stringify({
+        tasks: [{ task: 'unverified', replaces: 'api', agent: 'codex', prompt: 'Retry' }],
+      }))
     } else if (prompt.includes('Reassign failed login check')) {
       await runCli(['project-task-plan', '--stdin', '--json'], JSON.stringify({
         tasks: [{ task: 'recheck', replaces: 'api', agent: 'codex', prompt: 'Retest login API', reason: 'Endpoint restored' }],
@@ -389,6 +403,16 @@ describe('named Bot tasks through a restarted workbench process', () => {
         expect.objectContaining({ source: 'bot', status: 'idle', result: 'Login form submits' }),
         expect.objectContaining({ source: 'agent', task: 'api', status: 'failed' }),
       ]))
+      expect(await ask('Attempt unverified recovery')).toMatchObject({ status: 'failed', tasks: [] })
+      expect(await receipts()).toEqual(expect.arrayContaining(mixed))
+      const ownerId = projectTaskOwner(project.id, cwd, botConversationOwnerId(project.id, cwd, botConversationId))
+      await writeProjectState(metadataPath(profile, project.id, 'handoffs'), {
+        projectId: project.id, cwd, ownerId, entries: [{
+          chain: [{ task: 'api', generation: 1, status: 'failed', dispatchId: 'login-api' }],
+          effectsComplete: true, effects: [], goal: 'Login review', accepted: 'Form submits',
+          changes: 'Endpoint restored', remaining: 'Retest login API',
+        }],
+      })
       expect(await ask('Reassign failed login check')).toMatchObject({ task: 'recheck', replaces: 'api', generation: 1 })
       await service.close()
       service = start()

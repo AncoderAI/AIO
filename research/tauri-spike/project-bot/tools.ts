@@ -1,21 +1,24 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { BotDispatchAgent, BotDispatchModel, HeadlessProvider } from '../../../src/types/api'
 import { validProvider, writeProjectState } from './lifecycle'
 
 declare const AIO_PROJECT_TOOLS: Record<string, string>
 
 export function instructions(name: unknown) {
-  if (typeof name !== 'string' || !['init', 'policy', 'approvals', 'git', 'usage', 'automation', 'repos', 'routing'].includes(name)
+  if (typeof name !== 'string' || !['init', 'policy', 'approvals', 'git', 'usage', 'automation', 'repos', 'routing',
+    'handoff', 'review', 'messaging', 'resources'].includes(name)
     || typeof AIO_PROJECT_TOOLS === 'undefined' || !AIO_PROJECT_TOOLS[name]?.trim()) {
     throw new Error('Project Skill unavailable')
   }
   return AIO_PROJECT_TOOLS[name]
 }
 
-export function runSkill(name: 'draft' | 'policy' | 'pending' | 'status' | 'track' | 'automation' | 'plan' | 'repository' | 'routing',
+export function runSkill(name: 'draft' | 'policy' | 'pending' | 'status' | 'track' | 'automation' | 'plan' | 'repository' | 'routing'
+  | 'handoff' | 'review' | 'messaging' | 'resources',
   input: unknown, cwd: string, signal: AbortSignal): Promise<Record<string, any>> {
   const script = AIO_PROJECT_TOOLS[name + 'Script']
   if (!script) throw new Error('Missing bundled project script')
@@ -47,6 +50,17 @@ export async function metadata(path: string) {
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
+}
+
+// A separate SQLite lock releases on service exit, including a crash during I/O.
+export async function withRegistryLock<T>(path: string, operation: () => Promise<T>) {
+  await mkdir(dirname(path), { recursive: true })
+  const lock = new DatabaseSync(path + '.lock.sqlite')
+  try {
+    lock.exec('PRAGMA busy_timeout=0')
+    lock.exec('BEGIN IMMEDIATE')
+    return await operation()
+  } finally { lock.close() }
 }
 
 type Catalog = {
