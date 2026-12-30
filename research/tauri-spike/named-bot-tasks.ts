@@ -340,7 +340,12 @@ function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
   return { ...visible }
 }
 
+// The execution summary describes a session. A receipt describes one turn.
+// Keep confirmation separate from the outcome, and never expose a prior turn's text while running.
 function outcome(task: StoredNamedBotTask): StoredOutcome {
+  if (task.status === 'running') {
+    return { generation: task.generation, updatedAt: task.updatedAt, status: 'running' }
+  }
   return {
     generation: task.generation, updatedAt: task.updatedAt, result: task.lastResult, error: task.error,
     status: task.interrupted ? 'interrupted' : task.status === 'idle' ? 'completed' : 'failed',
@@ -389,9 +394,8 @@ export class NamedBotTaskService {
   async listResults(ownerId: string, includeRunning = false): Promise<BotRecoveryResult[]> {
     await this.load()
     const results = this.state.tasks.filter((task) => task.ownerId === ownerId).flatMap((task) => {
-      const entries = task.status !== 'running' ? [...task.previous, outcome(task)]
-        : includeRunning ? [...task.previous, { generation: task.generation, status: 'running' as const, updatedAt: task.updatedAt }]
-          : task.previous
+      const turn = outcome(task)
+      const entries = includeRunning || turn.status !== 'running' ? [...task.previous, turn] : task.previous
       return entries.map((entry) => {
         const current = entry.generation === task.generation
         return {

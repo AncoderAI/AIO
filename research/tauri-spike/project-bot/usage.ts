@@ -1,4 +1,15 @@
 import type { UsageQuery, UsageRequest, UsageSummary } from '../../../src/types/usage'
+import type { ProjectUsage } from './contracts'
+
+const fields = ['tool', 'action', 'range', 'task', 'page', 'pageSize', 'snapshot']
+
+export async function projectUsage(data: Record<string, unknown>, help: string, read: ProjectUsage) {
+  if (Object.keys(data).some(key => !fields.includes(key))) throw new TypeError('Invalid project tool fields')
+  if (data.tool !== 'usage') throw new TypeError('Unavailable project tool action')
+  if (data.action === 'help') return { instructions: help }
+  if (data.action !== 'query') throw new TypeError('Unavailable project tool action')
+  return read(usageQuery(data), typeof data.task === 'string' ? data.task : undefined)
+}
 
 export type UsageScope = { task: string; agent: string; session: string; generation: number; excluded?: boolean; foreign?: boolean; cwd?: string; path?: string }[]
 

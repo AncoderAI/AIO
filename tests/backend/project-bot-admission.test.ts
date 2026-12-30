@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { BotRecoveryResult } from '../../src/types/api'
-import { checkLimits, checkParents, dependencies } from '../../research/tauri-spike/project-bot/admission'
-import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
+import { checkLimits, checkParents, dependencies, dependencySnapshot } from '../../research/tauri-spike/project-bot/admission'
+import { checkProjectDependencies } from '../../research/tauri-spike/project-bot/context'
+import { assertTakeoverGeneration, ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
 import { writeProjectState } from '../../research/tauri-spike/project-bot/lifecycle'
 import { instructions, metadataPath } from '../../research/tauri-spike/project-bot/tools'
 
@@ -122,4 +123,43 @@ it('rejects cycles and unauthorized writes before persistence, then resumes only
   }
   const accepted = await dependencies(cwd, 'p', cwd, [...failed, { ...retry, accepted: true }])
   expect(() => checkParents(accepted, ['test'])).not.toThrow()
+})
+
+it.each([
+  ['running', 'running'], ['failed', 'failed'], ['interrupted', 'failed'],
+  ['idle', 'accepted'], ['completed', 'accepted'],
+] as const)('checks the latest %s receipt before admitting a dependent task', async (status, expected) => {
+  const old = { ...receipt('completed'), accepted: true as const }
+  const current = { ...receipt(status, 7), accepted: true as const }
+  const rows = [current, old]
+  expect(dependencySnapshot([], rows)).toMatchObject([{ task: 'build', status: expected }])
+  const check = () => checkProjectDependencies([{ id: current.id, generation: 7 }], async () => rows)
+  if (expected === 'accepted') await expect(check()).resolves.toBeUndefined()
+  else await expect(check()).rejects.toThrow('latest successful')
+  await expect(checkProjectDependencies([{ id: old.id, generation: 1 }], async () => rows)).rejects.toThrow('latest')
+})
+
+it('requires confirmation and separate acceptance even when a turn is idle', async () => {
+  const idle = receipt('idle', 3)
+  const ref = [{ id: idle.id, generation: 3 }]
+  const uncertain = { ...idle, accepted: true as const, unconfirmed: true as const }
+  expect(dependencySnapshot([], [idle])[0].status).toBe('review')
+  expect(dependencySnapshot([], [uncertain])[0].status).toBe('failed')
+  for (const row of [idle, uncertain, { ...idle, accepted: true as const, approvalId: 'pending' }]) {
+    await expect(checkProjectDependencies(ref, async () => [row])).rejects.toThrow('latest successful')
+  }
+})
+
+it('checks takeover against the owner and raw generation even for an unconfirmed task', async () => {
+  const scope = { cwd, projectId: 'p', ownerId: 'project:p' }
+  const get = vi.fn(async (owner: string, task: string) =>
+    task === 'build' ? { generation: owner === scope.ownerId ? 8 : 2, unconfirmed: true } : undefined)
+  const check = (generation: string | number, ownerId = scope.ownerId) =>
+    assertTakeoverGeneration({ namedTasks: { get } }, { ...scope, ownerId },
+      { action: 'takeover', kind: 'task', task: 'build', generation, reason: 'inspect' }, signal)
+  await expect(check(8)).resolves.toBeUndefined()
+  await expect(check('8')).rejects.toThrow('stale')
+  await expect(check(2)).rejects.toThrow('stale')
+  await expect(check(8, 'project:q')).rejects.toThrow('stale')
+  await expect(check(2, 'project:q')).resolves.toBeUndefined()
 })

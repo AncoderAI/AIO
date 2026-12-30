@@ -84,6 +84,10 @@ it('accepts only current confirmed receipts, reports the delta and restores it i
     await restored.restore(path)
     expect((await restored.read('p', cwd, 0, empty, allow)).rows[0].accepted).toBe(true)
     const next = { ...agent, generation: 2, id: 'new', updatedAt: new Date(2000).toISOString() }
+    const pending = { listResults: async () => [{ ...next, unconfirmed: true as const }, agent] }
+    for (const { id, generation } of [agent, next]) {
+      await expect(restored.accept('p', cwd, { id, generation }, pending, allow)).rejects.toThrow('confirmed')
+    }
     const history = { listResults: async () => [agent, next] }
     await expect(restored.accept('p', cwd, { id: agent.id, generation: 1 }, history, allow)).rejects.toThrow('confirmed')
     await restored.accept('p', cwd, { id: next.id, generation: 2 }, history, allow)
@@ -185,4 +189,14 @@ it('reports unreadable history without overwriting it or returning a success-onl
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+it.each([
+  ['running', 'running'], ['cancelled', 'interrupted'], ['idle', 'idle'],
+  ['completed', 'completed'], ['failed', 'failed'],
+] as const)('preserves Bot turn semantics for %s without inventing another generation', async (status, expected) => {
+  const service = new ProjectResults(new ProjectActivity(100), vi.fn())
+  service.bind('p', cwd, 'review', { ...bot, status })
+  const { rows } = await service.read('p', cwd, 0, empty, allow)
+  expect(rows).toMatchObject([{ source: 'bot', generation: 1, status: expected, canContinue: status !== 'running' }])
 })

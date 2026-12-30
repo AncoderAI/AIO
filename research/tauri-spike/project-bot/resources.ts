@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { unlink } from 'node:fs/promises'
 import { metadata, metadataPath, runSkill, withRegistryLock } from './tools'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 
 type Node = { nodeId: string; kind: 'local' | 'remote'; endpoint: string; tools: string[]; allowedDataIds: string[] }
 type Job = { id: string; slots: number; tools: string[]; dataIds: string[]; localOnly?: boolean }

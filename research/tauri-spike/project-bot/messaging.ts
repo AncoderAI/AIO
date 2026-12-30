@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 import { metadata, runSkill, withRegistryLock } from './tools'
 
 type Grant = { id: string; from: string; to: string; status: string; body: string }

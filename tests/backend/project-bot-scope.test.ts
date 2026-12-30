@@ -13,6 +13,7 @@ import { type ProjectBotCommand, projectBotQuery } from '../../research/tauri-sp
 import {
   checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope,
 } from '../../research/tauri-spike/project-bot-service'
+import { ProjectBotTerminalView as CurrentTerminalView } from '../../research/tauri-spike/project-bot/terminal-view'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'
 import { ProjectActivity } from '../../research/tauri-spike/project-activity'
 import { ProjectResults } from '../../research/tauri-spike/project-bot/results'
@@ -240,4 +241,8 @@ it('keeps the Project Bot command compatibility entry on the same implementation
   expect(legacyCommands.isProjectBotCommand).toBe(currentCommands.isProjectBotCommand)
   expect(legacyCommands.isProjectSessionId).toBe(currentCommands.isProjectSessionId)
   expect(legacyCommands.PROJECT_BOT_COMMANDS).toBe(currentCommands.PROJECT_BOT_COMMANDS)
+})
+
+it('keeps the terminal view compatibility entry on the same class', () => {
+  expect(ProjectBotTerminalView).toBe(CurrentTerminalView)
 })

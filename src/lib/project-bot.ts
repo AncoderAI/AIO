@@ -19,6 +19,13 @@ export function mergeBotResult(rows: Map<string, BotRecoveryResult>, row: BotRec
   rows.set(key, row)
 }
 
+export function projectBotResultRows(rows: readonly BotRecoveryResult[]): BotRecoveryResult[] {
+  const unique = new Map<string, BotRecoveryResult>()
+  for (const row of rows) mergeBotResult(unique, row)
+  return [...unique.values()].sort((left, right) => left.updatedAt.localeCompare(right.updatedAt)
+    || left.task.localeCompare(right.task) || left.generation - right.generation)
+}
+
 export type ProjectBotOverviewStatus = 'resolved' | 'review' | 'running' | 'idle' | 'attention'
 
 export interface ProjectBotOverviewItem {
@@ -56,8 +63,8 @@ function overviewStatus(row: BotRecoveryResult): ProjectBotOverviewStatus {
   return 'review'
 }
 
-/** Groups receipt generations into exact work items for both the UI and host CLI. */
-export function projectBotOverview(rows: readonly BotRecoveryResult[]): ProjectBotOverview {
+/** Select the current generation before presentation sorting or acceptance checks. */
+export function projectReceiptGroups(rows: readonly BotRecoveryResult[]) {
   const unique = new Map<string, BotRecoveryResult>()
   for (const row of rows) mergeBotResult(unique, row)
   const groups = new Map<string, BotRecoveryResult[]>()
@@ -65,10 +72,17 @@ export function projectBotOverview(rows: readonly BotRecoveryResult[]): ProjectB
     const key = workItemKey(row)
     groups.set(key, [...(groups.get(key) ?? []), row])
   }
-  const items = [...groups].map(([key, grouped]): ProjectBotOverviewItem => {
+  return [...groups].map(([key, grouped]) => {
     const sorted = grouped.sort((left, right) => left.generation - right.generation
       || left.updatedAt.localeCompare(right.updatedAt) || left.id.localeCompare(right.id))
     const latest = sorted.at(-1)!
+    return { key, rows: sorted, latest }
+  })
+}
+
+/** Groups receipt generations into exact work items for both the UI and host CLI. */
+export function projectBotOverview(rows: readonly BotRecoveryResult[]): ProjectBotOverview {
+  const items = projectReceiptGroups(rows).map(({ key, rows: sorted, latest }): ProjectBotOverviewItem => {
     return {
       key,
       task: latest.task,

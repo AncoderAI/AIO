@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 import { stageGrokBuildRuntime } from './stage-grok-build-runtime.mjs'
 import { buildMemory } from './build-memory.mjs'
+import { readProjectDefines } from './project-bot/build-skills.mjs'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -51,12 +52,9 @@ await esbuild.build({
   target: 'node24',
   format: 'cjs',
   define: {
-    AIO_PROJECT_TOOLS: JSON.stringify(await projectTools()),
+    ...await readProjectDefines(),
     AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
-    AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-overview/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
-    AIO_PROJECT_CONTEXT_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-context/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
     AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
-    AIO_PROJECT_AGENT_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-agent/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
   },
   plugins: [{
@@ -78,19 +76,3 @@ await esbuild.build({
   }],
   logLevel: 'info',
 })
-
-async function projectTools() {
-  const tools = {}
-  for (const [name, scripts] of Object.entries({
-    init: ['draft'], policy: ['policy'], approvals: ['pending'], git: ['status', 'track'],
-    usage: [], routing: ['routing'], automation: ['automation'], repos: ['plan', 'repository'], dependencies: [],
-    handoff: ['handoff'], review: ['review'], messaging: ['messaging'], resources: ['resources'], limits: ['limits'],
-  })) {
-    const root = 'project-bot/skills/project-' + name + '/'
-    tools[name] = (await readFile(local(root + 'SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')
-    for (const script of scripts) {
-      tools[script + 'Script'] = await readFile(local(root + 'scripts/' + script + '.mjs'), 'utf8')
-    }
-  }
-  return tools
-}

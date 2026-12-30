@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { promisify } from 'node:util'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 import { metadata, runSkill } from './tools'
 
 const page = 'onboarding/overview'

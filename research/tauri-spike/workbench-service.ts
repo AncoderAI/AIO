@@ -1,11 +1,11 @@
-import { recommend } from './project-bot/routing'
+import { dispatchProjectTool, isRestrictedTool } from './project-bot/dispatch'
 import { handoff, recoveryPrompt } from './project-bot/handoff'
 import { projectMessage } from './project-bot/messaging'
 import { resources } from './project-bot/resources'
 import { reviewCommits } from './project-bot/review'
 import { automation } from './project-bot/automation'
 import { repositoryCatalog, repositoryChoice, repositoryLinks } from './project-bot/repos'
-import { usageQuery } from './project-bot/usage'
+import { projectGitRefresh, projectUsageAdapter } from './project-bot-adapter'
 import { AcpService } from './acp-service'
 import { RemoteService, type RemoteScope } from './remote-service'
 import { nativeDispatchGuide } from './cli-plugins/adapters'
@@ -72,20 +72,18 @@ import { BotControlService } from './bot-control'
 import { botConversationOwnerId, parseBotConversationId, PROJECT_BOT_PREFIX, projectBotConversationId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
 import { ProjectAttachments, projectFiles, stageProjectFiles } from './project-bot/attachments'
-import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot-service'
+import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotScope, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot/service'
 import { projectContext } from './project-bot/context'
 import { initializeProject } from './project-bot/onboarding'
-import { instructions, metadataPath, projectPolicy, readProjectPolicy, runSkill } from './project-bot/tools'
+import { instructions, metadataPath, projectPolicy, readProjectPolicy } from './project-bot/tools'
 import { trackReceipt } from './project-bot/tracking'
 import { ProjectApprovals, type NativeRequest } from './project-bot/approvals'
-import { projectIdForTaskOwner, taskReceiptId } from './project-bot/results'
+import { overviewPage, projectIdForTaskOwner, ProjectResults, taskReceiptId } from './project-bot/results'
 import { ProjectDirectoryIsolation } from './project-bot/isolation'
-import { overviewPage, ProjectResults } from './project-bot/results'
-import { projectBotScope } from './project-bot/service'
 import { ProjectBotLifecycle } from './project-bot/lifecycle'
 import { ProjectBotControl } from './project-bot/control'
 import { checkLimits, checkParents, dependencies } from './project-bot/admission'
-import { ProjectBotTerminalView } from './project-bot-terminal-view'
+import { ProjectBotTerminalView } from './project-bot/terminal-view'
 import { ProjectActivity } from './project-activity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
 import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from './named-bot-native-recovery'
@@ -2739,14 +2737,15 @@ After context compaction or a restart, use task-list --json to find your existin
     sessions: async (scope) => listProjectHeadlessSessions(context, await projectHistoryScope(context, scope.projectId)),
     sessionId: (job) => job.pluginId === 'omp' ? ompHistoryId(job.resume) : `coding:${job.resume}`,
   })
-  async function repositories(projectId: string, cwd: string, data: Record<string, unknown>, signal: AbortSignal) {
+  async function repositories(projectId: string, cwd: string, data: Record<string, unknown>, signal: AbortSignal,
+    authorize?: () => Promise<void>) {
     const { ownsCwd, worktrees } = await projectBotScope(context, projectId, cwd, 'project-overview')
     const folders = context.store.getProjects().find(row => row.id === projectId)?.folders ?? []
     const roots = [...folders.map(folder => ({ projectId, cwd: folder })),
       ...worktrees.filter(row => !row.trash && !row.released && !row.disposeRequestedAt)]
     const targets = await repositoryCatalog(projectId, roots, ownsCwd, signal)
     signal.throwIfAborted()
-    return repositoryLinks(metadataPath(appDataPath, projectId, 'repositories'), cwd, targets, data)
+    return repositoryLinks(metadataPath(appDataPath, projectId, 'repositories'), cwd, targets, data, authorize)
   }
   const projectBotControl = new ProjectBotControl(resolve(appDataPath, 'project-bot-control-v1.json'))
   context.botControl = new BotControlService(undefined, {
@@ -2821,24 +2820,85 @@ After context compaction or a restart, use task-list --json to find your existin
       await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
       const { tool, action } = data
       const help = instructions(tool)
-      const allowed = ['tool', 'action', ...(tool === 'policy' ? ['version', 'role', 'changes']
-        : tool === 'dependencies' ? ['task', 'parents']
-        : tool === 'handoff' ? ['task', 'generation']
-        : tool === 'review' ? ['base', 'head', 'agent']
-        : tool === 'messaging' ? ['grantId', 'requestId', 'reply']
-        : tool === 'resources' ? ['jobId', 'nodeId', 'localOnly']
-        : tool === 'routing' ? ['task', 'required', 'prefer', 'agent', 'model']
-        : tool === 'automation' ? ['agentId', 'requestId', 'nativeId', 'parameters']
-        : tool === 'repos' ? (action === 'plan' ? ['items'] : ['repositoryId', 'version'])
-        : tool === 'usage' ? ['range', 'task', 'page', 'pageSize', 'snapshot']
-        : tool === 'git' ? ['id', 'generation', 'branch'] : [])]
-      if (Object.keys(data).some(key => !allowed.includes(key))) throw new TypeError('Invalid project tool fields')
-      if (action === 'help') return { instructions: help }
+      if (tool === 'usage') {
+        return projectUsageAdapter(data, help, signal, {
+          authorize: async () => { await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId)) },
+          sessions: () => projectResults.usageSessions(projectId, cwd, namedTasks),
+          query: (query, sessions) => usageWorker.query(query, sessions),
+        })
+      }
       const scope = { projectId, cwd, ownerId }
       const authorize = async () => {
         await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
         signal.throwIfAborted()
       }
+      if (isRestrictedTool(tool)) {
+        const receipts = async () => {
+          const { ownsCwd } = await projectBotScope(context, projectId, cwd, 'project-overview')
+          return (await projectResults.read(projectId, cwd, 0, namedTasks, ownsCwd)).rows
+        }
+        return dispatchProjectTool(data, help, projectId, cwd, signal, {
+          authorize,
+          resolveExecutor: async changes => (await policyFor(context, projectId, cwd, {
+            action: 'resolve', role: 'executor', changes,
+          }, signal)).selection,
+          evidence: async () => ({
+            agents: await dispatchAgents(context),
+            models: agent => dispatchModels(context, agent, cwd, projectId),
+            available: () => {
+              const stats = context.headlessCapacity.stats()
+              return stats.activeCount < stats.effectiveLimit
+            },
+            exhausted: async model => {
+              const result = await context.quota.probe(model, { force: true }).catch(() => undefined)
+              return result?.unknown ? undefined : result?.exhausted
+            },
+          }),
+          approvals: async () => {
+            const rows = await receipts()
+            return { rows, requests: projectApprovals.list(projectId, rows) }
+          },
+          plan: build => projectBotControl.run(scope, async () => {
+            await authorize()
+            const snapshot = await repositories(projectId, cwd, { action: 'list' }, signal)
+            const graph = await dependencies(appDataPath, projectId, cwd, await receipts())
+            return build(snapshot, graph)
+          }),
+          repository: () => projectBotControl.run(scope, async () => {
+            await authorize()
+            return repositories(projectId, cwd, data, signal, authorize)
+          }),
+          automation: async () => {
+            const agent = (await dispatchAgents(context)).find(row => row.id === data.agentId)
+            if (!agent) throw new Error('Unknown Agent')
+            // Current CLI adapters expose no project-scoped native scheduling endpoint.
+            return automation(appDataPath, projectId, cwd, data, signal, async () => {
+              await authorize()
+              if (!(await dispatchAgents(context)).some(row => row.id === data.agentId && row.ready)) {
+                throw new Error('Selected Agent unavailable')
+              }
+            })
+          },
+          refresh: async () => {
+            const receipt = async () => {
+              const { ownsCwd } = await projectBotScope(context, projectId, cwd, 'project-overview')
+              const row = (await receipts()).find(item => item.id === data.id && item.generation === data.generation)
+              if (!row?.cwd || !await ownsCwd(row.cwd)) throw new Error('Unknown project worktree receipt')
+              await authorize()
+              return row
+            }
+            return projectGitRefresh(receipt, (row, verify) => trackReceipt(projectId, row, data.branch, signal, verify))
+          },
+        })
+      }
+      const allowed = ['tool', 'action', ...(tool === 'policy' ? ['version', 'role', 'changes']
+        : tool === 'dependencies' ? ['task', 'parents']
+        : tool === 'handoff' ? ['task', 'generation']
+        : tool === 'review' ? ['base', 'head', 'agent']
+        : tool === 'messaging' ? ['grantId', 'requestId', 'reply']
+        : tool === 'resources' ? ['jobId', 'nodeId', 'localOnly'] : [])]
+      if (Object.keys(data).some(key => !allowed.includes(key))) throw new TypeError('Invalid project tool fields')
+      if (action === 'help') return { instructions: help }
       if (tool === 'dependencies' || (tool === 'limits' && action === 'read')) {
         return projectBotControl.run(scope, async () => {
           await authorize()
@@ -2884,103 +2944,6 @@ After context compaction or a restart, use task-list --json to find your existin
         return projectInitialization(context, projectId, cwd, action, signal)
       }
       if (tool === 'policy') return policyFor(context, projectId, cwd, data, signal)
-      const receipts = async () => {
-        const { ownsCwd } = await projectBotScope(context, projectId, cwd, 'project-overview')
-        return (await projectResults.read(projectId, cwd, 0, namedTasks, ownsCwd)).rows
-      }
-      if (tool === 'routing' && action === 'recommend') {
-        const { selection } = await policyFor(context, projectId, cwd, {
-          action: 'resolve', role: 'executor', changes: { ...(data.agent !== undefined ? { agent: data.agent } : {}), ...(data.model !== undefined ? { model: data.model } : {}) },
-        }, signal)
-        const recommendation = await recommend(cwd, signal, data, selection, {
-          agents: await dispatchAgents(context),
-          models: agent => dispatchModels(context, agent, cwd, projectId),
-          available: () => {
-            const stats = context.headlessCapacity.stats()
-            return stats.activeCount < stats.effectiveLimit
-          },
-          exhausted: async model => {
-            const result = await context.quota.probe(model, { force: true }).catch(() => undefined)
-            return result?.unknown ? undefined : result?.exhausted
-          },
-        })
-        await authorize()
-        return recommendation
-      }
-      if (tool === 'automation') {
-        const agent = (await dispatchAgents(context)).find(row => row.id === data.agentId)
-        if (!agent) throw new Error('Unknown Agent')
-        // Current CLI adapters expose no project-scoped native scheduling endpoint.
-        return automation(appDataPath, projectId, cwd, data, signal, async () => {
-          await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
-          if (!(await dispatchAgents(context)).some(row => row.id === data.agentId && row.ready)) {
-            throw new Error('Selected Agent unavailable')
-          }
-        })
-      }
-      if (tool === 'repos' && action === 'plan') {
-        const items = data.items
-        if (!Array.isArray(items) || items.length > 512) throw new TypeError('Invalid repository plan')
-        return projectBotControl.run(scope, async () => {
-          const snapshot = await repositories(projectId, cwd, { action: 'list' }, signal)
-          const linked = new Map<string, { worktreeId: string; branch: string }[]>()
-          for (const { linked: active, repositoryId, worktreeId, branch } of snapshot.targets) {
-            if (!active) continue
-            const targets = linked.get(repositoryId) ?? []
-            targets.push({ worktreeId, branch })
-            linked.set(repositoryId, targets)
-          }
-          const graph = await dependencies(appDataPath, projectId, cwd, await receipts())
-          const nodes = new Map(graph.map(node => [node.task, node]))
-          const plan = items.map(item => {
-            if (!isRecord(item) || typeof item.workItemId !== 'string' ||
-              Object.keys(item).some(key => !['workItemId', 'repositoryId', 'worktreeId', 'branch', 'dependsOn'].includes(key)) ||
-              (item.dependsOn !== undefined && !Array.isArray(item.dependsOn))) throw new TypeError('Invalid repository item')
-            const node = nodes.get(item.workItemId)
-            const state = node?.status === 'running' ? 'active' : node?.status === 'review' ? 'unknown' : node?.status ?? 'pending'
-            return { ...item, state, dependsOn: [...new Set([...(node?.dependsOn ?? []), ...(item.dependsOn ?? [])])] }
-          })
-          const rows = await runSkill('plan', {
-            repositories: [...linked].map(([repositoryId, targets]) => ({ repositoryId, targets })), items: plan,
-          }, cwd, signal)
-          await authorize()
-          return { version: snapshot.version, rows }
-        })
-      }
-      if (tool === 'repos') {
-        return projectBotControl.run({ projectId, cwd, ownerId }, () => repositories(projectId, cwd, data, signal))
-      }
-      if (tool === 'usage' && action === 'query') {
-        const query = usageQuery(data)
-        const sessions = await projectResults.usageSessions(projectId, cwd, namedTasks)
-        const result = await usageWorker.query(query, sessions.map(row => ({ ...row, excluded: data.task !== undefined && data.task !== row.task })))
-        signal.throwIfAborted()
-        await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
-        if (JSON.stringify(sessions) !== JSON.stringify(await projectResults.usageSessions(projectId, cwd, namedTasks))) {
-          throw new Error('Project usage scope changed. Refresh usage.')
-        }
-        return result
-      }
-      if (tool === 'approvals' && action === 'list') {
-        const rows = await receipts()
-        const requests = projectApprovals.list(projectId, rows)
-        const sessions = rows.filter(row => row.status === 'running' && !requests.some(item => item.target === row.id))
-          .map(({ id, sessionId, agent, task, generation }) => ({ id, sessionId, agent, task, generation }))
-        return { ...await runSkill('pending', { projectId, requests }, cwd, signal),
-          coverage: 'Codex project tasks only. User decisions in project conversation. Check other original sessions.', sessions }
-      }
-      if (tool === 'git' && action === 'refresh') {
-        const receipt = async () => {
-          const { ownsCwd } = await projectBotScope(context, projectId, cwd, 'project-overview')
-          const row = (await receipts()).find(item => item.id === data.id && item.generation === data.generation)
-          if (!row?.cwd || !await ownsCwd(row.cwd)) throw new Error('Unknown project worktree receipt')
-          return row
-        }
-        const row = await receipt()
-        return trackReceipt(projectId, row, data.branch, signal, async () => {
-          if ((await receipt()).cwd !== row.cwd) throw new Error('Worktree changed')
-        })
-      }
       throw new TypeError('Unavailable project tool action')
     },
     projectMemory: async (scope, data) => {

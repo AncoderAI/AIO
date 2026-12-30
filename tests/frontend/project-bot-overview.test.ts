@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { projectBotOverview } from '../../src/lib/project-bot'
+import { projectBotOverview, projectBotResultRows } from '../../src/lib/project-bot'
 import type { BotRecoveryResult } from '../../src/types/api'
 
 const row = (value: Partial<BotRecoveryResult> & Pick<BotRecoveryResult, 'id' | 'task' | 'status' | 'updatedAt'>): BotRecoveryResult => ({
   agent: 'codex', canContinue: false, generation: 1, ...value,
+})
+
+it('orders receipts without letting a late running update replace a finished generation', () => {
+  const done = row({ id: 'a', task: 'Build', status: 'completed', updatedAt: '2026-12-01T00:00:01Z' })
+  const next = { ...done, generation: 2, status: 'running' as const, updatedAt: '2026-12-01T00:00:02Z' }
+  expect(projectBotResultRows([next, done, { ...next, generation: 1 }])).toEqual([done, next])
 })
 
 describe('projectBotOverview', () => {

@@ -4,7 +4,8 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { BotDispatchAgent, BotDispatchModel, HeadlessProvider } from '../../../src/types/api'
-import { validProvider, writeProjectState } from './lifecycle'
+import { isHeadlessProvider as validProvider } from '../../../src/types/api'
+import { writeProjectState } from './state'
 
 declare const AIO_PROJECT_TOOLS: Record<string, string>
 

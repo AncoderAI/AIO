@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { relative } from 'node:path'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 import { metadata, runSkill } from './tools'
 
 type Target = { repositoryId: string; worktreeId: string; branch: string; cwd: string; projectId: string }
@@ -29,7 +29,8 @@ export async function repositoryCatalog(projectId: string, roots: Grant[], owns:
   return [...targets.values()]
 }
 
-export async function repositoryLinks(path: string, primary: string, targets: Target[], data: Record<string, unknown>) {
+export async function repositoryLinks(path: string, primary: string, targets: Target[], data: Record<string, unknown>,
+  authorize?: () => Promise<void>) {
   const saved = await metadata(path)
   const state: Links = saved === undefined ? { version: 0, linked: [] } : saved
   if (!state || !Number.isSafeInteger(state.version) || state.version < 0 || !Array.isArray(state.linked)
@@ -47,6 +48,7 @@ export async function repositoryLinks(path: string, primary: string, targets: Ta
     } else if (!links.delete(id)) throw new Error('Repository is not linked')
     state.version++
     state.linked = [...links]
+    await authorize?.()
     await writeProjectState(path, state)
   }
   return { ...state, targets: targets.map(row => ({ ...row, linked: row.repositoryId === home || state.linked.includes(row.repositoryId) })) }
