@@ -23,6 +23,16 @@ const put = (path: string, content: string) => projectMemory(db, 'a', { action: 
 const read = (path: string) => projectMemory(db, 'a', { action: 'read', path })
 const remove = (path: string) => projectMemory(db, 'a', { action: 'delete', path })
 
+it('PB09 exports the first overview from a deep Windows profile', () => {
+  const suffix = join('project-memory', 'a'.repeat(64) + '.lock.sqlite')
+  const profile = join(home, 'p'.repeat(Math.max(1, 257 - home.length - suffix.length - 2)))
+  db = join(profile, 'project-memory.sqlite3')
+  put('onboarding/overview', 'first draft')
+  const directory = sync()
+  expect(readFileSync(join(directory, 'onboarding', 'overview.md'), 'utf8')).toBe('first draft')
+  expect(sync()).toBe(directory)
+})
+
 const io = vi.hoisted(() => ({ before: (_from: string, _to: string) => {} }))
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()

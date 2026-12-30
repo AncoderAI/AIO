@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, toNamespacedPath } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { projectMemory } from './project-memory'
 
@@ -152,7 +152,8 @@ function syncFiles(db: DatabaseSync, dbPath: string, projectId: string) {
   ensureDirectory(root)
   const lockPath = `${directory}.lock.sqlite`
   for (const suffix of ['', '-journal', '-wal', '-shm']) inspect(lockPath + suffix)
-  const lock = new DatabaseSync(lockPath)
+  // SQLite also opens journal paths that can exceed MAX_PATH in deep Windows profiles.
+  const lock = new DatabaseSync(toNamespacedPath(lockPath))
   try {
     // Keep the lock independent of the service's own write transactions.
     lock.exec('BEGIN IMMEDIATE')
