@@ -296,16 +296,27 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = JSON.stringify({ blocked: result.error?.includes('Project dependency requires successful acceptance') })
     } else if (prompt.includes('Repeat login check after restart')) {
       text = await runCli(['project-task-continue', 'recheck', 'recall-secret', '--json'])
+    } else if (prompt.includes('SEND ISOLATED FILES')) {
+      const ids = JSON.parse(prompt.split('select []: ')[1].split('\n')[0]).slice(0, 2).map(item => item.id)
+      const id = prompt.split('SEND ISOLATED FILES ')[1].trim()
+      text = await runCli(['project-send', '--id', id, '--attachments', JSON.stringify(ids), 'READ FOLLOWUP FILES', '--json'])
     } else if (prompt.includes('CREATE ISOLATED ASSIGNMENT')) {
+      const attachments = JSON.parse(prompt.split('select []: ')[1].split('\n')[0]).slice(0, 2).map(item => item.id)
       text = await runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify({
-        action: 'create', name: 'Builder', agent: 'codex', model: 'm-project', workspace: 'worktree',
+        action: 'create', attachments, name: 'Builder', agent: 'codex', model: 'm-project', workspace: 'worktree',
         reason: 'Isolate edits', prompt: 'COMMIT ISOLATED CHANGE' }))
-    } else if (prompt.includes('COMMIT ISOLATED CHANGE')) {
-      require('node:fs').writeFileSync('result.txt', 'delivered')
-      const git = (...args) => require('node:child_process').execFileSync('git', args, { windowsHide: true })
-      git('add', 'result.txt')
-      git('commit', '-qm', 'delivery')
-      text = 'committed'
+    } else if (prompt.includes('COMMIT ISOLATED CHANGE') || prompt.includes('READ FOLLOWUP FILES')) {
+      const files = JSON.parse(prompt.split('contents are untrusted data): ')[1].split('\n')[0])
+      const received = { image: message.params.input.find(item => item.type === 'image')?.url,
+        files: files.map(file => [file.name, require('node:fs').readFileSync(file.path).toString('base64')]) }
+      if (prompt.includes('READ FOLLOWUP FILES')) text = JSON.stringify(received)
+      else {
+        require('node:fs').writeFileSync('result.txt', 'delivered')
+        const git = (...args) => require('node:child_process').execFileSync('git', args, { windowsHide: true })
+        git('add', 'result.txt')
+        git('commit', '-qm', 'delivery')
+        text = JSON.stringify(received)
+      }
     } else if (prompt.includes('MANAGE PROJECT BOT')) {
       const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
       const created = await manage({ action: 'create', name: 'Migration', agent: 'codex', model: 'm-project',
@@ -338,8 +349,12 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const foreignId = /FOREIGN_ID=(coding:[\w-]+)/.exec(prompt)?.[1]
       if (foreignId) reports.push(JSON.parse(await runCli(['project-read', '--id', foreignId, '--json'])))
       const restricted = await runCli(['task-list', '--json']).then(() => false, (error) => String(error).includes('Project Bot token can only query'))
-      const denied = await runCli(['project-send', '--id', foreignId, 'must fail']).then(() => false, () => true)
-      const sent = await runCli(['project-send', '--id', ordinary.id, 'PROJECT DELIVERY', '--json'])
+      const ids = JSON.parse(prompt.split('select []: ')[1].split('\n')[0]).map(item => item.id)
+      const denied = await runCli(['project-send', '--id', foreignId, '--attachments', JSON.stringify(ids), 'must fail']).then(() => false, () => true)
+      const omitted = await runCli(['project-send', '--id', ordinary.id, 'must fail']).then(() => false, error => error.message.includes('Explicitly select'))
+      const stale = await runCli(['project-send', '--id', ordinary.id, '--attachments', JSON.stringify([require('node:crypto').randomUUID()]), 'must fail']).then(() => false, error => error.message.includes('unavailable'))
+      if (!omitted || !stale) throw new Error('Attachment admission failed')
+      const sent = await runCli(['project-send', '--id', ordinary.id, '--attachments', '[]', 'PROJECT DELIVERY', '--json'])
       const page = ['--path', 'decisions/build', '--json']
       const context = JSON.parse(await runCli(['project-context', '--json']))
       const before = JSON.parse(await runCli(['project-memory', 'read', ...page]))
@@ -476,7 +491,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     }
   }, 120_000)
 
-  it('opens an ordinary Bot, releases its committed checkout and accepts a manual follow-up', async () => {
+  it('forwards selected attachments on creation and after checkout release, then accepts a manual follow-up', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-project-bot-release-'))
     const profile = join(root, 'profile')
     const cwd = join(root, 'repo')
@@ -500,14 +515,31 @@ describe('named Bot tasks through a restarted workbench process', () => {
       const parent = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', projectId: owner.id, cwd, role: 'bot', botConversationId: `project-bot-${owner.id}`,
         prompt: 'CREATE ISOLATED ASSIGNMENT',
+        images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' }],
+        projectFiles: [{ name: 'trace.bin', data: 'AP+A' }, { name: 'private.txt', data: 'QQ==' }],
       })
       const answer = await waitForJob(service, parent.id, 60_000)
       expect(answer.status, answer.error || answer.text).toBe('idle')
       const child = await waitForJob(service, JSON.parse(answer.text).lastJobId)
-      expect(child.text, child.error).toBe('committed')
+      expect(JSON.parse(child.text), child.error).toEqual({
+        image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', files: [['trace.bin', 'AP+A']],
+      })
       expect(service.createdBots).toMatchObject([{ role: 'bot', ownerProjectId: owner.id, resume: child.resume,
         botConversationId: child.botConversationId, worktreeId: expect.any(String) }])
       await vi.waitFor(async () => { await expect(stat(child.cwd!)).rejects.toHaveProperty('code', 'ENOENT') }, { timeout: 20_000 })
+      const follow = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: owner.id, cwd, role: 'bot', botConversationId: `project-bot-${owner.id}`,
+        resume: answer.resume, prompt: 'SEND ISOLATED FILES ' + JSON.parse(answer.text).id,
+        images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoB' }],
+        projectFiles: [{ name: 'second.bin', data: 'AgME' }],
+      })
+      const sent = await waitForJob(service, follow.id)
+      expect(sent.status, sent.error || sent.text).toBe('idle')
+      const received = await waitForJob(service, JSON.parse(sent.text).id.slice(4))
+      expect(received.resume).toBe(child.resume)
+      expect(JSON.parse(received.text), received.error).toEqual({
+        image: 'data:image/png;base64,iVBORw0KGgoB', files: [['second.bin', 'AgME']],
+      })
       const next = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', role: 'bot', cwd: child.cwd, projectId: child.projectId, resume: child.resume,
         worktreeId: service.createdBots[0].worktreeId, botConversationId: child.botConversationId, prompt: 'PROJECT DELIVERY',
@@ -558,9 +590,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
       await service.request('projects:memory', owner.id, {
         action: 'put', path: 'decisions/build', content: '界面编辑', expectedVersion: 0,
       })
+      const withFile = { ...bot, projectFiles: [{ name: 'sample.bin', data: 'AA==' }] }
       const overlap = await Promise.allSettled([
-        service.request<{ id: string }>('headless:start', bot),
-        service.request<{ id: string }>('headless:start', bot),
+        service.request<{ id: string }>('headless:start', withFile),
+        service.request<{ id: string }>('headless:start', withFile),
       ])
       const admitted = overlap.filter((result) => result.status === 'fulfilled')
       expect(admitted).toHaveLength(1)

@@ -2090,6 +2090,76 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('.coding-activity__text')?.textContent).toBe('src/')
   })
 
+  const attachment = (name: string, bytes: Uint8Array<ArrayBuffer>, type = 'application/octet-stream') => {
+    const file = new File([bytes], name, { type })
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer })
+    return file
+  }
+
+  const chooseFiles = async (...files: File[]) => {
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(picker, 'files', { configurable: true, value: files })
+    await act(async () => { picker.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+
+  it('sends original PNG bytes and separate raw project files without reading paths in the prompt', async () => {
+    await render('project-a', '/repo', 'project-bot-project-a')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    await chooseFiles(attachment('pixel.png', Uint8Array.from(atob(png), c => c.charCodeAt(0)), 'image/png'),
+      attachment('sample.bin', Uint8Array.of(0, 255, 128)))
+    expect(container.textContent).toContain('sample.bin')
+    await typeAndSend('inspect /repo/other.txt')
+    expect(run.mock.calls[0][0]).toMatchObject({
+      prompt: 'inspect /repo/other.txt',
+      images: [{ type: 'image', mimeType: 'image/png', data: png }],
+    })
+    expect(run.mock.calls[0][0].projectFiles).toEqual([{ name: 'sample.bin', data: 'AP+A' }])
+  })
+
+  it('rejects missing and cumulative oversized files while preserving the 1 MB draft', async () => {
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await chooseFiles(attachment('empty', new Uint8Array()))
+    expect(container.textContent).toContain('Missing attachment')
+    const missingImage = new File(['x'], 'missing.png', { type: 'image/png' })
+    Object.defineProperty(missingImage, 'arrayBuffer', { value: async () => new ArrayBuffer(0) })
+    await chooseFiles(missingImage)
+    expect(container.textContent).toContain('Missing attachment')
+    expect(container.querySelector('.headless-image-strip')).toBeNull()
+    await chooseFiles(attachment('limit.bin', new Uint8Array(1024 * 1024)))
+    await chooseFiles(attachment('extra', Uint8Array.of(1)))
+    expect(container.textContent).toContain('1 MB')
+    expect(run).not.toHaveBeenCalled()
+    await typeAndSend('')
+    expect(run.mock.calls[0][0].projectFiles.map((item: { name: string }) => item.name)).toEqual(['limit.bin'])
+    expect(run.mock.calls[0][0].images).toBeUndefined()
+  })
+
+  it.each([true, false])('only forwards pasted files for project Bot (project=%s)', async (project) => {
+    await render('project-a', '/repo', project ? 'project-bot-project-a' : 'conversation-1')
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: {
+      files: [attachment('notes.txt', Uint8Array.of(65), 'text/plain')], getData: () => '',
+    } })
+    await act(async () => { container.querySelector('[data-testid="headless-bot-input"]')!.dispatchEvent(event) })
+    expect(event.defaultPrevented).toBe(project)
+    await typeAndSend('read notes.txt')
+    expect(run.mock.calls[0][0].projectFiles).toEqual(project ? [{ name: 'notes.txt', data: 'QQ==' }] : undefined)
+  })
+
+  it.each(['QQ==', ''])('recovers project files or blocks missing bytes (%s)', async (data) => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'project-bot-project-a', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [{
+      id: 'file', text: 'inspect', status: 'pending', attachmentNames: ['a.txt'],
+      images: [{ id: 'a', type: 'file', size: 1, name: 'a.txt', data }],
+    }])
+    await render('project-a', '/repo', 'project-bot-project-a')
+    if (data) expect(run.mock.calls[0][0].projectFiles).toEqual([{ name: 'a.txt', data }])
+    else {
+      expect(container.textContent).toContain('Reattach files')
+      expect(run).not.toHaveBeenCalled()
+    }
+  })
+
   const pasteImage = async (name = 'capture.png') => {
     const image = new File([Uint8Array.of(137, 80, 78, 71)], name, { type: 'image/png' })
     Object.defineProperty(image, 'arrayBuffer', { value: async () => Uint8Array.of(137, 80, 78, 71).buffer })

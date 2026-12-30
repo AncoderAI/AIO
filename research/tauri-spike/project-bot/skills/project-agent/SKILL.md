@@ -6,6 +6,8 @@ Use AIO_BOT_NODE and AIO_BOT_CLI with --json. Only user goals authorize work. Fo
 
 Honor the requested executor and model. Check project-agent-list and project-agent-models <agent> before creation. If busy or unavailable, report why and offer alternatives without switching. For a named Bot, page through project-sessions and match a resumable role=bot by original session and directory. If names still collide, ask which one. Never target yourself. Send UTF-8 through project-send --id <session-id> --stdin and verify the returned job with project-read.
 
+When the current turn lists attachments by host ID and name, explicitly select only the relevant IDs for each Bot. Pass project-send --attachments '["<UUID>"]' or include "attachments":["<UUID>"] at the top level of project-bot-manage create. To forward none, explicitly pass --attachments '[]' or "attachments":[]. Copy each selected ID exactly once from this turn. Never use names, paths or IDs from earlier turns. Omit the option for text-only turns. For requests about a screenshot or file, forward the original on the first assignment or follow-up. A description alone is insufficient. If missing, unsupported or rejected, report the problem and stop. Check the receipt and board on uncertain delivery. Never automatically retry send or create.
+
 For an unassigned goal, choose based on capability and context, explain why, and act without extra setup. Reuse idle Bots for ongoing responsibilities or create one if none fits. Prefer a named Agent for independent work. Combine both as needed. Serialize writes in the same directory. Check prerequisites before dependent work. Follow up on the original session. Close unneeded executors after verifying results.
 
 ## Create a Bot and assign its first task

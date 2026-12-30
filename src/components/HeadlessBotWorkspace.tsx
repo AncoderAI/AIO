@@ -3,7 +3,7 @@ import { ProjectDependencyGraph, type ProjectDependencyTask } from './ProjectDep
 import { interruptedBotTurn } from '../lib/bot-interruption'
 import { usePrediction } from '@/hooks/usePrediction'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
-import { Square, Send, X } from 'lucide-react'
+import { Paperclip, Square, Send, X } from 'lucide-react'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import type { BotChoice } from './BotSelector'
 import { IconButton } from './ui'
@@ -15,6 +15,7 @@ import {
   getPendingInputActivityVersion,
   loadPendingInputs,
   loadPendingInputState,
+  MAX_PROJECT_FILE_BYTES,
   registerActivePendingInput,
   removePendingInput,
   removePendingInputQueue,
@@ -30,7 +31,7 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { projectBotConversationId } from '@/lib/project-bot'
 import { useStableCallback } from '@/hooks/useStableCallback'
-import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
+import { base64FromBuffer, isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
 import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction, PromptImage, SkillRecord } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
@@ -62,6 +63,16 @@ interface HeadlessBotMessage {
 }
 
 type DraftImage = NonNullable<PendingInput['images']>[number]
+
+function promptAttachments(items: DraftImage[] = [], projectBot: boolean) {
+  const images: PromptImage[] = []
+  const projectFiles: NonNullable<HeadlessStartOptions['projectFiles']> = []
+  for (const item of items) {
+    if (item.type === 'image') images.push({ type: item.type, mimeType: item.mimeType, data: item.data })
+    else if (projectBot) projectFiles.push({ name: item.name, data: item.data })
+  }
+  return { ...(images.length ? { images } : {}), ...(projectFiles.length ? { projectFiles } : {}) }
+}
 
 interface RestoredImage {
   id: string
@@ -101,8 +112,8 @@ function restoredMessages(messages: HeadlessSession['messages'], provider: Headl
 function ImagePreview({ image, onRemove }: { image: MessageImage; onRemove?(): void }) {
   const { t } = useI18n()
   const prompt = isDraftImage(image) ? image : image.prompt
-  const url = `data:${prompt.mimeType};base64,${prompt.data}`
-  return <span className="headless-image-preview" title={image.name}>
+  const url = prompt.type === 'image' ? `data:${prompt.mimeType};base64,${prompt.data}` : undefined
+  return <span className={url ? 'headless-image-preview' : undefined} title={image.name}>
     {url ? <img src={url} alt={image.name} /> : <span>{image.name}</span>}
     {onRemove ? <IconButton size="small" label={t('composer.attachments.removeNamed', { name: image.name })} onClick={onRemove}><X size={12} /></IconButton> : null}
   </span>
@@ -757,6 +768,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     renderScopes(latestScopes.current)
   }
   const readingImages = useRef(new Map<string, Promise<void>>())
+  const projectFilePicker = useRef<HTMLInputElement>(null)
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
@@ -786,6 +798,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const queueSequence = useRef(0)
   const restoreInput = (entry: PendingInput): QueuedMessage => {
     const missing = entry.attachmentNames?.some((name, index) => entry.images?.[index]?.name !== name)
+      || (!projectBot && entry.images?.some((item) => item.type === 'file'))
     return {
       id: ++queueSequence.current,
       persistenceId: entry.id,
@@ -1392,32 +1405,49 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     savePendingNow(latest ?? scope)
   }, [choice, cwd, key, pendingHandoff, pendingInputStorageKey, pendingSaveErrorMessage, persistedJobId, persistedQueuePaused, persistedResume, scope?.pendingDelivery, scope?.queued, scope?.handoffRequest, sourceBranch, sourceCwd])
 
-  const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+  const pasteAttachments = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!key || !canCompose) return
     const itemFiles = Array.from(event.clipboardData.items ?? []).flatMap((item) => {
       const file = item.kind === 'file' ? item.getAsFile() : null
       return file ? [file] : []
     })
-    const files = (itemFiles.length ? itemFiles : Array.from(event.clipboardData.files ?? [])).filter((file) => /^image\//i.test(file.type))
+    const files = (itemFiles.length ? itemFiles : Array.from(event.clipboardData.files ?? [])).filter((file) => projectBot || /^image\//i.test(file.type))
     if (!files.length) return
     if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+    addAttachments(files)
+  }
+
+  const addAttachments = (files: File[]) => {
+    if (!key || !canCompose || !files.length) return
     const previous = readingImages.current.get(key)
     const ingest = async () => {
       await previous
       const existing = latestScopes.current[key]?.images ?? []
-      const unsupported = files.find((file) => !isComposerImage(file))
-      const size = [...existing, ...files].reduce((sum, image) => sum + image.size, 0)
-      const error = unsupported ? t('composer.attachment.unsupportedSingle', { name: unsupported.name })
+      const unsupported = files.find((file) => /^image\//i.test(file.type) && !isComposerImage(file))
+      const fileBytes = existing.reduce((sum, item) => sum + (item.type === 'file' ? item.size : 0), 0)
+        + files.reduce((sum, file) => sum + (isComposerImage(file) ? 0 : file.size), 0)
+      const size = [...existing, ...files].reduce((sum, image) => sum + image.size, 0) - fileBytes
+      const missing = locale === 'zh-CN' ? '附件名称或内容缺失，请重新添加。' : 'Missing attachment name or content. Reattach the file.'
+      const error = projectBot && files.some((file) => !file.name.trim() || !file.size) ? missing
+        : fileBytes > MAX_PROJECT_FILE_BYTES ? (locale === 'zh-CN' ? '普通文件总大小不能超过 1 MB。' : 'Files cannot exceed 1 MB in total.')
+        : unsupported ? t('composer.attachment.unsupportedSingle', { name: unsupported.name })
         : existing.length + files.length > MAX_COMPOSER_FILE_COUNT ? t('composer.images.tooManyFiles', { max: MAX_COMPOSER_FILE_COUNT })
         : size > MAX_COMPOSER_IMAGE_SOURCE_BYTES ? t('composer.images.tooLarge') : undefined
       if (error) {
         patch(key, (current) => ({ ...current, error }))
         return
       }
-      const incoming = await Promise.all(files.map(async (file, index) => ({
-        id: crypto.randomUUID(), size: file.size, name: file.name || t('composer.images.fallbackImageName', { index: index + 1 }),
-        ...await readPromptImage(file),
-      })))
+      const incoming = await Promise.all(files.map(async (file, index): Promise<DraftImage> => {
+        const meta = { id: crypto.randomUUID(), size: file.size, name: file.name || t('composer.images.fallbackImageName', { index: index + 1 }) }
+        if (isComposerImage(file)) {
+          const image = await readPromptImage(file)
+          if (projectBot && !image.data) throw new Error(missing)
+          return { ...meta, ...image }
+        }
+        const buffer = await file.arrayBuffer()
+        if (buffer.byteLength !== file.size) throw new Error(missing)
+        return { ...meta, type: 'file', data: base64FromBuffer(buffer) }
+      }))
       if (!mounted.current) return
       onDraftContentChange?.(true)
       patch(key, (current) => ({ ...current, images: [...(current.images ?? []), ...incoming] }))
@@ -1486,7 +1516,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     const current = latestScopes.current[key]
     if (!current) return
     const images = current.images
-    const text = withSelectedSkills(current.draft, current.selectedSkills ?? [], locale) || (images?.length ? t('composer.images.describe') : '')
+    const text = withSelectedSkills(current.draft, current.selectedSkills ?? [], locale) || (images?.some((item) => item.type === 'file')
+      ? locale === 'zh-CN' ? '请查看附件。' : 'Review the attachments.'
+      : images?.length ? t('composer.images.describe') : '')
     if (!text) {
       if (!busy && current.queuePaused && current.queued?.length && !current.handoffBlocked) {
         patch(key, (previous) => ({ ...previous, queuePaused: false }))
@@ -1516,7 +1548,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
       return
     }
-    const frame = { prompt: text, images: images?.map(({ type, mimeType, data }) => ({ type, mimeType, data })) }
+    const frame = { prompt: text, ...promptAttachments(images, projectBot) }
     if (text.length > 1024 * 1024 || new TextEncoder().encode(JSON.stringify(frame)).byteLength >= 2 * 1024 * 1024) {
       setActionError({ key, message: locale === 'zh-CN' ? '输入过长，未发送。请缩短文字或减少图片，原稿已保留。' : 'Input too large. Shorten the text or remove images. Your draft has been retained.' })
       return
@@ -1629,11 +1661,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (fromDraft && !projectBot) onMessageAccepted?.(message.text)
       const run = window.prime?.headless?.run
       if (!run) throw new Error(role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable)
-      const images = message.images?.map(({ type, data, mimeType }) => ({ type, data, mimeType })) ?? []
       const route = resolveModelRoute ? await resolveModelRoute(choice, model) : model
       patch(key, (current) => ({ ...current, modelRoute: route }))
       const options: HeadlessStartOptions = {
-        ...(images.length ? { images } : {}),
+        ...promptAttachments(message.images, projectBot),
         pluginId: choice,
         projectId,
         cwd,
@@ -2580,7 +2611,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       <textarea
         {...prediction.handlers}
         ref={draftRef}
-        onPaste={pasteImages}
+        onPaste={pasteAttachments}
+        onDragOver={projectBot ? (event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() } : undefined}
+        onDrop={projectBot ? (event) => {
+          if (!event.dataTransfer.files.length) return
+          event.preventDefault()
+          event.stopPropagation()
+          addAttachments(Array.from(event.dataTransfer.files))
+        } : undefined}
         onMouseDown={preserveSelectionForRightClickPaste}
         onContextMenu={pasteIntoTextarea}
         data-testid="headless-bot-input"
@@ -2609,6 +2647,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {prediction.ghost}
       <footer>
         <div>{botPicker}</div>
+        {projectBot && <>
+          <input ref={projectFilePicker} hidden multiple type="file" onChange={(event) => {
+            addAttachments(Array.from(event.currentTarget.files ?? []))
+            event.currentTarget.value = ''
+          }} />
+          <IconButton label={locale === 'zh-CN' ? '添加附件' : 'Attach files'} disabled={!canCompose} onClick={() => projectFilePicker.current?.click()}><Paperclip size={14} /></IconButton>
+        </>}
         {busy && !hasDraft ? <IconButton label={t('headlessBot.stop')} className="headless-bot-workspace__stop" data-testid="headless-bot-cancel" onClick={() => void cancel(role !== 'bot')}><Square size={14} /></IconButton>
           : <button type="submit" className="icon-button" aria-label={t('headlessBot.send')} disabled={!canSubmit}><Send size={14} /></button>}
       </footer>

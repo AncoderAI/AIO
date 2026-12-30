@@ -71,6 +71,7 @@ import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
 import { botConversationOwnerId, parseBotConversationId, PROJECT_BOT_PREFIX, projectBotConversationId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
+import { ProjectAttachments, projectFiles, stageProjectFiles } from './project-bot/attachments'
 import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot-service'
 import { projectContext } from './project-bot/context'
 import { initializeProject } from './project-bot/onboarding'
@@ -1012,13 +1013,24 @@ async function dispatchModels(context: ServiceContext, agent: HeadlessProvider, 
 }
 
 async function sendExistingBot(context: ServiceContext, scope: RemoteScope, id: string, prompt: string, signal: AbortSignal,
-  lifecycle?: ProjectBotLifecycle, isolation?: ProjectDirectoryIsolation) {
+  lifecycle?: ProjectBotLifecycle, isolation?: ProjectDirectoryIsolation, forwarded?: Pick<HeadlessStartOptions, 'images' | 'projectFiles'>) {
   const [options, delivery] = await Promise.all([projectBotTarget({
     store: context.store, agentWorktrees: context.agentWorktrees, headless: context.headless,
     readSession: (history, target, before, limit) => readProjectHeadlessSession(context, history, target, before, limit),
   }, context.botConversations, scope, id, prompt), lifecycle?.delivery(scope, id) ?? {}])
   signal.throwIfAborted()
-  const startOptions = { ...options, ...delivery }
+  // Directory isolation canonicalizes its lease path. A released checkout has no path yet.
+  if (isolation && options.worktreeId) {
+    await context.settlingWorktreeProjects.get(options.projectId)
+    const tree = await context.agentWorktrees.findByProjectId(options.projectId)
+    if (!tree || tree.id !== options.worktreeId || tree.ownerProjectId !== scope.projectId
+      || tree.trash || tree.disposeRequestedAt || relative(tree.cwd, options.cwd) !== '') {
+      throw new Error('Target Bot worktree unavailable')
+    }
+    signal.throwIfAborted()
+    if (tree.released) await restoreHeadlessWorktree(context, tree)
+  }
+  const startOptions = { ...options, ...delivery, ...forwarded }
   const start = () => dispatch(context, { id, channel: 'headless:start', args: [startOptions] }, signal) as Promise<HeadlessJob>
   const job = isolation
     ? await isolation.startJob(startOptions.cwd, signal, start, jobId => context.headless.get(jobId).status === 'running')
@@ -1170,6 +1182,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           cwd: requireString(first.cwd, 'project directory', { min: 1, max: 4096 }),
           prompt: requireString(first.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
           images: validatePromptImages(first.images),
+          projectFiles: projectFiles(first.projectFiles),
           ...(first.model !== undefined ? { model: requireString(first.model, 'model', { min: 1, max: 256, trim: true }) } : {}),
           codexReasoningEffort: parseCodexReasoningEffort(first.pluginId, first.codexReasoningEffort),
           resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
@@ -1179,6 +1192,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           worktreeId: first.worktreeId === undefined ? undefined : requireId(first.worktreeId, 'worktree id'),
           worktreeMode: first.worktreeMode === 'optional' || first.worktreeMode === 'managed' ? first.worktreeMode : undefined,
         }
+        if (options.projectFiles?.length && options.role !== 'bot') throw new Error('Project files require a Bot turn')
         await checkProjectBotResume(context.botConversations, options)
         if (options.botConversationId?.startsWith(PROJECT_BOT_PREFIX)) {
           if (options.worktreeId !== undefined) throw new TypeError('Project Bot cannot use a session worktree')
@@ -2248,6 +2262,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     getConfiguredLimit: () => store.getSettings().headlessMaxActiveJobs,
   })
   const pendingBotSessions = new Map<string, (job: HeadlessJob) => void>()
+  const stagedFiles = new Map<string, Awaited<ReturnType<typeof stageProjectFiles>>>()
   headless = new HeadlessService({
     capacityController: headlessCapacity,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
@@ -2289,14 +2304,24 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       const projectBot = conversationId === projectBotConversationId(projectId)
       const memory = await prepareProjectMemory(context, projectId, projectBot, turn?.prompt ?? '',
         JSON.stringify([projectId, conversationId, turn?.pluginId]), turn?.resume)
+      const attachments = projectBot && (turn?.images?.length || turn?.projectFiles?.length)
+        ? new ProjectAttachments(turn.images, turn.projectFiles) : undefined
       const bot = await context.botControl?.prepare(
-        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary, { withYieldedCapacity, projectBot },
+        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary, { withYieldedCapacity, projectBot, attachments },
       )
       if (!bot) throw new Error('Bot control service is unavailable')
+      if (!projectBot && turn?.projectFiles?.length) {
+        try { stagedFiles.set(bot.id, await stageProjectFiles(turn.projectFiles)) }
+        catch (error) {
+          await context.botControl?.close(bot.id)
+          throw error
+        }
+      }
       return {
         id: bot.id,
         environment: { ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
-        systemPrompt: (projectBot ? PROJECT_BOT_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT) + memory.text,
+        systemPrompt: (projectBot ? PROJECT_BOT_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT) + memory.text
+          + (attachments?.instructions ?? stagedFiles.get(bot.id)?.instructions ?? ''),
         commitMemory: memory.commit,
       }
     },
@@ -2311,7 +2336,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         systemPrompt: FOLLOW_UP_SYSTEM_PROMPT,
       }
     },
-    closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
+    closeBot: async (id) => {
+      const files = stagedFiles.get(id)
+      stagedFiles.delete(id)
+      try { await context.botControl?.close(id) }
+      finally { await files?.dispose().catch(error => diagnostic(errorMessage(error))) }
+    },
     diagnostic: (message) => diagnostic(message),
     publish: (job: HeadlessJob) => {
       if (job.status !== 'running') projectDirectoryIsolation.settleJob(job.id)
@@ -2751,7 +2781,9 @@ After context compaction or a restart, use task-list --json to find your existin
     },
     manageProjectBot: async (scope, input, signal) => {
       await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))
-      const result = await projectBotLifecycle.manage(scope, input, signal)
+      const { attachments, ...owner } = scope
+      const forwarded = input.action === 'create' ? (attachments ?? new ProjectAttachments()).select(input.attachments) : undefined
+      const result = await projectBotLifecycle.manage({ ...owner, forwarded }, input, signal)
       if (input.action === 'create' && isRecord(result) && typeof result.lastJobId === 'string') {
         // A tab notification must never turn an already accepted job into a failed dispatch.
         try {
@@ -2768,8 +2800,8 @@ After context compaction or a restart, use task-list --json to find your existin
       }
       return result
     },
-    sendProjectBot: (scope, id, prompt, signal) => sendExistingBot(
-      context, scope, id, prompt, signal, projectBotLifecycle, projectDirectoryIsolation,
+    sendProjectBot: ({ attachments, ...scope }, id, prompt, signal, ids) => sendExistingBot(
+      context, scope, id, prompt, signal, projectBotLifecycle, projectDirectoryIsolation, (attachments ?? new ProjectAttachments()).select(ids),
     ),
     executorDefaults: (projectId, cwd, agent, model, signal) => executorDefaults(context, projectId, cwd, agent, model, signal),
     recoveryPrompt: (rows, task, cwd, signal, projectId, ownerId) =>

@@ -28,7 +28,7 @@ interface ProjectBotRecord {
 
 interface ProjectBotLifecycleState { version: 1; bots: ProjectBotRecord[] }
 
-export interface ProjectBotLifecycleScope { projectId: string; cwd: string; ownerId: string }
+export interface ProjectBotLifecycleScope { projectId: string; cwd: string; ownerId: string; forwarded?: Pick<HeadlessStartOptions, 'images' | 'projectFiles'> }
 
 export interface ProjectBotLifecycleDependencies {
   start(options: HeadlessStartOptions, signal: AbortSignal, name: string, reason: string, workspace?: 'worktree'): Promise<HeadlessJob>
@@ -111,6 +111,7 @@ export class ProjectBotLifecycle {
     const now = new Date().toISOString()
     const conversationId = randomUUID()
     const started = await this.dependencies.start({
+      ...scope.forwarded,
       pluginId: input.agent, projectId: scope.projectId, cwd: path, prompt: input.prompt,
       model: input.model, role: 'bot', botConversationId: conversationId,
     }, signal, input.name, input.reason, input.workspace)

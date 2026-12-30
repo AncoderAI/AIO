@@ -14,6 +14,12 @@ const baseline = [
   'usage-worker-client type-import project-bot/usage',
   'usage/index import project-bot/usage',
 
+  // Attachment forwarding already shipped on main (012ea84a).
+  'bot-cli import project-bot/management',
+  'bot-control import-type project-bot/attachments',
+  'headless-service import project-bot/attachments',
+  'workbench-service import project-bot/attachments',
+
   'bot-control import project-bot/commands',
   'bot-control import project-bot/agent-access',
   'bot-control import project-bot/handoff',

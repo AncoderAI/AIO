@@ -7,6 +7,7 @@ import { isTerminalAgent } from './cli-plugins/adapters'
 import type { BotQueueAgent } from './bot-task-queue'
 import type { NamedBotTaskAgent } from './named-bot-tasks'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery } from './project-bot/commands'
+import { projectAttachmentIds } from './project-bot/management'
 import type { ProjectBotCommand } from './project-bot/commands'
 
 type ProjectTaskCommand = 'project-agent-list' | 'project-agent-models' | 'project-task-plan' | 'project-task-list' | 'project-task-wait' | 'project-task-continue'
@@ -39,7 +40,7 @@ Usage:
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-overview [--offset <n> --snapshot <snapshot>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
-  aio-bot project-send --id <session-id> <prompt>|--stdin [--depends-on <json>] [--json]
+  aio-bot project-send --id <session-id> <prompt>|--stdin [--attachments <json-string-array>] [--depends-on <json>] [--json]
   aio-bot project-bot-manage|project-task-manage|project-control|project-accept|project-tool --stdin [--json]
   aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
@@ -169,6 +170,12 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     return { command, args, json }
   }
   if (command === 'project-send') {
+    const index = values.indexOf('--attachments')
+    if (index >= 0) {
+      if (values.lastIndexOf('--attachments') !== index) fail('Duplicate --attachments')
+      dependencies.attachments = projectAttachmentIds(JSON.parse(values[index + 1]))
+      values.splice(index, 2)
+    }
     const [flag, id, prompt] = values
     if (values.length !== 3 || flag !== '--id' || !isProjectSessionId(id)
       || !prompt.trim() || (prompt.startsWith('--') && prompt !== '--stdin')) {
@@ -771,6 +778,10 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
     if (parsed.command === 'project-bot-manage' || parsed.command === 'project-task-manage' || parsed.command === 'project-control' || parsed.command === 'project-accept' || parsed.command === 'project-tool') {
       const input = JSON.parse(value)
       if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Expected a management JSON object')
+      if (parsed.command === 'project-bot-manage' && 'attachments' in input) {
+        if (input.action !== 'create') fail('Only Bot creation accepts attachments')
+        projectAttachmentIds(input.attachments)
+      }
       parsed.args = input
     } else if (parsed.command === 'task-plan' || parsed.command === 'task-team' || parsed.command === 'project-task-plan') {
       let plan: unknown
