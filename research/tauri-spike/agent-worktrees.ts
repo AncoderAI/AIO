@@ -18,7 +18,7 @@ import { errorMessage, isRecord } from '../../electron/main/validation'
 import { runProcess, userGitPushEnvironment } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 import { assertGitAncestor } from './git-ancestry'
-import { hasGitOperation, hasProtectedIndexEntries } from './worktree-removal-safety'
+import { hasGitOperation, hasProtectedIndexEntries, hasRemovalBlocker } from './worktree-removal-safety'
 
 interface AgentWorktreeState {
   version: 1
@@ -567,8 +567,12 @@ export class AgentWorktreeManager {
     if (!record || !record.trash || record.trash.trashedAt !== trashedAt || record.released
       || record.disposeRequestedAt || record.restoringHead || record.residueToken || !canRelease()
       || record.branch !== `aio/session/${basename(record.cwd)}`
-      || relative(await projectWorktreeDirectory(owner.cwd), dirname(record.cwd)) !== ''
-      || relative(await realpath(record.cwd), record.cwd) !== '') return false
+      || relative(await projectWorktreeDirectory(owner.cwd), dirname(record.cwd)) !== '') return false
+    const canonical = await realpath(record.cwd).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    if (!canonical || relative(canonical, record.cwd) !== '') return false
     return this.releaseCheckout(record, owner.cwd, () => record.trash?.trashedAt === trashedAt
       && !record.disposeRequestedAt && canRelease())
   }
@@ -974,7 +978,7 @@ export class AgentWorktreeManager {
       const linked = worktrees.find((tree) => relative(tree.path, record.cwd) === '')
       let commit = record.disposeCommit
       if (linked) {
-        if (linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
+        if (linked.locked || linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
         if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return keepWorktree()
         // A pruned checkout keeps its Git link but has no directory to inspect.
         // Removing its stale registration is safe once the branch tip is known.
@@ -983,7 +987,19 @@ export class AgentWorktreeManager {
           (error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? 'missing' as const : 'unknown' as const,
         )
         if (checkout === 'occupied' || checkout === 'unknown') return keepWorktree()
-        if (checkout === 'present' && (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd))) return keepWorktree()
+        if (checkout === 'missing') {
+          // Git can remove a stale registration even when its index holds staged work.
+          if (!linked.prunable || record.branch !== `aio/session/${basename(record.cwd)}`) return keepWorktree()
+          const common = await runWorktreeGit(owner.cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], options)
+          if (common.code !== 0 || common.timedOut || common.outputExceeded) return keepWorktree()
+          const gitDir = join(common.stdout.trimEnd(), 'worktrees', basename(record.cwd))
+          if (relative(await realpath(gitDir), gitDir) !== ''
+            || relative(resolve(gitDir, (await readFile(join(gitDir, 'gitdir'), 'utf8')).trimEnd()), join(record.cwd, '.git')) !== ''
+            || !(await lstat(join(gitDir, 'index'))).isFile()) return keepWorktree()
+          const staged = await runWorktreeGit(owner.cwd, [`--git-dir=${gitDir}`, 'diff-index', '--cached', '--quiet', linked.head, '--'], options)
+          if (staged.code !== 0 || staged.timedOut || staged.outputExceeded) return keepWorktree()
+        }
+        if (checkout === 'present' && await hasRemovalBlocker(record.cwd)) return keepWorktree()
         if (checkout === 'present') {
           const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: record.cwd })
           if (status.stdout) return keepWorktree()
@@ -1001,10 +1017,30 @@ export class AgentWorktreeManager {
         if (record.disposeRequestedAt !== requestedAt) return false
         commit = linked.head
         if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
-        if (checkout === 'present' && (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd))) return keepWorktree()
+        if (checkout === 'present' && await hasRemovalBlocker(record.cwd)) return keepWorktree()
         const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', record.cwd], { ...options, cwd: owner.cwd })
         if (removed.code !== 0 || removed.timedOut) return false
       } else {
+        // External git worktree remove/prune leaves no AIO disposal intent.
+        // Only reconcile an absent managed path and an unchanged (or absent) ref.
+        if (expectedTrash && !requestedAt && !commit) {
+          if (record.branch !== `aio/session/${basename(record.cwd)}`
+            || relative(await projectWorktreeDirectory(owner.cwd), dirname(record.cwd)) !== ''
+            || worktrees.some(tree => tree.branch === record.branch)
+            || await lstat(record.cwd).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false
+          const tip = await runWorktreeGit(owner.cwd, ['rev-parse', '--verify', '--quiet', ref], options)
+          if (tip.timedOut || tip.outputExceeded || (tip.code !== 1 && (tip.code !== 0 || tip.stdout.trim() !== record.baseCommit))) return false
+          if (!await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
+          if ((await listGitWorktrees(owner.cwd)).some(tree => tree.branch === record.branch || relative(tree.path, record.cwd) === '')
+            || await lstat(record.cwd).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false
+          if (tip.code === 0) {
+            const removed = await runWorktreeGit(owner.cwd, ['update-ref', '-d', ref, record.baseCommit], options)
+            if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
+          }
+          this.state.worktrees = this.state.worktrees.filter(item => item.id !== id)
+          await this.persist()
+          return true
+        }
         if (!requestedAt || !commit || worktrees.some((tree) => tree.branch === record.branch)) return keepWorktree()
         if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
         // An unlinked directory can have been reused. Remove only an empty,

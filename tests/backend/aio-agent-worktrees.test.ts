@@ -474,6 +474,56 @@ describe('AgentWorktreeManager', () => {
       return { root, cwd, manager, bot, entry }
     }
 
+    it('restores a deleted archive directory without losing its registered index or unrelated worktrees', async () => {
+      const { root, manager, cwd, bot, entry } = await archivedBot()
+      const other = await retainedIntegration(cwd)
+      await rm(other.path, { recursive: true })
+      await writeFile(join(bot.cwd, 'shared.txt'), 'staged\n')
+      await git(bot.cwd, 'add', 'shared.txt')
+      await rm(bot.cwd, { recursive: true })
+
+      expect(await manager.releaseArchived(cwd, bot.id, entry.trashedAt, () => true)).toBe(false)
+      expect(await manager.discardClean(cwd, bot.id, undefined, entry.trashedAt)).toBe(false)
+      expect(await manager.restoreTrash(cwd, bot.id)).toEqual(entry)
+      expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+      expect((await git(bot.cwd, 'show', ':shared.txt')).stdout.trim()).toBe('staged')
+      expect((await readFile(join(bot.cwd, 'shared.txt'), 'utf8')).trim()).toBe('staged')
+      expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout).toContain(`branch refs/heads/${other.branch}`)
+      expect(await managerFor(root).listTrash()).toEqual([])
+    }, 60_000)
+
+    it('preserves the archive and registration when the missing checkout is locked', async () => {
+      const { manager, cwd, bot, entry } = await archivedBot()
+      await git(cwd, 'worktree', 'lock', '--reason', 'offline', bot.cwd)
+      await rm(bot.cwd, { recursive: true })
+      await expect(manager.restoreTrash(cwd, bot.id)).rejects.toThrow(/lock/i)
+      await expect(stat(bot.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+      expect(await manager.listTrash()).toEqual([entry])
+      expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout).toContain('locked offline')
+    }, 60_000)
+
+    it.each(['reused path', 'branch elsewhere', 'unmerged tip'])(
+      'keeps an externally unlinked archive with a %s',
+      async reason => {
+        const { root, manager, cwd, bot, entry } = await archivedBot()
+        if (reason === 'unmerged tip') await git(bot.cwd, 'commit', '--allow-empty', '-qm', 'unmerged')
+        const head = (await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+        await git(cwd, 'worktree', 'remove', '--', bot.cwd)
+        if (reason === 'reused path') {
+          await mkdir(bot.cwd)
+          await writeFile(join(bot.cwd, 'local.txt'), 'keep')
+        }
+        if (reason === 'branch elsewhere') await git(cwd, 'worktree', 'add', '-q', join(root, 'elsewhere'), bot.branch)
+
+        expect(await manager.discardClean(cwd, bot.id, undefined, entry.trashedAt)).toBe(false)
+        expect(await managerFor(root).listTrash()).toEqual([entry])
+        expect((await git(cwd, 'rev-parse', bot.branch)).stdout.trim()).toBe(head)
+        if (reason === 'reused path') expect(await readFile(join(bot.cwd, 'local.txt'), 'utf8')).toBe('keep')
+        if (reason === 'branch elsewhere') expect((await git(join(root, 'elsewhere'), 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+      },
+      60_000,
+    )
+
     it('frees a clean checkout and preserves the archived tab and branch tip for restore and reopen', async () => {
       const { root, cwd, manager, bot, entry } = await archivedBot()
       await git(bot.cwd, 'commit', '--allow-empty', '-qm', 'session tip')
@@ -558,7 +608,7 @@ describe('AgentWorktreeManager', () => {
     )
   })
 
-  it('clears an archived worktree whose checkout was removed outside AIO', async () => {
+  it.each(['directory', 'registration', 'branch'])('clears an archive after external removal of its %s', async removal => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)
     const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
@@ -568,7 +618,11 @@ describe('AgentWorktreeManager', () => {
     })).toBe(true)
     const [entry] = await manager.listTrash()
     if (!entry) throw new Error('Expected a trashed worktree')
-    await rm(record.cwd, { recursive: true, force: true })
+    if (removal === 'directory') await rm(record.cwd, { recursive: true, force: true })
+    else {
+      await git(cwd, 'worktree', 'remove', '--', record.cwd)
+      if (removal === 'branch') await git(cwd, 'branch', '-d', record.branch)
+    }
     expect(await manager.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(true)
     expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/'))
       .not.toContain(record.cwd.replaceAll('\\', '/'))
