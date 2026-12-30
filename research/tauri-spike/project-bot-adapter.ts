@@ -26,3 +26,16 @@ export function projectUsageAdapter(data: Record<string, unknown>, help: string,
     return result
   })
 }
+
+export async function projectGitRefresh<T extends { cwd?: string }, R>(receipt: () => Promise<T>,
+  track: (row: T, verify: () => Promise<void>) => Promise<R>) {
+  const row = await receipt()
+  const cwd = row.cwd
+  if (!cwd) throw new Error('Unknown project worktree receipt')
+  const verify = async () => {
+    if ((await receipt()).cwd !== cwd) throw new Error('Worktree changed')
+  }
+  const report = await track(row, verify)
+  await verify()
+  return report
+}

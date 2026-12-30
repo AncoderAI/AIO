@@ -26,7 +26,7 @@ const baseline = [
   'bot-control import project-bot/management',
   'bot-control import project-bot/context',
   'bot-control import project-bot/control',
-  'workbench-service import project-bot/routing',
+  'workbench-service import project-bot/dispatch',
   'workbench-service import project-bot/handoff',
   'workbench-service import project-bot/messaging',
   'workbench-service import project-bot/resources',
