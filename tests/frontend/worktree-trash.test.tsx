@@ -94,7 +94,7 @@ it.each(['Clean up all', 'Release all'])('allows %s on historical folders while 
     await act(async () => button('Cancel', element('[aria-modal="true"]')).click())
     expect(release).not.toHaveBeenCalled()
     await confirmBulk(action)
-    expect(release).toHaveBeenCalledExactlyOnceWith(folder)
+    expect(release).toHaveBeenCalledExactlyOnceWith(name === 'Clean up all' ? { ...folder, force: true } : folder)
     expect(clear).not.toHaveBeenCalled()
     expect(page.textContent).toContain('Released 1')
   })
@@ -114,6 +114,7 @@ it('keeps the confirmed scope and restore lock when a late trash list arrives du
     await act(async () => button('一键清理', page).click())
     const confirmation = element('[aria-modal="true"]')
     expect(confirmation.textContent).toContain('Git 分支和提交会保留')
+    expect(confirmation.textContent).toContain('未提交的改动和未跟踪的文件将丢失')
     expect(confirmation.textContent).not.toContain('永久清理')
     await act(async () => button('确认', confirmation).click())
     await act(async () => finishList([entry('late', 'alpha')]))
@@ -194,7 +195,7 @@ it('still releases confirmed historical folders when ordinary cleanup fails and 
     releaseUnassignedIntegration: release,
   }, async page => {
     await confirmBulk(button('Clean up all', page))
-    expect(release).toHaveBeenCalledExactlyOnceWith(folder)
+    expect(release).toHaveBeenCalledExactlyOnceWith({ ...folder, force: true })
     expect(page.textContent).toContain('Cleanup unavailable')
     expect(page.textContent).toContain('could not confirm the historical branch')
     expect(page.textContent).toContain('aio/retry')
@@ -240,6 +241,7 @@ it('groups worktrees by project and shows why skipped worktrees were retained', 
     expect(clear).not.toHaveBeenCalled()
     const confirmation = element('[aria-modal="true"]')
     expect(confirmation.textContent).toContain('cannot be restored')
+    expect(confirmation.textContent).toContain('unmerged branches')
     expect(button('Restore aio/third', beta).disabled).toBe(true)
     await act(async () => button('Cancel', confirmation).click())
     expect(clear).not.toHaveBeenCalled()
@@ -361,7 +363,7 @@ it('lists historical integrations separately and releases only the selected fold
   }
 })
 
-it('cleans archived worktrees and releases clean historical folders together', async () => {
+it('forces historical folder removal alongside archived worktrees and reports refusals', async () => {
   const row = entry('bulk', 'alpha')
   const released: UnassignedIntegration = {
     ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-clean',
@@ -389,6 +391,8 @@ it('cleans archived worktrees and releases clean historical folders together', a
     await confirmBulk(button('Clean up all', element('#workbench-worktree-trash')))
     expect(clear).toHaveBeenCalledOnce()
     expect(release).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledWith({ ...released, force: true })
+    expect(release).toHaveBeenCalledWith({ ...kept, force: true })
     expect(element('#workbench-worktree-trash').textContent).not.toContain(row.branch)
     expect(element('#workbench-worktree-trash').textContent).not.toContain(released.branch)
     expect(element('#workbench-worktree-trash').textContent).toContain(kept.branch)

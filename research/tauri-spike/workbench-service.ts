@@ -1668,14 +1668,18 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const records = await context.agentWorktrees.all()
       if (records.some(record => record.projectId === ownerProjectId)) return { status: 'refused' }
       const cwd = requireString(first.cwd, 'cwd', { min: 1, max: 4096 })
-      if (context.store.getProjects().some(project => project.folders.some(folder =>
-        isPathWithin(resolve(cwd), resolve(folder))))) return { status: 'refused' }
+      const available = () => !context.shuttingDown && !context.store.getProjects().some(project =>
+        project.folders.some(folder => isPathWithin(resolve(cwd), resolve(folder))))
+      if (!available()) return { status: 'refused' }
+      if (first.force === true && (await agentWorktreeOwner(context, owner.primaryFolder)).ownerProjectId !== ownerProjectId) {
+        return { status: 'refused' }
+      }
       return releaseUnassignedIntegration({
         ownerProjectId,
         branch: requireString(first.branch, 'branch', { min: 1, max: 128 }),
         cwd,
         head: requireString(first.head, 'head', { min: 40, max: 64 }),
-      }, owner.primaryFolder, records)
+      }, owner.primaryFolder, records, { force: first.force === true, available, refresh: () => context.agentWorktrees.all() })
     }
     case 'projects:restore-trashed-agent-worktree': {
       const id = requireId(first, 'worktree id')
@@ -1696,15 +1700,24 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         }
         const owner = context.store.getProjects().find((project) => project.id === entry.ownerProjectId)
         const { projectId } = entry.tab
-        const busy = context.startingWorktreeProjects.has(projectId) || context.settlingWorktreeProjects.has(projectId)
+        const busy = () => context.shuttingDown || context.startingWorktreeProjects.has(projectId) || context.settlingWorktreeProjects.has(projectId)
           || context.recoveringHeadlessProjects.has(projectId) || context.headless.isProjectRunning(projectId)
           || context.worktreeAutomation.isRunning(entry.id) || context.namedTasks?.hasActiveProject(projectId)
-        if (!owner || busy) {
+        if (!owner || busy()) {
           result.retained.push({ id: entry.id, reason: owner ? 'busy' : 'owner-unavailable' })
           continue
         }
         try {
-          if (!await context.agentWorktrees.discardClean(entry.tab.sourceCwd, entry.id, undefined, entry.trashedAt)) {
+          const canRemove = (path: string) => {
+            const projects = context.store.getProjects()
+            return !busy() && projects.some(project => project.id === owner.id)
+              && !projects.some(project => {
+                if (project.id === projectId && relative(project.primaryFolder, entry.cwd) !== '') return true
+                return project.folders.some(folder => isPathWithin(path, folder)
+                  && !(project.id === projectId && relative(path, entry.cwd) === '' && relative(path, folder) === ''))
+              })
+          }
+          if (!await context.agentWorktrees.purgeTrash(entry, canRemove)) {
             result.retained.push({ id: entry.id, reason: 'unsafe-or-unavailable' })
             continue
           }

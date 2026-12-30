@@ -1,7 +1,8 @@
-import { realpath } from 'node:fs/promises'
-import { basename, relative, resolve } from 'node:path'
+import { lstat, realpath } from 'node:fs/promises'
+import { basename, join, relative, resolve } from 'node:path'
 
 import { listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
+import { isPathWithin } from '../../electron/main/validation'
 import type { AgentWorktreeRecord, UnassignedIntegration, UnassignedIntegrationReleaseResult } from '../../src/types/api'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 import { hasRemovalBlocker } from './worktree-removal-safety'
@@ -63,11 +64,12 @@ export async function listUnassignedIntegrations(
   return inspect(ownerProjectId, repository, records)
 }
 
-/** Releases a clean historical checkout while deliberately preserving its branch and commits. */
+/** Only an explicit recycle-bin clear may discard edits. Always preserve the historical branch. */
 export async function releaseUnassignedIntegration(
   entry: UnassignedIntegration,
   repository: string,
   records: readonly AgentWorktreeRecord[],
+  options?: { force: boolean; available: () => boolean; refresh: () => Promise<AgentWorktreeRecord[]> },
 ): Promise<UnassignedIntegrationReleaseResult> {
   const current = (await inspect(entry.ownerProjectId, repository, records)).find((candidate) => (
     candidate.ownerProjectId === entry.ownerProjectId
@@ -76,20 +78,31 @@ export async function releaseUnassignedIntegration(
     && samePath(candidate.cwd, entry.cwd)
   ))
   if (!current) return { status: 'refused' }
-  if (await hasRemovalBlocker(current.cwd)) return { status: 'refused' }
-
-  const status = await runWorktreeGit(current.cwd, [
-    'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
-  ], { timeoutMs: GIT_TIMEOUT_MS, maxBytes: GIT_OUTPUT_LIMIT })
-  if (status.code !== 0 || status.timedOut || status.outputExceeded || status.stdout) return { status: 'refused' }
+  if (options?.force) {
+    if (!await lstat(join(current.cwd, '.git')).then(file => file.isFile(), () => false)) return { status: 'refused' }
+    const trees = await listGitWorktrees(current.cwd)
+    const ownerTrees = await listGitWorktrees(repository)
+    if (!samePath(trees[0].path, ownerTrees[0].path)
+      || !trees.some(tree => tree.current && !tree.locked && tree.branch === current.branch && samePath(tree.path, current.cwd))
+      || ownerTrees.some(tree => !samePath(current.cwd, tree.path) && isPathWithin(current.cwd, tree.path))) {
+      return { status: 'refused' }
+    }
+  } else {
+    if (await hasRemovalBlocker(current.cwd)) return { status: 'refused' }
+    const status = await runWorktreeGit(current.cwd, [
+      'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+    ], { timeoutMs: GIT_TIMEOUT_MS, maxBytes: GIT_OUTPUT_LIMIT })
+    if (status.code !== 0 || status.timedOut || status.outputExceeded || status.stdout) return { status: 'refused' }
+  }
 
   // Re-read Git's linkage immediately before crossing the removal boundary.
-  const linked = (await inspect(entry.ownerProjectId, repository, records)).find((candidate) => (
+  const linked = (await inspect(entry.ownerProjectId, repository, options ? await options.refresh() : records)).find((candidate) => (
     candidate.branch === current.branch && candidate.head === current.head && samePath(candidate.cwd, current.cwd)
   ))
   if (!linked) return { status: 'refused' }
-  if (await hasRemovalBlocker(current.cwd)) return { status: 'refused' }
-  const removed = await runWorktreeGit(repository, ['worktree', 'remove', '--', current.cwd], {
+  if (!options?.force && await hasRemovalBlocker(current.cwd)) return { status: 'refused' }
+  if (options && !options.available()) return { status: 'refused' }
+  const removed = await runWorktreeGit(repository, ['worktree', 'remove', ...(options?.force ? ['--force'] : []), '--', current.cwd], {
     timeoutMs: GIT_TIMEOUT_MS,
     maxBytes: GIT_OUTPUT_LIMIT,
   })
