@@ -3,7 +3,8 @@ import { defaultBotModel } from '../../research/tauri-spike/bot-model'
 import { automation } from '../../research/tauri-spike/project-bot/automation'
 import { repositoryCatalog, repositoryChoice, repositoryLinks } from '../../research/tauri-spike/project-bot/repos'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { projectMemory } from '../../research/tauri-spike/project-memory'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -113,6 +114,75 @@ it('PB09 scans tracked entries without leaking scripts, preserves edits, and hon
   expect(history[2]).toContain('manual')
   expect(history[2]).not.toContain('private-value')
 })
+
+it('PB09 skips tracked manifests covered by ignore rules before parsing', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init')
+  await writeFile(join(root, 'package.json'), 'invalid')
+  git('add', 'package.json')
+  await writeFile(join(root, '.gitignore'), 'package.json\n')
+  expect(await scanFacts(root, signal)).toEqual([])
+})
+
+it('PB09 rejects changed scan inputs during the last history read', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init')
+  const manifest = join(root, 'package.json')
+  await writeFile(manifest, JSON.stringify({ scripts: { test: 'example' } }))
+  git('add', 'package.json')
+  let reads = 0
+  const memory = { authorize, enabled: () => true, request: async (input: Record<string, unknown>) => {
+    expect(input.action).toBe('versions')
+    if (++reads === 2) await writeFile(manifest, '{}')
+    return { currentVersion: 0, items: [] }
+  } }
+  await expect(initializeProject(root, join(root, 'stamp'), memory, signal, 'scan'))
+    .rejects.toThrow('Scan inputs changed')
+})
+
+it('PB09 skips tracked junctions and multiply linked manifests', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init')
+  await mkdir(join(root, 'src'))
+  await writeFile(join(root, 'src', 'index.ts'), '')
+  await writeFile(join(root, 'package.json'), 'invalid')
+  git('add', 'src', 'package.json')
+  await rm(join(root, 'src'), { recursive: true })
+  await mkdir(join(root, 'private'))
+  await symlink(join(root, 'private'), join(root, 'src'), 'junction')
+  await link(join(root, 'package.json'), join(root, 'secret'))
+  expect(await scanFacts(root, signal)).toEqual([])
+})
+
+it('PB09 reconciles a lost put response across three rescans without a stamp', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init')
+  await writeFile(join(root, 'README.md'), 'example')
+  git('add', 'README.md')
+  const path = 'onboarding/overview'
+  const db = join(root, 'memory.sqlite')
+  const run = (input: Record<string, unknown>) => projectMemory(db, 'a', input)
+  let puts = 0
+  const scan = () => initializeProject(root, join(root, 'stamp'), {
+    authorize, enabled: () => true, request: async input => {
+      const result = run(input)
+      if (input.action === 'put') {
+        puts++
+        throw new Error('ECONNRESET')
+      }
+      return result
+    },
+  }, signal, 'scan')
+  await expect(scan()).rejects.toThrow('ECONNRESET')
+  expect(run({ action: 'read', path })).toMatchObject({ version: 1 })
+  await expect(scan()).resolves.toMatchObject({ action: 'preview' })
+  run({ action: 'put', path, content: 'manual', expectedVersion: 1 })
+  for (let i = 0; i < 2; i++) await expect(scan()).resolves.toMatchObject({ action: 'preview' })
+  expect(puts).toBe(1)
+  expect(run({ action: 'read', path })).toMatchObject({ version: 2, content: 'manual' })
+  expect(projectMemory(db, 'b', { action: 'versions', path })).toMatchObject({ currentVersion: 0 })
+  await expect(readFile(join(root, 'stamp'))).rejects.toMatchObject({ code: 'ENOENT' })
+}, 20000)
 
 it('PB10 fences a second policy writer and rechecks versions after releasing the lock', async () => {
   const path = join(root, 'policy')

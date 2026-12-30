@@ -23,18 +23,23 @@ async function localGit(cwd: string, signal: AbortSignal, args: string[]) {
 }
 
 async function scanRevision(cwd: string, signal: AbortSignal) {
+  const root = await lstat(cwd, { bigint: true })
+  if (!root.isDirectory() || root.isSymbolicLink()) throw new Error('Expected a local project directory')
   const branch = await localGit(cwd, signal, ['symbolic-ref', '-q', 'HEAD']).catch(error => {
     if (error.code !== 1) throw error
     return '' // Detached HEAD.
   })
   const head = await localGit(cwd, signal, ['rev-parse', '--revs-only', 'HEAD'])
-  return branch + head
+  return [root.dev, root.ino, branch, head].join('\0')
 }
 
 export async function scanFacts(cwd: string, signal: AbortSignal) {
   const root = await realpath(cwd)
   const stdout = await localGit(root, signal, ['ls-files', '--cached', '--directory', '-z', '--', ...entries])
-  const tracked = new Set(stdout.split('\0').map(path => path.split('/')[0]))
+  // Tracked files can become ignored after they were added to the index.
+  const ignored = await localGit(root, signal, ['ls-files', '--cached', '--ignored', '--exclude-standard', '-z', '--', ...entries])
+  const excluded = new Set(ignored.split('\0'))
+  const tracked = new Set(stdout.split('\0').filter(path => !excluded.has(path)).map(path => path.split('/')[0]))
   const facts = []
   for (const path of entries) {
     signal.throwIfAborted()
@@ -119,13 +124,14 @@ export async function initializeProject(cwd: string, stamp: string, memory: Memo
       memoryEnabled: enabled, canSave: action !== 'preview', current, baseline }, cwd, signal)
     if (!['create', 'update'].includes(draft.action)) return draft
     await memory.authorize()
-    if (await scanRevision(cwd, signal) !== revisionBefore) throw new Error('Branch changed during scan')
     signal.throwIfAborted()
     if (!memory.enabled()) return { action: 'preview', content: draft.content }
     if (draft.expectedVersion === 0) {
       const latest = await memory.request({ action: 'versions', path: page })
       if (latest.currentVersion !== 0) throw new Error('Draft changed during save')
     }
+    if (JSON.stringify(await scanFacts(cwd, signal)) !== JSON.stringify(facts)) throw new Error('Scan inputs changed')
+    if (await scanRevision(cwd, signal) !== revisionBefore) throw new Error('Branch changed during scan')
     signal.throwIfAborted()
     if (!memory.enabled()) return { action: 'preview', content: draft.content }
     // From put through stamp persistence the scan is busy but no longer cancellable.
