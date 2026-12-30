@@ -69,14 +69,19 @@ class WorkbenchProcess {
     })
   }
 
-  async close(): Promise<void> {
+  async close(expectedFailure?: string): Promise<void> {
+    if (expectedFailure) await this.ready
     const exited = new Promise<number | null>((resolveExit, reject) => {
       this.child.once('error', reject)
       this.child.once('exit', resolveExit)
     })
     this.child.stdin.end()
     const timeout = new Promise<never>((_resolve, reject) => setTimeout(() => reject(this.failure('shutdown timed out')), 30_000))
-    expect(await Promise.race([exited, timeout])).toBe(0)
+    expect(await Promise.race([exited, timeout]), this.stderr).toBe(expectedFailure ? 1 : 0)
+    if (expectedFailure) {
+      expect(this.stderr).toContain(expectedFailure)
+      expect(this.stderr).toContain('Shutdown ended with incomplete persistence')
+    }
   }
 
   async forceKill(): Promise<void> {
@@ -113,10 +118,11 @@ async function waitForFile(path: string): Promise<void> {
   throw new Error(`Timed out waiting for ${path}`)
 }
 
-async function buildSidecars(directory: string): Promise<{ service: string }> {
+async function buildSidecars(directory: string, inject: string[] = []): Promise<{ service: string }> {
   const output = join(directory, 'sidecar')
   await mkdir(output)
   await esbuild.build({
+    inject,
     entryPoints: {
       'workbench-service': resolve('research/tauri-spike/workbench-service.ts'),
       'aio-bot-cli': resolve('research/tauri-spike/bot-cli.ts'),
@@ -411,6 +417,33 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
+  it.each(['reject', 'timeout'])('PB08 reports incomplete persistence when Bot control fails to stop (%s)', async (faultMode) => {
+    const root = await mkdtemp(join(tmpdir(), 'pb08-stop-'))
+    try {
+      const fault = join(root, 'stop-fault.ts')
+      const control = resolve('research/tauri-spike/bot-control.ts')
+      await writeFile(fault, `
+        import { BotControlService } from ${JSON.stringify(control)}
+        const stop = BotControlService.prototype.stop
+        BotControlService.prototype.stop = async function () {
+          await stop.call(this)
+          if (${JSON.stringify(faultMode)} === 'timeout') {
+            await new Promise(resolve => setTimeout(resolve, 2000))
+            return
+          }
+          throw new Error('fixture: named task write failed')
+        }
+      `)
+      const { service } = await buildSidecars(root, [fault])
+      const child = new WorkbenchProcess(spawn(process.execPath, [service, join(root, 'profile'), root, '--live-cli-ui'], {
+        env: workbenchEnv(), windowsHide: true,
+      }))
+      await child.close(faultMode === 'timeout' ? 'shutdown deadline reached during Bot control stop' : 'fixture: named task write failed')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 60_000)
+
   it('retains both login outcomes and resumes the replacement after restart without replaying the failed check', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-login-review-'))
     const profile = join(root, 'profile')

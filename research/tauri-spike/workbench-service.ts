@@ -3253,15 +3253,19 @@ After context compaction or a restart, use task-list --json to find your existin
       return false
     }
     let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
     const completed = await Promise.race([
       observed,
       new Promise<boolean>((resolveTimeout) => {
-        timer = setTimeout(() => resolveTimeout(false), remaining)
+        timer = setTimeout(() => {
+          timedOut = true
+          resolveTimeout(false)
+        }, remaining)
         timer.unref?.()
       }),
     ])
     if (timer) clearTimeout(timer)
-    if (!completed) diagnostic(`[workbench-service] shutdown deadline reached during ${label}`)
+    if (!completed && timedOut) diagnostic(`[workbench-service] shutdown deadline reached during ${label}`)
     return completed
   }
   context.shuttingDown = true
@@ -3313,7 +3317,9 @@ After context compaction or a restart, use task-list --json to find your existin
   }), 500)
   context.projectSearch.cancelAll()
   context.terminalWorktreeDelivery.stop()
-  await waitForShutdown('Bot control stop', context.botControl?.stop() ?? Promise.resolve(), 500)
+  // Named task and pairing writes finalize inside Bot control stop; a failed or timed-out
+  // stop leaves that persistence unfinished and must be reported at exit.
+  const botControlStopped = await waitForShutdown('Bot control stop', context.botControl?.stop() ?? Promise.resolve(), 500)
   activeBotControl = undefined
   const codingStop = context.coding.stopAll()
   await waitForShutdown('runtime stop', Promise.all([context.agents.stopAll(), codingStop, context.terminals?.killAll(), context.codeReader.closeAll(), context.gateway.dispose(), context.initialDiscovery, ...backgroundReplies]), 1_000)
@@ -3336,7 +3342,7 @@ After context compaction or a restart, use task-list --json to find your existin
     waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),
   ])
   const closed = await waitForShutdown('workspace store shutdown', context.store.beginShutdown(), 600, shutdownDeadline)
-  if (!writesFinished || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
+  if (!writesFinished || !botControlStopped || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
 }
 
 // Source runs and single-entry test builds have no separate sidecar file.
