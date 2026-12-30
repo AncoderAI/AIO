@@ -8,7 +8,7 @@ import type { ProjectActivity } from '../project-activity'
 import { projectTaskOwner } from './agent-access'
 import { validProvider, writeProjectState } from './lifecycle'
 import { isProjectSessionId } from './commands'
-import { projectBotOverview } from '../../../src/lib/project-bot'
+import { projectBotOverview, projectReceiptGroups } from '../../../src/lib/project-bot'
 
 declare const AIO_PROJECT_OVERVIEW_SKILL: string
 
@@ -181,7 +181,7 @@ export class ProjectResults {
     if (!path) throw new Error('Project acceptance storage is unavailable')
     if (Object.keys(data).some(key => key !== 'id' && key !== 'generation')) throw new TypeError('Unexpected acceptance field')
     const { rows } = await this.read(projectId, cwd, 0, named, owns)
-    const row = projectBotOverview(rows).items.find(({ latest }) =>
+    const row = projectReceiptGroups(rows).find(({ latest }) =>
       latest.id === data.id && latest.generation === data.generation)?.latest
     if (!row || row.unconfirmed || (row.status !== 'completed' && row.status !== 'idle')) {
       throw new TypeError('Expected a current, confirmed project result')

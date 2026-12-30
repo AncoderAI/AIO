@@ -84,6 +84,10 @@ it('accepts only current confirmed receipts, reports the delta and restores it i
     await restored.restore(path)
     expect((await restored.read('p', cwd, 0, empty, allow)).rows[0].accepted).toBe(true)
     const next = { ...agent, generation: 2, id: 'new', updatedAt: new Date(2000).toISOString() }
+    const pending = { listResults: async () => [{ ...next, unconfirmed: true as const }, agent] }
+    for (const { id, generation } of [agent, next]) {
+      await expect(restored.accept('p', cwd, { id, generation }, pending, allow)).rejects.toThrow('confirmed')
+    }
     const history = { listResults: async () => [agent, next] }
     await expect(restored.accept('p', cwd, { id: agent.id, generation: 1 }, history, allow)).rejects.toThrow('confirmed')
     await restored.accept('p', cwd, { id: next.id, generation: 2 }, history, allow)

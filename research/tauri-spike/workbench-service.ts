@@ -5,7 +5,7 @@ import { resources } from './project-bot/resources'
 import { reviewCommits } from './project-bot/review'
 import { automation } from './project-bot/automation'
 import { repositoryCatalog, repositoryChoice, repositoryLinks } from './project-bot/repos'
-import { usageQuery } from './project-bot/usage'
+import { projectUsageAdapter } from './project-bot-adapter'
 import { AcpService } from './acp-service'
 import { RemoteService, type RemoteScope } from './remote-service'
 import { nativeDispatchGuide } from './cli-plugins/adapters'
@@ -2789,6 +2789,13 @@ After context compaction or a restart, use task-list --json to find your existin
       await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
       const { tool, action } = data
       const help = instructions(tool)
+      if (tool === 'usage') {
+        return projectUsageAdapter(data, help, signal, {
+          authorize: async () => { await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId)) },
+          sessions: () => projectResults.usageSessions(projectId, cwd, namedTasks),
+          query: (query, sessions) => usageWorker.query(query, sessions),
+        })
+      }
       const allowed = ['tool', 'action', ...(tool === 'policy' ? ['version', 'role', 'changes']
         : tool === 'dependencies' ? ['task', 'parents']
         : tool === 'handoff' ? ['task', 'generation']
@@ -2798,7 +2805,6 @@ After context compaction or a restart, use task-list --json to find your existin
         : tool === 'routing' ? ['task', 'required', 'prefer', 'agent', 'model']
         : tool === 'automation' ? ['agentId', 'requestId', 'nativeId', 'parameters']
         : tool === 'repos' ? (action === 'plan' ? ['items'] : ['repositoryId', 'version'])
-        : tool === 'usage' ? ['range', 'task', 'page', 'pageSize', 'snapshot']
         : tool === 'git' ? ['id', 'generation', 'branch'] : [])]
       if (Object.keys(data).some(key => !allowed.includes(key))) throw new TypeError('Invalid project tool fields')
       if (action === 'help') return { instructions: help }
@@ -2917,17 +2923,6 @@ After context compaction or a restart, use task-list --json to find your existin
       }
       if (tool === 'repos') {
         return projectBotControl.run({ projectId, cwd, ownerId }, () => repositories(projectId, cwd, data, signal))
-      }
-      if (tool === 'usage' && action === 'query') {
-        const query = usageQuery(data)
-        const sessions = await projectResults.usageSessions(projectId, cwd, namedTasks)
-        const result = await usageWorker.query(query, sessions.map(row => ({ ...row, excluded: data.task !== undefined && data.task !== row.task })))
-        signal.throwIfAborted()
-        await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
-        if (JSON.stringify(sessions) !== JSON.stringify(await projectResults.usageSessions(projectId, cwd, namedTasks))) {
-          throw new Error('Project usage scope changed. Refresh usage.')
-        }
-        return result
       }
       if (tool === 'approvals' && action === 'list') {
         const rows = await receipts()
