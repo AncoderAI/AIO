@@ -19,6 +19,13 @@ export function mergeBotResult(rows: Map<string, BotRecoveryResult>, row: BotRec
   rows.set(key, row)
 }
 
+export function projectBotResultRows(rows: readonly BotRecoveryResult[]): BotRecoveryResult[] {
+  const unique = new Map<string, BotRecoveryResult>()
+  for (const row of rows) mergeBotResult(unique, row)
+  return [...unique.values()].sort((left, right) => left.updatedAt.localeCompare(right.updatedAt)
+    || left.task.localeCompare(right.task) || left.generation - right.generation)
+}
+
 export type ProjectBotOverviewStatus = 'resolved' | 'review' | 'running' | 'idle' | 'attention'
 
 export interface ProjectBotOverviewItem {

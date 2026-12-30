@@ -34,7 +34,6 @@ const baseline = [
   'workbench-service import project-bot/automation',
   'workbench-service import project-bot/repos',
   'workbench-service import project-bot-adapter',
-  'workbench-service import project-bot-service',
   'workbench-service import project-bot/context',
   'workbench-service import project-bot/onboarding',
   'workbench-service import project-bot/tools',
@@ -42,12 +41,11 @@ const baseline = [
   'workbench-service import project-bot/approvals',
   'workbench-service import project-bot/results',
   'workbench-service import project-bot/isolation',
-  'workbench-service import project-bot/results',
   'workbench-service import project-bot/service',
   'workbench-service import project-bot/lifecycle',
   'workbench-service import project-bot/control',
   'workbench-service import project-bot/admission',
-  'workbench-service import project-bot-terminal-view',
+  'workbench-service import project-bot/terminal-view',
 
   'project-bot/agent-access import bot-conversation',
   'project-bot/agent-access import named-bot-tasks',
@@ -98,9 +96,10 @@ function boundaryEdges(file: string, text: string) {
     const target = moduleId(path.startsWith('@/')
       ? posix.join('../../src', path.slice(2))
       : posix.join(posix.dirname(file), path))
-    if (from === 'project-bot-commands' || from === 'project-bot-service') {
+    const compatibility = /^project-bot-(commands|service|terminal-view)$/
+    if (compatibility.test(from)) {
       if (kind === 'export' && target === from.replace('bot-', 'bot/')) return
-    } else if (isProjectBot(from) === isProjectBot(target)) return
+    } else if (!compatibility.test(target) && isProjectBot(from) === isProjectBot(target)) return
     if (from === 'bot-cli' && target === 'project-bot/commands'
       && (kind === 'import' || kind === 'import-type')) return
     if (isProjectBot(from) && (target.startsWith('../../src/types/') || target === '../../src/lib/project-bot')) return
@@ -139,6 +138,9 @@ describe('Project Bot backend dependency boundaries', () => {
     ['project-bot/service.ts', "import { store } from '../../../electron/main/store'", 'project-bot/service import ../../electron/main/store'],
     ['bot-cli.ts', "export * from './project-bot/service'", 'bot-cli export project-bot/service'],
     ['project-bot-commands.ts', "export * from './project-bot/tools'", 'project-bot-commands export project-bot/tools'],
+    ['project-bot-terminal-view.ts', "export * from './project-bot/service'", 'project-bot-terminal-view export project-bot/service'],
+    ['project-bot/service.ts', "import type { T } from '../project-bot-terminal-view'", 'project-bot/service import-type project-bot-terminal-view'],
+    ['workbench-service.ts', "import './project-bot-service'", 'workbench-service import project-bot-service'],
     ['nested/task.ts', "export type { T } from '../project-bot-commands'", 'nested/task export-type project-bot-commands'],
     ['project-bot/nested/task.ts', 'async function run() { await import(`../../bot-control.js`) }', 'project-bot/nested/task dynamic bot-control'],
     ['platform.ts', "import('./other/../project-bot/tools.ts')", 'platform dynamic project-bot/tools'],

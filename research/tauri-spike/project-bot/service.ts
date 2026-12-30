@@ -13,7 +13,7 @@ import type { NamedBotTaskService } from '../named-bot-tasks'
 import { authorizedCwd, authorizeProjectBot } from '../project-access'
 import type { ProjectActivity } from '../project-activity'
 import type { ProjectBotCommand, projectBotQuery } from './commands'
-import type { ProjectBotTerminalView } from '../project-bot-terminal-view'
+import type { ProjectBotTerminalView } from './terminal-view'
 
 interface ProjectGrant {
   store: Pick<JsonStateStore, 'getProjects'>

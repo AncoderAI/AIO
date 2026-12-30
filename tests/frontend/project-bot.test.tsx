@@ -157,6 +157,59 @@ describe('Project Bot', () => {
     for (const [options] of run.mock.calls) expect(options).not.toHaveProperty('worktreeId')
   })
 
+  it('keeps late overview results in their owner page across sidebar switches', async () => {
+    const receipt = (task: string) => ({
+      id: 'shared', task, generation: 1, agent: 'omp', status: 'running', updatedAt: restored.updatedAt, canContinue: false,
+    })
+    let finish!: () => void
+    const pending = new Promise<ReturnType<typeof receipt>[]>((resolve) => {
+      finish = () => resolve([receipt('Owner task')])
+    })
+    const listBotResults = vi.fn(async (id: string) => id === owner.id ? pending : [receipt('Other task')])
+    Object.assign(window.prime!.headless!, { listBotResults })
+    const visible = () => container.querySelector('.headless-workspace-tabs__page:not([hidden]) [data-testid="project-bot-overview"]')?.textContent
+    await render()
+    await act(async () => button('Project Bot', projectGroup('Owner'))!.click())
+    await act(async () => button('Project Bot', projectGroup('Other'))!.click())
+    await act(async () => finish())
+    expect(listBotResults).toHaveBeenCalledWith(owner.id, owner.primaryFolder, conversationId)
+    expect(listBotResults).toHaveBeenCalledWith(other.id, other.primaryFolder, 'project-bot-other')
+    expect(visible()).toContain('Other task')
+    expect(visible()).not.toContain('Owner task')
+    await act(async () => button('Project Bot', projectGroup('Owner'))!.click())
+    expect(visible()).toContain('Owner task')
+    expect(visible()).not.toContain('Other task')
+  })
+
+  it('rejects a direct restore with the right conversation but a different project', async () => {
+    await render()
+    await act(async () => {
+      expect(tabs.current!.restoreSession({ ...restored, projectId: other.id }, owner.primaryFolder, owner.id)).toBe(false)
+    })
+    expect(projectTabs()).toHaveLength(0)
+    expect(container.textContent).not.toContain('Previous project answer')
+  })
+
+  it('closes the overview without cancelling the running project turn', async () => {
+    const cancel = vi.fn(async () => true)
+    let finish!: () => void
+    const result: HeadlessTask['result'] = new Promise((resolve) => {
+      finish = () => resolve({ id: 'live', pluginId: 'omp', status: 'idle', text: 'Done' })
+    })
+    run.mockResolvedValueOnce({ id: 'live', cancel, result })
+    await render()
+    await act(async () => button('Project Bot', projectGroup('Owner'))!.click())
+    await send('keep running')
+    expect(run).toHaveBeenCalledOnce()
+    const close = projectTabs()[0].parentElement!.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!
+    await act(async () => close.click())
+    expect(projectTabs()).toHaveLength(0)
+    expect(cancel).not.toHaveBeenCalled()
+    expect(close.getAttribute('aria-label')).toBe('Close Project Bot')
+    await act(async () => finish())
+    expect(run).toHaveBeenCalledOnce()
+  })
+
   it('shows one default row per expanded project with no history or startup work', async () => {
     await render()
     expect(button('New Project Bot')).toBeUndefined()

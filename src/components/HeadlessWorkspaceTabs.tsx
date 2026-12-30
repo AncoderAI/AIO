@@ -1,4 +1,5 @@
 import { ArrowLeft, ArrowRightLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { PROVIDER_NAMES } from '@/lib/headless-provider-names'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
@@ -283,7 +284,6 @@ export interface HeadlessWorkspaceTabsHandle {
 
 const LEGACY_ID = 'conversation'
 const LAYOUT_SWITCH_STARTUP_MS = 30_000
-const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
 const HANDOFF_PROVIDERS: HeadlessProvider[] = ['claude', 'omp', 'pi', 'codex', 'grok-build']
 const EFFORT_LABELS: Record<string, [string, string]> = {
   none: ['关闭', 'None'], minimal: ['极低', 'Minimal'], low: ['低', 'Low'], medium: ['中', 'Medium'],
@@ -665,6 +665,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false, recoverable = false) => {
     if (isProjectBot(session, ownerProjectId)) {
+      if (session.projectId !== ownerProjectId) return false
       openProjectBot(ownerProjectId, projectCwd, session)
       return true
     }
@@ -1042,7 +1043,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
     try {
       const entry = preparations.current.get(runtimeKey)
-      await workspaceRefs.current.get(runtimeKey)?.cancel()
+      // Closing the project overview must leave its host turn running.
+      if (!isProjectBot(closing, closing.ownerProjectId)) await workspaceRefs.current.get(runtimeKey)?.cancel()
       await entry?.pending
       const tab = scopesRef.current[scopeKeyValue]?.tabs.find((candidate) => candidate.id === id)
       if (!tab) return
@@ -1050,7 +1052,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         setScopes((current) => {
           const latest = current[scopeKeyValue].tabs[0]
           return { ...current, [scopeKeyValue]: { activeId: LEGACY_ID, tabs: [{
-            ...latest, closed: true, initialSession: undefined, historyChecked: undefined, hydrationError: undefined,
+            ...latest, closed: true, running: false, runningModelRoute: undefined, initialSession: undefined, historyChecked: undefined, hydrationError: undefined,
           }] } }
         })
         return
@@ -1440,7 +1442,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             {tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}
             {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}
           </button>
-          <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(scope, tab.id)}><X size={11} /></button>
+          <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running && !isProjectBot(tab, tab.ownerProjectId) ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(scope, tab.id)}><X size={11} /></button>
         </div>)}
       </div>
     </header> : null}
