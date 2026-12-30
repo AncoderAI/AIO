@@ -384,3 +384,41 @@ it('rejects a continuation if a different generation finished during admission',
   expect(run).toHaveBeenCalledTimes(2)
   await service.close()
 })
+
+it('keeps the original generation on replay and never copies a previous result into a running turn', async () => {
+  const { cwd, file, runners, run, resolveWorkspace } = await fixture()
+  const service = new NamedBotTaskService(file, runners, resolveWorkspace)
+  const owner = 'project:one'
+  await service.start(owner, cwd, 'p', { task: 'review', agent: 'pi', prompt: 'one', environment: {} })
+  await service.waitForProject('p')
+  expect(await service.get(owner, 'review')).toMatchObject({ status: 'idle', generation: 1 })
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  run.mockImplementationOnce(async () => {
+    await gate
+    throw new Error('second failed')
+  })
+  const retry = () => service.continue(owner, 'review', 'two', { requestId: 'same-request' })
+  try {
+    await retry()
+    const rows = await service.listResults(owner, true)
+    expect(rows).toMatchObject([
+      { generation: 1, status: 'completed', result: 'one', canContinue: false },
+      { generation: 2, status: 'running', canContinue: false },
+    ])
+    expect(rows[1]).not.toHaveProperty('result')
+    expect(await service.listResults(owner)).toHaveLength(1)
+  } finally {
+    release()
+    await service.waitForProject('p')
+  }
+  expect(await retry()).toMatchObject({ generation: 2, replayed: true, status: 'failed' })
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(await service.listResults(owner, true)).toMatchObject([
+    { generation: 1, status: 'completed' }, { generation: 2, status: 'failed', error: 'second failed' },
+  ])
+  await service.continue(owner, 'review', 'three')
+  await service.waitForProject('p')
+  await expect(retry()).rejects.toThrow('earlier task generation')
+  expect(run).toHaveBeenCalledTimes(3)
+})

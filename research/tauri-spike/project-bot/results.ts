@@ -5,6 +5,7 @@ import type { BotRecoveryResult, HeadlessJob } from '../../../src/types/api'
 import { botConversationOwnerId, projectBotConversationId } from '../bot-conversation'
 import type { NamedBotTaskService } from '../named-bot-tasks'
 import type { ProjectActivity } from '../project-activity'
+import { botTurn, receiptKey, receiptState, type TaskResultReader } from './task-receipts'
 import { projectTaskOwner } from './agent-access'
 import { isHeadlessProvider as validProvider } from '../../../src/types/api'
 import { writeProjectState } from './state'
@@ -14,7 +15,7 @@ import { projectBotOverview, projectReceiptGroups } from '../../../src/lib/proje
 declare const AIO_PROJECT_OVERVIEW_SKILL: string
 
 function acceptanceKey(owner: string, row: BotRecoveryResult) {
-  return taskReceiptId(owner, JSON.stringify([row.source, row.id, row.generation]))
+  return taskReceiptId(owner, receiptKey(row))
 }
 
 export function overviewPage(rows: BotRecoveryResult[], offset: number, limit: number, expectedSnapshot?: string) {
@@ -142,8 +143,8 @@ export class ProjectResults {
         id: 'job:' + job.id, task, source: 'bot', cwd: job.cwd, agent: job.pluginId,
         ...(decisionReason ? { decisionReason } : {}),
         ...(sessionId ? { sessionId } : isProjectSessionId(task) && !decisionReason ? { sessionId: task } : {}),
-        status: job.status === 'cancelled' ? 'interrupted' : job.status,
-        generation: 1, updatedAt: new Date(job.completedAt ?? job.startedAt ?? 0).toISOString(),
+        ...botTurn(job.status),
+        updatedAt: new Date(job.completedAt ?? job.startedAt ?? 0).toISOString(),
         result: running ? undefined : job.text.slice(-4096), error: job.error?.slice(0, 400),
         canContinue: Boolean(job.resume) && !running,
       },
@@ -177,14 +178,14 @@ export class ProjectResults {
   }
 
   async accept(projectId: string, cwd: string, data: Record<string, unknown>,
-    named: Pick<NamedBotTaskService, 'listResults'>, owns: Owns) {
+    named: TaskResultReader, owns: Owns) {
     const path = this.statePath
     if (!path) throw new Error('Project acceptance storage is unavailable')
     if (Object.keys(data).some(key => key !== 'id' && key !== 'generation')) throw new TypeError('Unexpected acceptance field')
     const { rows } = await this.read(projectId, cwd, 0, named, owns)
     const row = projectReceiptGroups(rows).find(({ latest }) =>
       latest.id === data.id && latest.generation === data.generation)?.latest
-    if (!row || row.unconfirmed || (row.status !== 'completed' && row.status !== 'idle')) {
+    if (!row || !receiptState(row).reviewable) {
       throw new TypeError('Expected a current, confirmed project result')
     }
     const owner = coordinator(projectId, cwd)
@@ -225,7 +226,7 @@ export class ProjectResults {
   }
 
   async read(projectId: string, cwd: string, since: number,
-    named: Pick<NamedBotTaskService, 'listResults'>, owns: Owns) {
+    named: TaskResultReader, owns: Owns) {
     const owner = coordinator(projectId, cwd)
     const taskOwner = projectTaskOwner(projectId, cwd, owner)
     const { cursor, reset, changes } = this.journal.changes(projectId, since)

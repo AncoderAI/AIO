@@ -190,3 +190,13 @@ it('reports unreadable history without overwriting it or returning a success-onl
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it.each([
+  ['running', 'running'], ['cancelled', 'interrupted'], ['idle', 'idle'],
+  ['completed', 'completed'], ['failed', 'failed'],
+] as const)('preserves Bot turn semantics for %s without inventing another generation', async (status, expected) => {
+  const service = new ProjectResults(new ProjectActivity(100), vi.fn())
+  service.bind('p', cwd, 'review', { ...bot, status })
+  const { rows } = await service.read('p', cwd, 0, empty, allow)
+  expect(rows).toMatchObject([{ source: 'bot', generation: 1, status: expected, canContinue: status !== 'running' }])
+})

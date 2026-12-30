@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
+import { taskGeneration, type TaskGenerationReader } from './task-receipts'
 import type { ProjectBotManagement } from './management'
 import { writeProjectState } from './state'
 import { ProjectDirectoryBusy } from './isolation'
@@ -215,13 +216,13 @@ export function projectControlInput(data: Record<string, unknown>): ProjectContr
 }
 
 export async function assertTakeoverGeneration(services: {
-  namedTasks?: { get(ownerId: string, task: string): Promise<{ generation: number } | undefined> }
+  namedTasks?: TaskGenerationReader
   manageProjectBot?(scope: ProjectControlScope, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
 } | undefined, scope: ProjectControlScope, input: ProjectControlInput, signal: AbortSignal) {
   if (input.action !== 'takeover') return
   if (input.kind === 'task') {
-    const current = await services?.namedTasks?.get(scope.ownerId, input.task)
-    if (!current || current.generation !== input.generation) throw new Error('Project task generation is stale')
+    const generation = await taskGeneration(services?.namedTasks, scope.ownerId, input.task)
+    if (generation === undefined || generation !== input.generation) throw new Error('Project task generation is stale')
     return
   }
   const result = await services?.manageProjectBot?.(scope, { action: 'list' }, signal)

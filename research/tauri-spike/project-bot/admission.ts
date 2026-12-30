@@ -2,6 +2,7 @@ import type { BotRecoveryResult } from '../../../src/types/api'
 import { projectBotOverview } from '../../../src/lib/project-bot'
 import { metadata, metadataPath, runSkill } from './tools'
 import { writeProjectState } from './state'
+import { receiptKey, receiptState } from './task-receipts'
 import { checkProjectDependencies } from './context'
 
 type Edge = { task: string; parents: string[] }
@@ -28,9 +29,9 @@ export function dependencySnapshot(edges: Edge[], rows: BotRecoveryResult[]) {
     const dependsOn = graph.get(task) ?? []
     const ready = dependsOn.map(visit).every(Boolean)
     const row = latest.get(task)
-    const status = !row ? 'pending' : row.status === 'running' ? 'running'
-      : row.unconfirmed || row.status === 'failed' || row.status === 'interrupted' ? 'failed'
-        : row.accepted && ready ? 'accepted' : 'review'
+    const state = row && receiptState(row)
+    const status = !state ? 'pending' : state.running ? 'running' : !state.reviewable ? 'failed'
+      : row?.accepted && ready ? 'accepted' : 'review'
     result.set(task, { id: task, task, dependsOn, status })
     active.delete(task)
     return status === 'accepted'
@@ -114,8 +115,8 @@ export async function checkLimits(root: string, project: string, cwd: string, ro
   if (policy === undefined) return { maxConcurrent: null, budget: null }
   if (policy?.cwd !== cwd || policy.projectId !== project) throw new Error('Invalid project limits scope')
   const { maxConcurrent, budget } = policy
-  const holds = rows.filter(row => row.status === 'running' || row.unconfirmed)
-    .map(row => ({ id: JSON.stringify([row.source, row.id, row.generation]), slots: 1 }))
+  const holds = rows.filter(row => receiptState(row).reserved)
+    .map(row => ({ id: receiptKey(row), slots: 1 }))
   // No CLI offers a binding upper bound. Never infer one from historical usage.
   const result = await runSkill('limits', { maxConcurrent, budget, holds, request: { slots },
     reconciled: true, enforceable: named && budget === null }, cwd, signal)
