@@ -597,6 +597,50 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('checks the same pending approval after a lost response before allowing another choice', async () => {
+    const row = { id: 'task', task: 'Review', source: 'agent', generation: 1, agent: 'codex',
+      status: 'running', canContinue: false, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z',
+      approvalId: 'first', approval: { projectId: 'project-a', action: 'Run', resource: 'npm test', risk: 'Runs code' },
+    } satisfies BotRecoveryResult
+    const listBotResults = vi.fn().mockResolvedValueOnce([row]).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([row]).mockResolvedValue([])
+    const decideProjectApproval = vi.fn().mockRejectedValue(new Error('lost reply'))
+    Object.assign(window.prime!.headless!, { listBotResults, decideProjectApproval })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    const button = (label: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent === label)!
+    await act(async () => button('Approve once').click())
+    expect(button('Reject').disabled).toBe(true)
+    await act(async () => button('Retry').click())
+    expect(button('Reject').disabled).toBe(false)
+    expect(decideProjectApproval).toHaveBeenCalledTimes(1)
+    await act(async () => button('Reject').click())
+    expect(decideProjectApproval).toHaveBeenLastCalledWith('project-a', 'first', 'reject')
+    expect(button('Approve once')).toBeUndefined()
+    expect(decideProjectApproval).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes stale dependency actions on failure and restores the current graph on retry', async () => {
+    let notify: (() => void) | undefined
+    const node = { task: 'verify', id: 'verify', dependsOn: [] }
+    const projectDependencies = vi.fn().mockResolvedValueOnce([{ ...node, status: 'pending' }])
+      .mockRejectedValueOnce(new Error('Graph unavailable')).mockResolvedValue([{ ...node, status: 'running' }])
+    Object.assign(window.prime!.headless!, {
+      listBotResults: async () => [], projectDependencies,
+      onBotResultsChanged: (listener: () => void) => { notify = listener; return () => {} },
+    })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await typeDraft('Keep this draft')
+    expect(container.querySelector('[data-task-id="verify"] button[aria-label]')).not.toBeNull()
+    await act(async () => notify?.())
+    expect(container.textContent).toContain('Graph unavailable')
+    expect(container.querySelector('[data-task-id="verify"]')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__error button')!.click())
+    expect(container.querySelector('[data-task-id="verify"][data-state="running"]')).not.toBeNull()
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toBe('Keep this draft')
+    expect(run).not.toHaveBeenCalled()
+  })
+
   it('opens pending dependencies in the project draft without dispatching', async () => {
     Object.assign(window.prime!.headless!, {
       listBotResults: async () => [],

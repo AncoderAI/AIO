@@ -9,18 +9,31 @@ import { metadata, runSkill } from './tools'
 const page = 'onboarding/overview'
 const digest = (content: string) => createHash('sha256').update(content).digest('hex')
 const entries = ['README.md', 'AGENTS.md', 'package.json', 'Cargo.toml', 'Makefile', 'src', 'tests', 'docs']
-const scans = new Map<string, AbortController>()
+const scans = new Map<string, AbortController | null>()
+
+async function localGit(cwd: string, signal: AbortSignal, args: string[]) {
+  const git = await lstat(join(cwd, '.git'))
+  if (!git.isDirectory() || git.isSymbolicLink()) throw new Error('Expected a local Git repository')
+  const { stdout } = await promisify(execFile)('git', [
+    '--git-dir=.git', '--work-tree=.', '--no-optional-locks', '-c', 'core.fsmonitor=false', ...args,
+  ], { cwd, signal, windowsHide: true, timeout: 10000, env: {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
+  } })
+  return stdout
+}
+
+async function scanRevision(cwd: string, signal: AbortSignal) {
+  const branch = await localGit(cwd, signal, ['symbolic-ref', '-q', 'HEAD']).catch(error => {
+    if (error.code !== 1) throw error
+    return '' // Detached HEAD.
+  })
+  const head = await localGit(cwd, signal, ['rev-parse', '--revs-only', 'HEAD'])
+  return branch + head
+}
 
 export async function scanFacts(cwd: string, signal: AbortSignal) {
   const root = await realpath(cwd)
-  const git = await lstat(join(root, '.git'))
-  if (!git.isDirectory() || git.isSymbolicLink()) throw new Error('Expected a local Git repository')
-  const { stdout } = await promisify(execFile)('git', [
-    '--git-dir=.git', '--work-tree=.', '--no-optional-locks', '-c', 'core.fsmonitor=false',
-    'ls-files', '--cached', '--directory', '-z', '--', ...entries,
-  ], { cwd: root, signal, windowsHide: true, timeout: 10000, env: {
-    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
-  } })
+  const stdout = await localGit(root, signal, ['ls-files', '--cached', '--directory', '-z', '--', ...entries])
   const tracked = new Set(stdout.split('\0').map(path => path.split('/')[0]))
   const facts = []
   for (const path of entries) {
@@ -48,7 +61,12 @@ export async function scanFacts(cwd: string, signal: AbortSignal) {
       if (actual.ino !== stat.ino || actual.dev !== stat.dev || actual.size !== stat.size) throw new Error('Manifest changed')
       const buffer = Buffer.alloc(stat.size)
       await handle.read(buffer)
-      const { scripts } = JSON.parse(buffer.toString('utf8'))
+      let scripts
+      try {
+        scripts = JSON.parse(buffer.toString('utf8')).scripts
+      } catch {
+        throw new SyntaxError('Invalid package.json')
+      }
       for (const kind of ['build', 'test']) {
         if (typeof scripts?.[kind] === 'string') facts.push({ path, kind, summary: 'npm run ' + kind })
       }
@@ -75,13 +93,14 @@ export async function initializeProject(cwd: string, stamp: string, memory: Memo
   scans.set(stamp, controller)
   try {
     await memory.authorize()
+    const revisionBefore = await scanRevision(cwd, signal)
     const facts = await scanFacts(cwd, signal)
     const enabled = memory.enabled()
     let current
     let baseline
     if (enabled && facts.length) {
       const history = await memory.request({ action: 'versions', path: page })
-      if (!history.currentVersion) current = null
+      if (history.currentVersion === 0) current = null
       else {
         const prior = await metadata(stamp)
         const latest = history.items[0]
@@ -100,15 +119,24 @@ export async function initializeProject(cwd: string, stamp: string, memory: Memo
       memoryEnabled: enabled, canSave: action !== 'preview', current, baseline }, cwd, signal)
     if (!['create', 'update'].includes(draft.action)) return draft
     await memory.authorize()
+    if (await scanRevision(cwd, signal) !== revisionBefore) throw new Error('Branch changed during scan')
     signal.throwIfAborted()
     if (!memory.enabled()) return { action: 'preview', content: draft.content }
-    scans.delete(stamp)
-    await memory.request({ action: 'put', path: page, content: draft.content, expectedVersion: draft.expectedVersion })
+    if (draft.expectedVersion === 0) {
+      const latest = await memory.request({ action: 'versions', path: page })
+      if (latest.currentVersion !== 0) throw new Error('Draft changed during save')
+    }
+    signal.throwIfAborted()
+    if (!memory.enabled()) return { action: 'preview', content: draft.content }
+    // From put through stamp persistence the scan is busy but no longer cancellable.
+    scans.set(stamp, null)
+    await memory.request({ action: 'put', path: page, content: draft.content, expectedVersion: draft.expectedVersion,
+      ...(draft.expectedVersion === 0 ? { requireNoHistory: true } : {}) })
     const saved = await memory.request({ action: 'read', path: page })
     if (saved.content !== draft.content || saved.version !== draft.expectedVersion + 1) throw new Error('Draft changed during save')
     await writeProjectState(stamp, { version: saved.version, hash: digest(saved.content) })
     return { ...draft, version: saved.version }
   } finally {
-    if (scans.get(stamp) === controller) scans.delete(stamp)
+    scans.delete(stamp)
   }
 }

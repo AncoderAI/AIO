@@ -67,16 +67,35 @@ type Catalog = {
   agents(): Promise<BotDispatchAgent[]>
   models(agent: HeadlessProvider): Promise<BotDispatchModel[]>
 }
-const writing = new Set<string>()
+
+function validPreferences(value: any) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => ['agent', 'model', 'reasoningEffort'].includes(key))
+    && Object.values(value).every(field => typeof field === 'string' && field && field === field.trim())
+    && (value.agent === undefined || validProvider(value.agent))
+    && (!value.model || value.agent) && (!value.reasoningEffort || value.model)
+}
+
+export async function readProjectPolicy(path: string) {
+  const state = await metadata(path)
+  if (state === undefined) return { version: 0, policy: {} }
+  const policy = state?.policy
+  if (!Number.isSafeInteger(state?.version) || state.version < 0
+    || !policy || typeof policy !== 'object' || Array.isArray(policy)
+    || !Object.keys(policy).every(role => ['executor', 'coordinator'].includes(role) && validPreferences(policy[role]))) {
+    throw new Error('Invalid project policy record')
+  }
+  return state
+}
 
 export async function projectPolicy(path: string, cwd: string, data: Record<string, unknown>,
   catalog: Catalog, signal: AbortSignal, authorize: () => Promise<void>) {
   const { action, role, changes = {}, version } = data
-  const current = await metadata(path) ?? { version: 0, policy: {} }
+  const current = await readProjectPolicy(path)
   if (action === 'read') return current
   if (role !== 'executor' && role !== 'coordinator') throw new TypeError('Invalid policy role')
   if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new TypeError('Invalid changes')
-  const agent = 'agent' in changes ? changes.agent : current.policy[role]?.agent
+  const agent = 'agent' in changes && changes.agent !== undefined ? changes.agent : current.policy[role]?.agent
   const clearing = action === 'update' && Object.values(changes).every(value => value === null)
   const agents = clearing ? [] : await catalog.agents()
   const models = validProvider(agent) && agents.some(row => row.id === agent && row.ready)
@@ -85,14 +104,14 @@ export async function projectPolicy(path: string, cwd: string, data: Record<stri
     action, role, changes, policy: current.policy, agents, catalog: { agent, models },
   }, cwd, signal)
   if (action !== 'update') return result
-  if (writing.has(path)) throw new Error('Project policy conflict')
-  writing.add(path)
-  try {
+  return withRegistryLock(path, async () => {
     await authorize()
-    const latest = await metadata(path)
-    if (version !== current.version || version !== (latest?.version ?? 0)) throw new Error('Project policy conflict')
+    const latest = await readProjectPolicy(path)
+    if (version !== current.version || version !== latest.version || version === Number.MAX_SAFE_INTEGER) {
+      throw new Error('Project policy conflict')
+    }
     signal.throwIfAborted()
     await writeProjectState(path, { version: current.version + 1, policy: result.policy })
-    return await metadata(path)
-  } finally { writing.delete(path) }
+    return readProjectPolicy(path)
+  })
 }

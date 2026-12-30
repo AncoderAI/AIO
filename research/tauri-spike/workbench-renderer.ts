@@ -185,11 +185,19 @@ function domainApi(domain: DesktopDomain): object {
   const wireDomain = domainNames[domain]
   let cached: { key: string; cursor: number; rows: Map<string, BotRecoveryResult> } | undefined
   let revision = 0
+  let readingProject: string | undefined
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
       if (domain === 'headless' && property === 'decideProjectApproval') {
-        return (...args: unknown[]) => request('headless:decide-project-approval', args)
+        return (...args: unknown[]) => request('headless:decide-project-approval', args).catch(error => {
+          // A lost reply may already have consumed the approval. Force a full read.
+          if (readingProject === args[0]) {
+            revision++
+            cached = undefined
+          }
+          throw error
+        })
       }
       if (domain === 'headless' && property === 'projectBotDefaults') {
         return (...args: unknown[]) => request('headless:project-bot-defaults', args)
@@ -201,6 +209,7 @@ function domainApi(domain: DesktopDomain): object {
       if (domain === 'headless' && property === 'listBotResults') {
         return async (projectId: string, cwd: string, conversationId: string) => {
           const key = JSON.stringify([projectId, cwd, conversationId])
+          readingProject = projectId
           const version = ++revision
           if (cached?.key !== key) cached = undefined
           let since = cached?.cursor ?? 0

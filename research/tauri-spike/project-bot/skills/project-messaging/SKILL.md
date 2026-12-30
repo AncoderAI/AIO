@@ -32,3 +32,5 @@ grant 为宿主核验范围和有效期后的定向授权。mode 为 once 或 on
 read 仅供 a 查询该请求的回复。replyId 为 null 时仍待回复。脚本只返回匹配的标识或非零退出及 error，不读取正文、不修改状态、不授予权限。失败时停止。宿主须在实际操作时原子复核身份、授权版本、撤销、来源链、请求归属和幂等性，单次授权绑定唯一请求，禁止将回复再作为请求。读取时仅返回绑定该请求且方向相反的回复。
 
 project-tool 的 tool 为 messaging。send 仅传 grantId，发送宿主预先批准的固定正文。inbox 不传其他字段。reply 传 requestId 与 reply 正文。read 仅传 requestId。授权由用户在宿主侧登记或撤销，禁止生成或修改授权文件。
+
+发送响应丢失后，重放仅能返回原 requestId。回复丢确认后由接收方用 inbox 核对 replyId，由发起方用原 requestId 执行 read。重复回复被拒不能证明首次回复失败。消费记录与消息账本缺失或不一致时停止并交宿主对账，禁止清空记录或试发。

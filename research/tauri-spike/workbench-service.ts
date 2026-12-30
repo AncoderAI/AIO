@@ -74,10 +74,10 @@ import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversati
 import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot-service'
 import { projectContext } from './project-bot/context'
 import { initializeProject } from './project-bot/onboarding'
-import { instructions, metadata, metadataPath, projectPolicy, runSkill } from './project-bot/tools'
+import { instructions, metadataPath, projectPolicy, readProjectPolicy, runSkill } from './project-bot/tools'
 import { trackReceipt } from './project-bot/tracking'
 import { ProjectApprovals, type NativeRequest } from './project-bot/approvals'
-import { taskReceiptId } from './project-bot/results'
+import { projectIdForTaskOwner, taskReceiptId } from './project-bot/results'
 import { ProjectDirectoryIsolation } from './project-bot/isolation'
 import { overviewPage, ProjectResults } from './project-bot/results'
 import { projectBotScope } from './project-bot/service'
@@ -587,9 +587,9 @@ function projectInitialization(context: ServiceContext, projectId: string, cwd: 
 
 async function executorDefaults(context: ServiceContext, projectId: string, cwd: string, agent: HeadlessProvider,
   model: string | undefined, signal: AbortSignal) {
-  if (!(await metadata(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.executor) return {}
+  if (!(await readProjectPolicy(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.executor) return {}
   const { selection } = await policyFor(context, projectId, cwd, {
-    action: 'resolve', role: 'executor', changes: { agent, model },
+    action: 'resolve', role: 'executor', changes: { agent, ...(model !== undefined ? { model } : {}) },
   }, signal)
   return { model: selection.model, reasoningEffort: parseCodexReasoningEffort(agent, selection.reasoningEffort) }
 }
@@ -1007,7 +1007,7 @@ async function dispatchModels(context: ServiceContext, agent: HeadlessProvider, 
     ({ id, label: displayName || id, description }))
   await context.codingPlugins.requireReady(agent)
   const status = context.gateway.status()
-  if (status.phase !== 'running') return []
+  if (status.phase !== 'running' || !(await context.gatewayAgents.state())[agent]?.applied) return []
   return gatewayDispatchModels(await context.gateway.config(), agent, status.credentials)
 }
 
@@ -1182,7 +1182,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         await checkProjectBotResume(context.botConversations, options)
         if (options.botConversationId?.startsWith(PROJECT_BOT_PREFIX)) {
           if (options.worktreeId !== undefined) throw new TypeError('Project Bot cannot use a session worktree')
-          if (!options.resume && !options.botHandoffFrom && (await metadata(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.coordinator) {
+          if (!options.resume && !options.botHandoffFrom && (await readProjectPolicy(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.coordinator) {
             await validateProjectBotScope(context, projectId, options.cwd, options.botConversationId)
             const { selection } = await policyFor(context, projectId, options.cwd, {
               action: 'resolve', role: 'coordinator', changes: {
@@ -1331,7 +1331,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const cwd = project.primaryFolder
       const { ownsCwd } = await projectBotScope(context, projectId, cwd, 'project-overview')
       if (request.channel === 'headless:project-bot-defaults') {
-        return (await metadata(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.coordinator ?? {}
+        return (await readProjectPolicy(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.coordinator ?? {}
       }
       const { rows } = await projectResults.read(projectId, cwd, 0, context.namedTasks, ownsCwd)
       return projectApprovals.decide(projectId, rows, requireId(second, 'approval id'), third, ownsCwd)
@@ -2522,7 +2522,9 @@ async function main(): Promise<void> {
       ?? (await context.agentWorktrees.findByProjectId(request.projectId))?.ownerProjectId
     return context.headlessCapacity.acquire({ ...request, ownerProjectId })
   }
-  const nestedTaskPrompt = (prompt: string, recoveryId?: string): string => `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}
+  const nestedTaskPrompt = (prompt: string, recoveryId?: string, projectOwned = false): string => projectOwned
+    ? `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}\n\nReturn follow-up work to the project coordinator. Nested dispatch is unavailable.`
+    : `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}
 
 When delegating, honor explicit Agent and feature requests first. Otherwise choose by task: task-team for independent work, /loop N for repeated checks, /goal N for verified convergence. Use ordinary calls for simple work. Use only supported headless commands.
 ${nativeDispatchGuide}
@@ -2533,7 +2535,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
-    const prompt = nestedTaskPrompt(turn.prompt, turn.recoveryId)
+    const prompt = nestedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt)
     if (agent === 'grok-build') {
       await context.grokBuild.requireReady()
       const result = await context.grokBuild.provider.run({
@@ -2547,20 +2549,22 @@ After context compaction or a restart, use task-list --json to find your existin
     const executable = await context.codingPlugins.requireReady(agent)
     const receipt = turn.projectReceipt
     const projectId = turn.projectId
+    const coordinatorId = receipt && projectIdForTaskOwner(receipt.owner, context.store.getProjects())
+    if (receipt && (!coordinatorId || !projectId)) throw new Error('Project task owner unavailable')
     const input = {
       codexReasoningEffort: turn.codexReasoningEffort,
-      onApproval: receipt && projectId && agent === 'codex' ? (native: NativeRequest) =>
-        projectApprovals.offer(projectId, JSON.stringify([receipt.owner, receipt.task, receipt.generation]), native, () => {
-          projectActivity.record(projectId, 'approval', taskReceiptId(receipt.owner, receipt.task), 'changed', randomUUID())
+      onApproval: receipt && coordinatorId && projectId && agent === 'codex' ? (native: NativeRequest) =>
+        projectApprovals.offer(coordinatorId, JSON.stringify([receipt.owner, receipt.task, receipt.generation]), native, () => {
+          projectActivity.record(coordinatorId, 'approval', taskReceiptId(receipt.owner, receipt.task), 'changed', randomUUID())
           emit({ event: 'headless:bot-results-changed', payload: null })
-        }) : undefined,
+        }, { projectId, cwd: workspace }) : undefined,
       executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
       role: 'bot' as const, signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
     }
     if (turn.nativeCommand) {
       const run = codingCliAdapter(agent).native.run
       if (!run) throw new Error('Unsupported native command')
-      const result = await run(input, turn.nativeCommand, (body) => nestedTaskPrompt(body, turn.recoveryId))
+      const result = await run(input, turn.nativeCommand, (body) => nestedTaskPrompt(body, turn.recoveryId, !!turn.projectReceipt))
       return { text: result.text, resume: result.nativeId }
     }
     if (agent === 'pi') {
@@ -2582,12 +2586,12 @@ After context compaction or a restart, use task-list --json to find your existin
     omp: async (turn) => {
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
+      await context.codingPlugins.requireReady('omp')
       if (turn.nativeCommand) {
-        await context.codingPlugins.requireReady('omp')
         return context.ompHeadless.operation(workspace, turn.resume, turn.nativeCommand, turn.signal)
       }
       const receipt = await context.ompHeadless.start(
-        workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId), undefined, turn.model, turn.resume, turn.environment,
+        workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },
       )
       if (receipt.runtime.sessionFile) turn.onResume(receipt.runtime.sessionFile)
@@ -2615,7 +2619,8 @@ After context compaction or a restart, use task-list --json to find your existin
     },
   }), {
     acquireProjectDirectory: (cwd, signal) => projectDirectoryIsolation.acquire(cwd, signal),
-    onResultsChanged: task => projectResults.taskChanged(task),
+    requireReady: agent => agent === 'grok-build' ? context.grokBuild.requireReady() : context.codingPlugins.requireReady(agent),
+    onResultsChanged: task => projectResults.taskChanged(task, projectIdForTaskOwner(task.ownerId, context.store.getProjects())),
     reconcile: async (input) => {
       // A resume checkpoint alone cannot establish the outcome of the interrupted turn.
       if (!supportsNamedBotNativeHistory(input.agent)) return {}
@@ -2623,7 +2628,7 @@ After context compaction or a restart, use task-list --json to find your existin
         agent: input.agent,
         cwd: input.cwd,
         resume: input.resume,
-        prompt: nestedTaskPrompt(input.prompt, input.recoveryId),
+        prompt: nestedTaskPrompt(input.prompt, input.recoveryId, input.projectOwned),
         startedAt: input.startedAt,
       })
     },
@@ -2741,8 +2746,8 @@ After context compaction or a restart, use task-list --json to find your existin
         : tool === 'resources' ? ['jobId', 'nodeId', 'localOnly']
         : tool === 'routing' ? ['task', 'required', 'prefer', 'agent', 'model']
         : tool === 'automation' ? ['agentId', 'requestId', 'nativeId', 'parameters']
-        : tool === 'repos' ? ['repositoryId', 'version']
-        : tool === 'usage' ? ['range', 'task', 'page', 'pageSize']
+        : tool === 'repos' ? (action === 'plan' ? ['items'] : ['repositoryId', 'version'])
+        : tool === 'usage' ? ['range', 'task', 'page', 'pageSize', 'snapshot']
         : tool === 'git' ? ['id', 'generation', 'branch'] : [])]
       if (Object.keys(data).some(key => !allowed.includes(key))) throw new TypeError('Invalid project tool fields')
       if (action === 'help') return { instructions: help }
@@ -2802,28 +2807,62 @@ After context compaction or a restart, use task-list --json to find your existin
       }
       if (tool === 'routing' && action === 'recommend') {
         const { selection } = await policyFor(context, projectId, cwd, {
-          action: 'resolve', role: 'executor', changes: { agent: data.agent, model: data.model },
+          action: 'resolve', role: 'executor', changes: { ...(data.agent !== undefined ? { agent: data.agent } : {}), ...(data.model !== undefined ? { model: data.model } : {}) },
         }, signal)
-        return recommend(cwd, signal, data, selection, {
+        const recommendation = await recommend(cwd, signal, data, selection, {
           agents: await dispatchAgents(context),
           models: agent => dispatchModels(context, agent, cwd, projectId),
-          history: await namedTasks.list(ownerId),
           available: () => {
             const stats = context.headlessCapacity.stats()
             return stats.activeCount < stats.effectiveLimit
           },
           exhausted: async model => {
-            const result = await context.quota.probe(model).catch(() => undefined)
+            const result = await context.quota.probe(model, { force: true }).catch(() => undefined)
             return result?.unknown ? undefined : result?.exhausted
           },
         })
+        await authorize()
+        return recommendation
       }
       if (tool === 'automation') {
-        const agent = (await dispatchAgents(context)).find(row => row.id === data.agentId && row.ready)
-        if (!agent) throw new Error('Selected Agent unavailable')
+        const agent = (await dispatchAgents(context)).find(row => row.id === data.agentId)
+        if (!agent) throw new Error('Unknown Agent')
         // Current CLI adapters expose no project-scoped native scheduling endpoint.
-        return automation(appDataPath, projectId, cwd, data, signal,
-          async () => { await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId)) })
+        return automation(appDataPath, projectId, cwd, data, signal, async () => {
+          await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
+          if (!(await dispatchAgents(context)).some(row => row.id === data.agentId && row.ready)) {
+            throw new Error('Selected Agent unavailable')
+          }
+        })
+      }
+      if (tool === 'repos' && action === 'plan') {
+        const items = data.items
+        if (!Array.isArray(items) || items.length > 512) throw new TypeError('Invalid repository plan')
+        return projectBotControl.run(scope, async () => {
+          const snapshot = await repositories(projectId, cwd, { action: 'list' }, signal)
+          const linked = new Map<string, { worktreeId: string; branch: string }[]>()
+          for (const { linked: active, repositoryId, worktreeId, branch } of snapshot.targets) {
+            if (!active) continue
+            const targets = linked.get(repositoryId) ?? []
+            targets.push({ worktreeId, branch })
+            linked.set(repositoryId, targets)
+          }
+          const graph = await dependencies(appDataPath, projectId, cwd, await receipts())
+          const nodes = new Map(graph.map(node => [node.task, node]))
+          const plan = items.map(item => {
+            if (!isRecord(item) || typeof item.workItemId !== 'string' ||
+              Object.keys(item).some(key => !['workItemId', 'repositoryId', 'worktreeId', 'branch', 'dependsOn'].includes(key)) ||
+              (item.dependsOn !== undefined && !Array.isArray(item.dependsOn))) throw new TypeError('Invalid repository item')
+            const node = nodes.get(item.workItemId)
+            const state = node?.status === 'running' ? 'active' : node?.status === 'review' ? 'unknown' : node?.status ?? 'pending'
+            return { ...item, state, dependsOn: [...new Set([...(node?.dependsOn ?? []), ...(item.dependsOn ?? [])])] }
+          })
+          const rows = await runSkill('plan', {
+            repositories: [...linked].map(([repositoryId, targets]) => ({ repositoryId, targets })), items: plan,
+          }, cwd, signal)
+          await authorize()
+          return { version: snapshot.version, rows }
+        })
       }
       if (tool === 'repos') {
         return projectBotControl.run({ projectId, cwd, ownerId }, () => repositories(projectId, cwd, data, signal))
@@ -2834,6 +2873,9 @@ After context compaction or a restart, use task-list --json to find your existin
         const result = await usageWorker.query(query, sessions.map(row => ({ ...row, excluded: data.task !== undefined && data.task !== row.task })))
         signal.throwIfAborted()
         await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
+        if (JSON.stringify(sessions) !== JSON.stringify(await projectResults.usageSessions(projectId, cwd, namedTasks))) {
+          throw new Error('Project usage scope changed. Refresh usage.')
+        }
         return result
       }
       if (tool === 'approvals' && action === 'list') {
@@ -2867,14 +2909,14 @@ After context compaction or a restart, use task-list --json to find your existin
       }
       return memory.manageProjectMemory(db, scope.projectId, data)
     },
-    projectAdmission: async ({ projectId, cwd }, tasks, signal, refs) => {
+    projectAdmission: async ({ projectId, cwd, dispatchId }, tasks, signal, refs) => {
       const { ownsCwd } = await projectBotScope(context, projectId, cwd, 'project-overview')
       const { rows } = await projectResults.read(projectId, cwd, 0, namedTasks, ownsCwd)
       await checkLimits(appDataPath, projectId, cwd, rows, tasks.length || 1, signal, tasks.length > 0)
       const graph = await dependencies(appDataPath, projectId, cwd, rows, undefined, async () => {
         await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
         signal.throwIfAborted()
-      }, { tasks, refs })
+      }, { tasks, refs, dispatchId })
       checkParents(graph, tasks)
       signal.throwIfAborted()
     },
@@ -2894,7 +2936,7 @@ After context compaction or a restart, use task-list --json to find your existin
       if (command === 'project-overview') {
         const { ownsCwd } = await projectBotScope(context, scope.projectId, scope.cwd, command)
         const { rows } = await projectResults.read(scope.projectId, scope.cwd, 0, namedTasks, ownsCwd)
-        return overviewPage(projectApprovals.decorate(scope.projectId, rows), query.offset, query.limit)
+        return overviewPage(projectApprovals.decorate(scope.projectId, rows), query.offset, query.limit, query.snapshot)
       }
       if (command === 'project-changes') {
         await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))

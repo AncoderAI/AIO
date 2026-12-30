@@ -30,17 +30,17 @@ var init_define_AIO_PROJECT_TOOLS = __esm({
   }
 });
 
-// electron/main/validation.ts
+// ../../electron/main/validation.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var init_validation = __esm({
-  "electron/main/validation.ts"() {
+  "../../electron/main/validation.ts"() {
     init_define_AIO_PROJECT_TOOLS();
   }
 });
 
-// research/tauri-spike/cli-plugins/claude/command.ts
+// cli-plugins/claude/command.ts
 function schemaPrefix(input) {
   let depth = 0;
   if (input.startsWith("{")) {
@@ -105,24 +105,24 @@ function claudeFeatures(operation) {
   return features;
 }
 var init_command = __esm({
-  "research/tauri-spike/cli-plugins/claude/command.ts"() {
+  "cli-plugins/claude/command.ts"() {
     init_define_AIO_PROJECT_TOOLS();
   }
 });
 
-// research/tauri-spike/cli-plugins/diagnostic-tail.ts
+// cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
   const remaining = limit - tail.length;
   return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
 }
 var init_diagnostic_tail = __esm({
-  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
+  "cli-plugins/diagnostic-tail.ts"() {
     init_define_AIO_PROJECT_TOOLS();
   }
 });
 
-// electron/main/lib/async.ts
+// ../../electron/main/lib/async.ts
 function createAdmissionQueue(options) {
   if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
   if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
@@ -187,12 +187,12 @@ function createAdmissionQueue(options) {
   };
 }
 var init_async = __esm({
-  "electron/main/lib/async.ts"() {
+  "../../electron/main/lib/async.ts"() {
     init_define_AIO_PROJECT_TOOLS();
   }
 });
 
-// electron/main/process-utils.ts
+// ../../electron/main/process-utils.ts
 function safeChildEnvironment(extra = {}, options = {}) {
   const env = { ...process.env, ...extra };
   for (const key of [
@@ -211,7 +211,7 @@ function safeChildEnvironment(extra = {}, options = {}) {
 }
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
-  "electron/main/process-utils.ts"() {
+  "../../electron/main/process-utils.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
@@ -226,7 +226,7 @@ var init_process_utils = __esm({
   }
 });
 
-// src/lib/coding-activities.ts
+// ../../src/lib/coding-activities.ts
 function fileToolDetails(name, args) {
   if (!args || typeof args !== "object") return {};
   const input = args;
@@ -239,14 +239,14 @@ function fileToolDetails(name, args) {
 }
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
-  "src/lib/coding-activities.ts"() {
+  "../../src/lib/coding-activities.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
 });
 
-// src/lib/terminal-context.ts
+// ../../src/lib/terminal-context.ts
 function splitTerminalContextBlock(text) {
   const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
   const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
@@ -264,7 +264,7 @@ function splitTerminalContextBlock(text) {
 }
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
-  "src/lib/terminal-context.ts"() {
+  "../../src/lib/terminal-context.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
@@ -275,7 +275,7 @@ var init_terminal_context = __esm({
   }
 });
 
-// src/lib/coding-task-summary.ts
+// ../../src/lib/coding-task-summary.ts
 function summarizeCodingTask(value) {
   const characters = [];
   let pendingSpace = false;
@@ -305,14 +305,14 @@ function summarizeCodingTask(value) {
 }
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
-  "src/lib/coding-task-summary.ts"() {
+  "../../src/lib/coding-task-summary.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
 });
 
-// research/tauri-spike/cli-plugins/claude/coding.ts
+// cli-plugins/claude/coding.ts
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
@@ -583,7 +583,7 @@ async function runClaudeCommand(turn, command, decorate) {
 }
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
-  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
+  "cli-plugins/claude/coding.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     init_command();
     import_node_child_process = require("node:child_process");
@@ -977,7 +977,7 @@ var init_coding = __esm({
   }
 });
 
-// research/tauri-spike/system-proxy.ts
+// system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1033,7 +1033,7 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "research/tauri-spike/system-proxy.ts"() {
+  "system-proxy.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
@@ -1041,7 +1041,7 @@ var init_system_proxy = __esm({
   }
 });
 
-// research/tauri-spike/cli-plugins/codex/coding.ts
+// cli-plugins/codex/coding.ts
 var coding_exports2 = {};
 __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
@@ -1348,7 +1348,7 @@ async function killWindowsTree(pid) {
 }
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
-  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
+  "cli-plugins/codex/coding.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
@@ -1748,7 +1748,7 @@ var init_coding2 = __esm({
         const params = message.params;
         if (message.method === "serverRequest/resolved" && params?.threadId === this.threadId) {
           const id = params?.requestId;
-          if ((typeof id === "number" || typeof id === "string") && (this.earlyApprovals.has(id) || this.approvalCleanup.has(id))) {
+          if (this.activeTurn?.onApproval && this.threadId && (typeof id === "number" || typeof id === "string")) {
             this.earlyApprovals.delete(id);
             this.approvalCleanup.get(id)?.();
             this.approvalCleanup.set(id, void 0);
@@ -1928,6 +1928,9 @@ var init_coding2 = __esm({
             this.approvalCleanup.set(id, cleanup);
             return;
           }
+          if (turn?.onApproval && id !== void 0 && this.turnId && this.threadId && params?.turnId === this.turnId && params.threadId === this.threadId) {
+            this.approvalCleanup.set(id, void 0);
+          }
           this.write({ id: message.id, result: { decision: "decline" } });
         } else if (method === "execCommandApproval" || method === "applyPatchApproval") {
           this.write({ id: message.id, result: { decision: { denied: { rejection: "AIO does not grant additional sandbox permissions" } } } });
@@ -1967,7 +1970,7 @@ var init_coding2 = __esm({
   }
 });
 
-// research/tauri-spike/bot-cli.ts
+// bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1980,20 +1983,20 @@ module.exports = __toCommonJS(bot_cli_exports);
 init_define_AIO_PROJECT_TOOLS();
 var import_node_crypto3 = require("node:crypto");
 
-// research/tauri-spike/named-bot-tasks.ts
+// named-bot-tasks.ts
 init_define_AIO_PROJECT_TOOLS();
 init_validation();
 
-// research/tauri-spike/cli-plugins/adapters.ts
+// cli-plugins/adapters.ts
 init_define_AIO_PROJECT_TOOLS();
 
-// research/tauri-spike/cli-plugins/claude/adapter.ts
+// cli-plugins/claude/adapter.ts
 init_define_AIO_PROJECT_TOOLS();
 init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
-// research/tauri-spike/cli-plugins/adapter.ts
+// cli-plugins/adapter.ts
 init_define_AIO_PROJECT_TOOLS();
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
@@ -2027,7 +2030,7 @@ function codingCliExecutableCandidates(name, env, platform) {
   return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
 }
 
-// research/tauri-spike/cli-plugins/resource-limits.ts
+// cli-plugins/resource-limits.ts
 init_define_AIO_PROJECT_TOOLS();
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
@@ -2040,7 +2043,7 @@ function codingCliResourceLimits() {
   return readLimits?.() ?? DEFAULT_LIMITS;
 }
 
-// research/tauri-spike/cli-plugins/claude/adapter.ts
+// cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
   native: {
@@ -2115,7 +2118,7 @@ var claudeAdapter = {
   }
 };
 
-// research/tauri-spike/cli-plugins/codex/adapter.ts
+// cli-plugins/codex/adapter.ts
 init_define_AIO_PROJECT_TOOLS();
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
@@ -2186,7 +2189,7 @@ var codexAdapter = {
   ]
 };
 
-// research/tauri-spike/cli-plugins/omp/adapter.ts
+// cli-plugins/omp/adapter.ts
 init_define_AIO_PROJECT_TOOLS();
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
@@ -2229,7 +2232,7 @@ var ompAdapter = {
   }
 };
 
-// research/tauri-spike/cli-plugins/pi/adapter.ts
+// cli-plugins/pi/adapter.ts
 init_define_AIO_PROJECT_TOOLS();
 var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
@@ -2485,7 +2488,7 @@ async function runPi(turn, command, decorate) {
   });
 }
 
-// research/tauri-spike/cli-plugins/adapters.ts
+// cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
   ["omp", ompAdapter],
   ["claude", claudeAdapter],
@@ -2502,22 +2505,22 @@ function codingCliAdapter(value) {
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
-// research/tauri-spike/named-bot-workspace.ts
+// named-bot-workspace.ts
 init_define_AIO_PROJECT_TOOLS();
 init_process_utils();
 
-// research/tauri-spike/named-bot-tasks.ts
+// named-bot-tasks.ts
 function isContinuationId(value) {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 }
 var MAX_RESULT_BYTES = 1024 * 1024;
 var MAX_WAIT_MS = 24 * 60 * 6e4;
 
-// research/tauri-spike/bot-cli.ts
+// bot-cli.ts
 var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
-// research/tauri-spike/project-bot/commands.ts
+// project-bot/commands.ts
 init_define_AIO_PROJECT_TOOLS();
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
@@ -2541,7 +2544,8 @@ function projectBotQuery(command, params) {
   const before = params.get("before") ?? void 0;
   const offset = params.get("offset") ?? void 0;
   const limit = params.get("limit") ?? void 0;
-  const allowed = command === "project-status" || command === "project-context" ? [] : command === "project-changes" ? ["since", "limit"] : command === "project-read" ? ["id", "before", "limit"] : ["offset", "limit"];
+  const snapshot = params.get("snapshot");
+  const allowed = command === "project-status" || command === "project-context" ? [] : command === "project-changes" ? ["since", "limit"] : command === "project-overview" ? ["offset", "limit", "snapshot"] : command === "project-read" ? ["id", "before", "limit"] : ["offset", "limit"];
   if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1)) {
     throw new TypeError("Invalid Project Bot query options");
   }
@@ -2556,11 +2560,22 @@ function projectBotQuery(command, params) {
     throw new TypeError("--limit must be between 1 and 50");
   }
   const since = params.get("since");
+  if (snapshot !== null && !/^[a-f0-9]{64}$/.test(snapshot)) throw new TypeError("Invalid --snapshot");
+  if (command === "project-overview" && Number(offset) > 0 && snapshot === null) {
+    throw new TypeError("project-overview requires --snapshot for subsequent pages");
+  }
   if (since !== null && !/^\d{1,15}$/.test(since)) throw new TypeError("Invalid --since cursor");
-  return { id, before, ...since === null ? {} : { since: Number(since) }, offset: Number(offset ?? 0), limit: Number(limit ?? (command === "project-read" ? 8 : 12)) };
+  return {
+    id,
+    before,
+    ...since === null ? {} : { since: Number(since) },
+    ...snapshot === null ? {} : { snapshot },
+    offset: Number(offset ?? 0),
+    limit: Number(limit ?? (command === "project-read" ? 8 : 12))
+  };
 }
 
-// research/tauri-spike/bot-cli.ts
+// bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
 var MAX_BODY_BYTES = 128 * 1024;
@@ -2579,7 +2594,8 @@ Usage:
   aio-bot project-status [--json]
   aio-bot project-context [--json]
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
-  aio-bot project-overview|project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
+  aio-bot project-overview [--offset <n> --snapshot <snapshot>] [--limit <n>] [--json]
+  aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--depends-on <json>] [--json]
   aio-bot project-bot-manage|project-task-manage|project-control|project-accept|project-tool --stdin [--json]
   aio-bot project-memory --help

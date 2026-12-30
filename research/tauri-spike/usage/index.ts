@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { measurementFile } from './capture'
@@ -51,6 +52,26 @@ function matchedCost(raw: UsageRequest, matched: unknown, price: Price): UsageRe
   return { ...row, costUsd: other.costUsd, costSource: other.costSource, ...(other.costIsPartial && { costIsPartial: true }) }
 }
 
+// Only resolve files already indexed under the configured session roots.
+function indexedSessions(db: DatabaseSync, scope: UsageScope, roots: Map<string, UsageApp>): UsageScope {
+  const lookup = db.prepare('SELECT metadata FROM cursors WHERE path=?')
+  return scope.map(entry => {
+    if (entry.agent !== 'omp' || !isAbsolute(entry.session)) return entry
+    const path = resolve(entry.session)
+    const root = roots.get(dirname(dirname(path)))
+    if (root !== 'omp' && root !== 'pi') return entry
+    const cursor = lookup.get(path)
+    if (!cursor) return entry
+    const { complete, context } = JSON.parse(String(cursor.metadata))
+    const id = context.session
+    if (!complete || context.app !== 'omp' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+      || !basename(path).endsWith('_' + id + '.jsonl')) return entry
+    const verified = entry.cwd && isAbsolute(entry.cwd) && context.sessionCwd && isAbsolute(context.sessionCwd)
+      && relative(entry.cwd, context.sessionCwd) === ''
+    return { ...entry, session: id, path, excluded: entry.excluded || !verified }
+  })
+}
+
 async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q: UsageQuery, now: number, scope?: UsageScope): Promise<UsageResult> {
   const project = scope && scopedUsage(scope, empty, add)
   const range = q.range ?? '24h'
@@ -59,6 +80,7 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
   const page = positive(q.page, 1),
     pageSize = Math.min(200, positive(q.pageSize, 50))
   const offset = (page - 1) * pageSize
+  const version = createHash('sha256').update(JSON.stringify([range, project ? pageSize : null, q.app, q.provider, q.model]))
   const items: UsageRequest[] = []
   const overview = empty()
   // Only the response itself scales with distinct dimensions. Spill intermediate groups to disk.
@@ -81,7 +103,7 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
       merge.run(kind, key, s.requests, s.inputTokens, s.outputTokens, s.cacheReadTokens, s.cacheWriteTokens, s.costUsd ?? 0, s.estimatedRequests, s.unpricedRequests)
     pending.clear()
   }
-  const scan = db.prepare(`SELECT r.data,matched.data AS matched FROM winners w INDEXED BY timeline
+  const scan = db.prepare(`SELECT r.data,matched.data AS matched,coalesce(matched.path,r.path) AS nativePath FROM winners w INDEXED BY timeline
  CROSS JOIN requests r ON r.rowid=w.seq
  LEFT JOIN hidden h ON h.gateway=w.seq
  LEFT JOIN requests matched ON matched.rowid=h.seq
@@ -95,13 +117,14 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
       await setImmediate()
     }
     const raw: UsageRequest = JSON.parse(String(item.data))
-    const owner = project?.owner(raw, item.matched)
+    const owner = project?.owner(raw, item.matched, item.nativePath)
     if (project && !owner) continue
     group('a', raw.app)
     group('p', raw.provider)
     group('m', raw.model)
     if ((q.app && q.app !== raw.app) || (q.provider && q.provider !== raw.provider) || (q.model && q.model !== raw.model)) continue
     const row = matchedCost(raw, item.matched, price)
+    version.update(JSON.stringify([owner?.task, row]))
     if (owner) project?.include(owner, row)
     if (overview.requests >= offset && items.length < pageSize) items.push(row)
     add(overview, row)
@@ -110,7 +133,10 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
     group('t', String(Math.floor(row.timestamp / intervalMs) * intervalMs).padStart(16, '0'), row)
   }
   flush()
+  const snapshot = version.digest('hex')
+  if (q.snapshot !== undefined && q.snapshot !== snapshot) throw new Error('Usage changed. Restart at page 1.')
   const result: UsageResult = {
+    snapshot,
     asOf: now,
     overview,
     intervalMs,
@@ -193,7 +219,8 @@ export function createUsageQuery(env = process.env, home = homedir(), clock = Da
           await reconcile(db)
           ready = !temporary
         }
-        const result = await aggregate(db, price, skipped, q, clock(), scope)
+        const sessions = scope && indexedSessions(db, scope, paths.roots)
+        const result = await aggregate(db, price, skipped, q, clock(), sessions)
         if (!scope && q.refresh && isDefaultUsageView(q) && result.requests.pageSize >= snapshotPageSize && !skipped) {
           await publishUsageSnapshot(profile, result)
         }

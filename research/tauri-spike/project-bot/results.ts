@@ -16,13 +16,17 @@ function acceptanceKey(owner: string, row: BotRecoveryResult) {
   return taskReceiptId(owner, JSON.stringify([row.source, row.id, row.generation]))
 }
 
-export function overviewPage(rows: BotRecoveryResult[], offset: number, limit: number) {
+export function overviewPage(rows: BotRecoveryResult[], offset: number, limit: number, expectedSnapshot?: string) {
   if (typeof AIO_PROJECT_OVERVIEW_SKILL !== 'string' || !AIO_PROJECT_OVERVIEW_SKILL.trim()) {
     throw new Error('Project overview Skill is unavailable')
   }
   const { items, counts } = projectBotOverview(rows)
+  const snapshot = createHash('sha256').update(JSON.stringify(items.map(({ latest }) => latest))).digest('hex')
+  if ((offset > 0 || expectedSnapshot !== undefined) && expectedSnapshot !== snapshot) {
+    throw new TypeError('Missing or stale project-overview snapshot. Restart from the first page.')
+  }
   return {
-    instructions: AIO_PROJECT_OVERVIEW_SKILL, counts, total: counts.total,
+    instructions: AIO_PROJECT_OVERVIEW_SKILL, counts, total: counts.total, snapshot,
     rows: items.slice(offset, offset + limit).map(({ latest, status }) => ({
       ...latest, group: status, result: latest.result?.slice(-512), error: latest.error?.slice(0, 400),
     })),
@@ -36,6 +40,13 @@ export function taskReceiptId(owner: string, task: string) {
 
 function coordinator(projectId: string, cwd: string) {
   return botConversationOwnerId(projectId, cwd, projectBotConversationId(projectId))
+}
+
+export function projectIdForTaskOwner(ownerId: string,
+  projects: readonly { id: string; primaryFolder: string; harness?: string }[]) {
+  if (!ownerId.startsWith('project:')) return
+  return projects.find(({ id, primaryFolder, harness }) => harness === 'omp' && primaryFolder &&
+    projectTaskOwner(id, primaryFolder, coordinator(id, primaryFolder)) === ownerId)?.id
 }
 
 type Receipt = {
@@ -203,10 +214,11 @@ export class ProjectResults {
     return items.filter((_, index) => allowed[index])
   }
 
-  taskChanged(task: { ownerId: string; projectId?: string; task: string; status: string; generation: number; updatedAt: string }) {
-    if (task.projectId && task.ownerId.startsWith('project:')) {
-      this.journal.record(task.projectId, 'task', taskReceiptId(task.ownerId, task.task), task.status,
-        task.generation + ':' + task.updatedAt)
+  taskChanged(task: { ownerId: string; projectId?: string; closed?: boolean; task: string; status: string; generation: number; updatedAt: string },
+    coordinatorId: string | undefined) {
+    if (coordinatorId && task.ownerId.startsWith('project:')) {
+      this.journal.record(coordinatorId, 'task', taskReceiptId(task.ownerId, task.task), task.status,
+        task.generation + ':' + task.updatedAt + (task.closed ? ':closed' : ''))
     }
     this.notify()
   }
@@ -219,7 +231,17 @@ export class ProjectResults {
     const refresh = !since || reset
     const ids = new Set(changes.map(change => change.id))
     const rows: BotRecoveryResult[] = (await this.receipts(projectId, cwd, owns)).map(item => item.row)
-    rows.push(...await named.listResults(taskOwner, true))
+    const tasks = await named.listResults(taskOwner, true)
+    const replaced = new Set<string>()
+    for (const row of tasks) {
+      if (!row.replaces) continue
+      replaced.add(row.replaces)
+      // The predecessor's actions change even though its outcome is unchanged.
+      if (ids.has(taskReceiptId(taskOwner, row.task))) ids.add(taskReceiptId(taskOwner, row.replaces))
+    }
+    for (const row of tasks) {
+      rows.push(row.canContinue && replaced.has(row.task) ? { ...row, canContinue: false } : row)
+    }
     for (const [index, row] of rows.entries()) {
       if (this.accepted.has(acceptanceKey(owner, row))) rows[index] = { ...row, accepted: true }
     }

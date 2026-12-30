@@ -127,6 +127,9 @@ async function buildSidecars(directory: string): Promise<{ service: string }> {
       AIO_PROJECT_TOOLS: JSON.stringify({
         init: await readFile(resolve('research/tauri-spike/project-bot/skills/project-init/SKILL.md'), 'utf8'),
         draftScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-init/scripts/draft.mjs'), 'utf8'),
+        limits: await readFile(resolve('research/tauri-spike/project-bot/skills/project-limits/SKILL.md'), 'utf8'),
+        limitsScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-limits/scripts/limits.mjs'), 'utf8'),
+        dependencies: await readFile(resolve('research/tauri-spike/project-bot/skills/project-dependencies/SKILL.md'), 'utf8'),
         handoff: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/SKILL.md'), 'utf8'),
         handoffScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/scripts/handoff.mjs'), 'utf8'),
       }),
@@ -274,6 +277,18 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         tasks: [{ task: 'recheck', replaces: 'api', agent: 'codex', prompt: 'Retest login API', reason: 'Endpoint restored' }],
       }))
       text = await runCli(['project-task-wait', 'recheck', '--json'])
+    } else if (prompt.includes('PB23 inspect restored controls')) {
+      const tool = (input) => runCli(['project-tool', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
+      const limits = await tool({ tool: 'limits', action: 'read' })
+      const graph = await tool({ tool: 'dependencies', action: 'list' })
+      const denied = await runCli(['project-task-continue', 'recheck', 'recall-secret', '--json'])
+        .then(() => false, error => error.message.includes('Project limits: unsupported'))
+      text = JSON.stringify({ limits, ship: graph.find(node => node.task === 'ship'), denied })
+    } else if (prompt.includes('PB23 attempt blocked ship')) {
+      const result = await runCli(['project-task-plan', '--stdin', '--json'], JSON.stringify({
+        tasks: [{ task: 'ship', agent: 'codex', prompt: 'Must never start' }],
+      })).then(JSON.parse, error => ({ error: error.message }))
+      text = JSON.stringify({ blocked: result.error?.includes('Project dependency requires successful acceptance') })
     } else if (prompt.includes('Repeat login check after restart')) {
       text = await runCli(['project-task-continue', 'recheck', 'recall-secret', '--json'])
     } else if (prompt.includes('MANAGE PROJECT BOT')) {
@@ -391,7 +406,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
         resume = answer.resume
         return JSON.parse(answer.text)
       }
-      const receipts = async () => (await service.request<{ rows: unknown[] }>(
+      const receipts = async () => (await service.request<{ rows: Array<{ task: string; source: string }> }>(
         'headless:list-bot-results', project.id, cwd, botConversationId, 0, 0,
       )).rows
       const first = await ask('Review login across UI and API')
@@ -414,9 +429,29 @@ describe('named Bot tasks through a restarted workbench process', () => {
         }],
       })
       expect(await ask('Reassign failed login check')).toMatchObject({ task: 'recheck', replaces: 'api', generation: 1 })
+      const limits = metadataPath(profile, project.id, 'limits')
+      const policy = { projectId: project.id, cwd, maxConcurrent: null, budget: 0 }
+      await writeProjectState(limits, policy)
+      await writeProjectState(metadataPath(profile, project.id, 'dependencies'), {
+        cwd, edges: [{ task: 'ship', parents: ['api'] }],
+      })
+      const beforeRestart = await receipts()
+      expect(beforeRestart).toHaveLength(3)
+      expect(beforeRestart).toEqual(expect.arrayContaining(mixed.map(row =>
+        row.source === 'agent' && row.task === 'api' ? { ...row, canContinue: false } : row)))
+      expect(beforeRestart).toContainEqual(expect.objectContaining({ task: 'recheck', replaces: 'api', canContinue: true }))
       await service.close()
       service = start()
-      expect(await receipts()).toEqual(expect.arrayContaining(mixed))
+      expect(await receipts()).toEqual(beforeRestart)
+      expect(await ask('PB23 inspect restored controls')).toMatchObject({
+        limits: { budget: 0, decision: 'blocked', reason: 'unsupported' },
+        ship: { dependsOn: ['api'], status: 'pending' }, denied: true,
+      })
+      expect(await receipts()).toEqual(expect.arrayContaining(beforeRestart))
+      expect(await receipts()).not.toContainEqual(expect.objectContaining({ task: 'recheck', generation: 2 }))
+      await writeProjectState(limits, { ...policy, budget: null })
+      expect(await ask('PB23 attempt blocked ship')).toEqual({ blocked: true })
+      expect(await receipts()).toEqual(beforeRestart)
       expect(await ask('Repeat login check after restart')).toMatchObject({
         task: 'recheck', generation: 2, lastResult: 'CHILD_RESUMED:child-thread',
       })

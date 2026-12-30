@@ -37,7 +37,7 @@ async function request(environment: Record<string, string>, path: string, init: 
   })
 }
 
-async function fixture(withDependency = false) {
+async function fixture(withDependency = false, linked = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-project-agent-control-')))
   roots.push(root)
   const workspaces = await Promise.all(['alpha', 'beta'].map(async (projectId) => {
@@ -65,9 +65,19 @@ async function fixture(withDependency = false) {
   }
   const native = new Map<string, { projectId?: string; secret: string; turns: string[] }>()
   const runs: NamedBotTaskRun[] = []
+  const nested: number[] = []
   let projectCapability = ''
   const runner: NamedBotTaskRunner = async (turn) => {
     runs.push(turn)
+    if (linked) {
+      const choice = { task: 'nested', agent: 'codex', prompt: 'nested' }
+      for (const path of ['/v1/tasks', '/v1/task-plans', '/v1/tasks/nested/input']) {
+        nested.push((await request(turn.environment, path, {
+          method: 'POST', body: JSON.stringify(path.endsWith('plans') ? { tasks: [choice] } : choice),
+        })).status)
+      }
+      await request(turn.environment, '/v1/agents/codex/models')
+    }
     expect(turn.environment.AIO_BOT_CAPABILITY).toBeTruthy()
     expect(turn.environment.AIO_BOT_CAPABILITY).not.toBe(projectCapability)
     const deniedProjectRoute = await request(turn.environment, '/v1/project-agents')
@@ -100,6 +110,7 @@ async function fixture(withDependency = false) {
   ])
   const manageProjectBot = vi.fn(async () => ({ id: 'coding:frontend' }))
   const control = new BotControlService(undefined, {
+    projectRepository: linked ? async () => workspaces[1] : undefined,
     executorDefaults: async () => ({ model: 'gpt-project', reasoningEffort: 'high' }),
     projectTool: async ({ projectId }, data) => ({ projectId, tool: data.tool }),
     projectReceipts: withDependency ? async () => [{
@@ -124,12 +135,39 @@ async function fixture(withDependency = false) {
     undefined, undefined, { projectBot: true })
   const ordinary = await control.prepare(workspaces[0].cwd, 'alpha', 'ordinary-alpha')
   return {
-    alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot, tasks,
+    alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot, tasks, control, nested,
     statePath: join(root, 'named-tasks.json'), root,
   }
 }
 
 describe('Project Bot Agent control', () => {
+  it('PB15/21 binds delegated reads to the linked workspace and blocks uncounted writes across turns', async () => {
+    const { alpha, tasks, runs, listModels, workspaces, nested, control } = await fixture(false, true)
+    const repository = { version: 1 }
+    const choice = { task: 'linked', agent: 'codex', model: 'gpt-project', prompt: 'secret ' + randomUUID() }
+    const post = (path: string, data: unknown) => request(alpha.env, path, { method: 'POST', body: JSON.stringify(data) })
+    expect((await post('/v1/project-task-plans', { repository, tasks: [choice] })).status).toBe(202)
+    await tasks.waitForProject('beta')
+    expect((await post('/v1/project-tasks/linked/input', { repository, prompt: 'remember' })).status).toBe(202)
+    await tasks.waitForProject('beta')
+    expect(nested).toEqual(Array(6).fill(403))
+    expect(runs.map(run => run.projectId)).toEqual(['beta', 'beta'])
+    expect(listModels.mock.calls).toEqual(Array(3).fill(['codex', workspaces[1].cwd, 'beta']))
+    const restore = (ownerId: string) => control.restoreNamedTaskEnvironment({
+      ownerId, task: 'linked', cwd: workspaces[1].cwd, projectId: 'beta',
+    })
+    const restored = restore('project:fixture')
+    const ordinary = restore('ordinary')
+    try {
+      const input = { method: 'POST', body: JSON.stringify({ tasks: [] }) }
+      expect((await request(restored.environment, '/v1/task-plans', input)).status).toBe(403)
+      expect((await request(ordinary.environment, '/v1/task-plans', input)).status).toBe(400)
+    } finally {
+      restored.release()
+      ordinary.release()
+    }
+  })
+
   it('PB23 executes an authorized coordinator plan once and rejects ordinary and cross-project authority', async () => {
     const { alpha, beta, ordinary, tasks, runs, native } = await fixture()
     const plan = { requestId: 'goal-pb23-001', tasks: ['api', 'ui'].map(task => ({

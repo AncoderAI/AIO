@@ -5,7 +5,7 @@ const hasText = value => typeof value === 'string' && value.trim().length > 0
 const required = ['projectId', 'agentId', 'requestId', 'fingerprint']
 const keys = [...required, 'action', 'nativeId']
 
-export function decide({ request, operations, record }) {
+export function decide({ request, operations, record, freshQuery = false }) {
   const { action, nativeId } = request
   const validTarget = nativeId === undefined
     ? action === 'create' || action === 'query'
@@ -16,7 +16,7 @@ export function decide({ request, operations, record }) {
   }
 
   // Read-only queries always need a fresh native result.
-  if (action === 'query' || record === null) {
+  if ((action === 'query' && !freshQuery) || record === null) {
     return operations.includes(action) ? { decision: 'invoke' } : { decision: 'unsupported', action }
   }
   const unknown = { decision: 'unknown', canQuery: operations.includes('query') }

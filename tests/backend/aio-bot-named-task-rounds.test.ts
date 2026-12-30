@@ -197,3 +197,26 @@ it('requires a matching completion receipt after dispatch even if a previous rou
   expect(run.mock.calls[2][0].prompt).toMatch(/^Round 3 of 3/)
   expect(await reopened.get('owner', 'task')).toMatchObject({ status: 'idle' })
 })
+
+it('keeps the completed round when the provider is disabled before the next dispatch', async () => {
+  const { run, runners, workspace, file } = await fixture()
+  const { realPath } = await workspace()
+  const requireReady = vi.fn(async (_agent: string) => {})
+    .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('disabled'))
+  const service = new NamedBotTaskService(file, runners, workspace, { requireReady })
+  await service.start('project:alpha', realPath, 'alpha', {
+    task: 'task', agent: 'omp', prompt: '/loop 2 inspect', environment: {},
+  })
+  await service.waitForProject('alpha')
+  expect(requireReady.mock.calls).toEqual([['omp'], ['omp']])
+  expect(run).toHaveBeenCalledOnce()
+  expect(await service.listResults('project:alpha')).toMatchObject([{ status: 'interrupted', error: 'disabled' }])
+  await service.close()
+  const reopened = new NamedBotTaskService(file, runners, workspace, { requireReady })
+  await reopened.recoverInterrupted()
+  await reopened.continue('project:alpha', 'task', '/resume-rounds')
+  await reopened.waitForProject('alpha')
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(run.mock.calls[1][0].prompt).toContain('Round 2 of 2')
+  expect(run.mock.calls[1][0].resume).toBe('native')
+})

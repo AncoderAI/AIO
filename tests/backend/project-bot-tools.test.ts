@@ -6,9 +6,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { initializeProject, scanFacts } from '../../research/tauri-spike/project-bot/onboarding'
-import { instructions, projectPolicy, runSkill } from '../../research/tauri-spike/project-bot/tools'
+import { instructions, metadataPath, projectPolicy, runSkill, withRegistryLock } from '../../research/tauri-spike/project-bot/tools'
 import { githubEvidence, trackReceipt } from '../../research/tauri-spike/project-bot/tracking'
 import { ProjectApprovals } from '../../research/tauri-spike/project-bot/approvals'
 
@@ -36,6 +37,43 @@ it('loads only authorized project instructions and propagates script failures', 
   await expect(runSkill('pending', {}, root, signal)).rejects.toThrow('invalid_snapshot')
   vi.unstubAllGlobals()
   expect(() => instructions('init')).toThrow()
+})
+
+it('PB09 keeps invalid package contents out of scan errors', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init')
+  await writeFile(join(root, 'package.json'), 'PRIVATE_CANARY')
+  git('add', 'package.json')
+  await expect(scanFacts(root, signal)).rejects.toThrow(/^Invalid package\.json$/)
+})
+
+it('PB09 rejects a second scan during commit and releases the slot after a failed put', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init')
+  await writeFile(join(root, 'README.md'), 'example')
+  git('add', 'README.md')
+  let enter!: () => void
+  let finish!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const release = new Promise<void>(resolve => { finish = resolve })
+  const memory = { authorize, enabled: () => true, request: async (input: Record<string, unknown>) => {
+    if (input.action === 'versions') return { currentVersion: 0, items: [] }
+    if (input.action !== 'put') throw new Error('Unexpected memory request')
+    enter()
+    await release
+    throw new Error('ENOSPC')
+  } }
+  const call = (action: string) => initializeProject(root, join(root, 'stamp'), memory, signal, action)
+  const saving = call('scan')
+  await Promise.race([entered, saving.then(() => { throw new Error('Expected a put') })])
+  try {
+    await expect(call('cancel')).resolves.toEqual({ cancelled: false })
+    await expect(call('preview')).rejects.toThrow('Project scan already active')
+  } finally {
+    finish()
+    await expect(saving).rejects.toThrow('ENOSPC')
+  }
+  await expect(call('preview')).resolves.toMatchObject({ action: 'preview' })
 })
 
 it('PB09 scans tracked entries without leaking scripts, preserves edits, and honors cancellation and memory settings', async () => {
@@ -74,6 +112,39 @@ it('PB09 scans tracked entries without leaking scripts, preserves edits, and hon
   expect(await scan()).toMatchObject({ action: 'update', version: 3 })
   expect(history[2]).toContain('manual')
   expect(history[2]).not.toContain('private-value')
+})
+
+it('PB10 fences a second policy writer and rechecks versions after releasing the lock', async () => {
+  const path = join(root, 'policy')
+  const catalog = { agents: async () => [{ id: 'codex' as const, label: 'Codex', ready: true }],
+    models: async () => [] }
+  const call = (data: Record<string, unknown>) => projectPolicy(path, root, data, catalog, signal, authorize)
+  const update = { action: 'update', role: 'executor', version: 0, changes: { agent: 'codex' } }
+  await withRegistryLock(path, async () => {
+    await expect(call(update)).rejects.toThrow(/locked|conflict/i)
+    await expect(call({ action: 'read' })).resolves.toEqual({ version: 0, policy: {} })
+  })
+  await expect(call({ ...update, role: 'coordinator' })).resolves.toMatchObject({ version: 1 })
+  await expect(call(update)).rejects.toThrow('conflict')
+  await expect(call({ ...update, version: 1 })).resolves.toEqual({
+    version: 2, policy: { coordinator: update.changes, executor: update.changes },
+  })
+})
+
+it('PB10 rejects corrupt snapshots without silently resetting the policy', async () => {
+  const path = join(root, 'policy')
+  const catalog = { agents: async () => [], models: async () => [] }
+  for (const raw of ['null', '{"version":"1","policy":{}}', '{"version":-1,"policy":{}}', '{"version":1,"policy":[]}',
+    ...[{ executor: false }, { coordinator: 'pi' }, { executor: [] }, { unknown: {} }, { executor: null },
+      { executor: { model: 'orphan' } }, { coordinator: { agent: 'pi', model: null } }]
+      .map(policy => JSON.stringify({ version: 0, policy }))]) {
+    await writeFile(path, raw)
+    await expect(projectPolicy(path, root, { action: 'read' }, catalog, signal, authorize))
+      .rejects.toThrow('Invalid project policy record')
+    await expect(projectPolicy(path, root, { action: 'update', role: 'executor', version: 0,
+      changes: { agent: null } }, catalog, signal, authorize)).rejects.toThrow('Invalid project policy record')
+    expect(await readFile(path, 'utf8')).toBe(raw)
+  }
 })
 
 it('PB10 reopens versioned preferences, rejects stale saves and resolves one-off overrides', async () => {
@@ -121,6 +192,23 @@ it('PB11 requires a live same-project receipt and consumes each native decision 
   expect(respond.mock.calls).toEqual([[true], [false]])
 })
 
+it('PB12 drops a refresh when origin changes at the same branch and commit', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init', '-b', 'topic')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false',
+    'commit', '--allow-empty', '-m', 'base')
+  // Non-GitHub origins exercise the same identity check without launching gh.
+  git('remote', 'add', 'origin', 'https://example.invalid/first.git')
+  const row = { id: 'receipt', task: 'check', generation: 1, status: 'running' as const,
+    cwd: root, agent: 'codex' as const, canContinue: false, updatedAt: '2026-12-28' }
+  await expect(trackReceipt('p', row, 'topic', signal, async () => {
+    git('remote', 'set-url', 'origin', 'https://example.invalid/second.git')
+  })).rejects.toThrow('Origin changed during refresh')
+  await expect(trackReceipt('p', row, 'topic', signal, authorize)).resolves.toMatchObject({
+    status: 'unknown', branch: 'topic', pr: null,
+  })
+})
+
 it('PB12 refreshes a local receipt without querying a different branch or accepting a stale scope', async () => {
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
   git('init', '-b', 'current')
@@ -148,6 +236,37 @@ it('PB12 rejects forks and ambiguous PRs and preserves failed checks', async () 
   await expect(runSkill('status', {}, root, signal)).rejects.toThrow('not_repository')
 })
 
+it('PB13 treats incomplete or null intent files as unknown without invoking the provider', async () => {
+  const request = { requestId: 'incomplete', action: 'create', agentId: 'codex' }
+  const id = createHash('sha256').update(JSON.stringify(request.requestId)).digest('hex')
+  const path = metadataPath(root, 'p', 'automation-' + id)
+  const invoke = vi.fn(async () => ({ outcome: 'rejected' as const }))
+  const provider = { operations: async () => ['create', 'query'], invoke }
+  const run = () => automation(root, 'p', root, request, signal, authorize, provider)
+  expect(await run()).toMatchObject({ decision: 'rejected' })
+  for (const raw of ['null', '{']) {
+    await writeFile(path, raw)
+    expect(await run()).toEqual({ decision: 'unknown', canQuery: true })
+    expect(await readFile(path, 'utf8')).toBe(raw)
+  }
+  expect(invoke).toHaveBeenCalledOnce()
+})
+
+it.each(['UTC', 'Asia/Shanghai'])('PB13 reconciles a completed reservation race (%s)', async timezone => {
+  const request = { requestId: 'race', action: 'create', agentId: 'codex', parameters: { timezone: 'UTC' } }
+  const invoke = vi.fn(async () => ({ outcome: 'confirmed' as const, nativeId: 'winner', state: 'active' }))
+  const provider = { operations: async () => ['create', 'query'], invoke }
+  const win = async () => {
+    expect(await automation(root, 'p', root, request, signal, authorize, provider))
+      .toMatchObject({ decision: 'confirmed', nativeId: 'winner' })
+  }
+  // The outer request has read ENOENT. Finish the winner before the outer wx.
+  const result = await automation(root, 'p', root, { ...request, parameters: { timezone } }, signal, win, provider)
+  expect(result).toMatchObject(timezone === 'UTC'
+    ? { decision: 'confirmed', nativeId: 'winner' } : { decision: 'conflict' })
+  expect(invoke).toHaveBeenCalledOnce()
+})
+
 it('PB13 reserves once, replays native evidence and never retries an ambiguous outcome', async () => {
   const request = { requestId: 'a', action: 'create', agentId: 'codex', parameters: { timezone: 'UTC' } }
   const invoke = vi.fn(async () => ({ outcome: 'confirmed' as const, nativeId: 'one', state: 'active' }))
@@ -156,6 +275,9 @@ it('PB13 reserves once, replays native evidence and never retries an ambiguous o
   expect(await automation(root, 'p', root, request, signal, authorize)).toMatchObject({ decision: 'unsupported' })
   await Promise.all([run(), run()])
   expect(await run()).toMatchObject({ decision: 'confirmed', nativeId: 'one' })
+  const disabled = vi.fn(async () => { throw new Error('Selected Agent unavailable') })
+  expect(await automation(root, 'p', root, request, signal, disabled)).toMatchObject({ decision: 'confirmed', nativeId: 'one' })
+  expect(disabled).not.toHaveBeenCalled()
   expect(await run({ ...request, parameters: { timezone: 'other' } })).toMatchObject({ decision: 'conflict' })
   expect(invoke).toHaveBeenCalledTimes(1)
   invoke.mockRejectedValueOnce(new Error('disconnected'))
@@ -192,6 +314,26 @@ it('PB15 keeps same-name files isolated, rechecks branch and invalidates stale r
   expect(await repositoryCatalog('p', grants, async () => false, signal)).toEqual([])
 })
 
+it('PB16 resolves an omitted routing agent against the saved executor and its live models', async () => {
+  const path = join(root, 'policy')
+  const agents = [{ id: 'pi' as const, label: 'PI', ready: true }]
+  const model = 'magpie/review'
+  const models = vi.fn(async () => [{ id: model, label: 'Review', description: 'provider/plain',
+    route: { candidates: 1, strategy: 'order' as const } }])
+  const catalog = { agents: async () => agents, models }
+  const policy = (data: Record<string, unknown>) => projectPolicy(path, root, data, catalog, signal, authorize)
+  await policy({ action: 'update', version: 0, role: 'executor', changes: { agent: 'pi', model } })
+  const resolve = () => policy({ action: 'resolve', role: 'executor', changes: { agent: undefined, model: undefined } })
+  const { selection } = await resolve()
+  expect(selection).toEqual({ agent: 'pi', model })
+  const evidence = { agents, models, history: [], available: () => true, exhausted: async () => undefined }
+  const input = { task: 'review', prefer: 'price' }
+  expect((await recommend(root, signal, input, selection, evidence)).eligible).toMatchObject([{ ...selection, price: null }])
+  models.mockResolvedValue([])
+  expect((await recommend(root, signal, input, selection, evidence)).eligible).toEqual([])
+  await expect(resolve()).rejects.toThrow('model_unavailable')
+})
+
 it('PB16 checks ordinary defaults, exclusive choices, capacity and quota without dispatch', async () => {
   const model = defaultBotModel('codex')!
   const agents = (['codex', 'pi', 'omp', 'grok-build'] as const).map(id => ({ id, label: id, ready: true }))
@@ -213,4 +355,74 @@ it('PB16 checks ordinary defaults, exclusive choices, capacity and quota without
   expect((await recommend(root, signal, input, policy, evidence)).eligible).toMatchObject([policy])
   expect((await recommend(root, signal, input, policy, { ...evidence, available: () => false })).eligible).toEqual([])
   expect((await recommend(root, signal, input, policy, { ...evidence, agents: [] })).eligible).toEqual([])
+})
+
+it('PB09 rejects a deleted revision or branch switch before the initial put', async () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, windowsHide: true })
+  git('init', '-b', 'topic')
+  await writeFile(join(root, 'README.md'), 'example')
+  git('add', 'README.md')
+  let version = 0
+  const request = vi.fn(async ({ action }: Record<string, unknown>) => {
+    expect(action).toBe('versions')
+    return { currentVersion: version, items: [] }
+  })
+  for (const changeBranch of [false, true]) {
+    version = 0
+    let calls = 0
+    const memory = { enabled: () => true, request, authorize: async () => {
+      if (++calls !== 2) return
+      if (changeBranch) git('symbolic-ref', 'HEAD', 'refs/heads/other')
+      else version = 2
+    } }
+    await expect(initializeProject(root, join(root, 'stamp'), memory, signal, 'scan'))
+      .rejects.toThrow(changeBranch ? 'Branch changed' : 'Draft changed')
+  }
+  await expect(readFile(join(root, 'stamp'))).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('PB12 never assigns the PR head to unbound approvals or old successful checks', async () => {
+  const head = 'a'.repeat(40)
+  const target = { workItemId: 'r', repositoryId: 'a/b', worktreeId: 'w', branch: 'topic' }
+  const local = { branch: 'topic', head, detached: false, dirty: false,
+    changes: { staged: 0, unstaged: 0, untracked: 0, conflicts: 0 } }
+  for (const headSha of [undefined, 'b'.repeat(40), head]) {
+    const remote = githubEvidence('a/b', 'topic', [{ number: 1, url: 'https://github.com/a/b/pull/1',
+      isCrossRepository: false, state: 'OPEN', headRefName: 'topic', headRefOid: head, reviewDecision: 'APPROVED',
+      statusCheckRollup: [{ name: 'ci', headSha, conclusion: 'SUCCESS' }] }])
+    const report = await runSkill('track', { target, local, remote }, root, signal)
+    expect(report.pr).toMatchObject({ review: 'unknown', ci: { state: headSha === head ? 'passed' : 'unknown' } })
+  }
+})
+
+it('PB13 checks fresh query targets and state without persisting query results', async () => {
+  const input = { requestId: 'q', action: 'query', agentId: 'pi', nativeId: 'n' }
+  const invoke = vi.fn(async () => ({ outcome: 'confirmed' as const, nativeId: 'n', state: 'active', raw: 'private' }))
+  const provider = { operations: async () => ['query'], invoke }
+  const query = () => automation(root, 'p', root, input, signal, authorize, provider)
+  invoke.mockResolvedValueOnce({ outcome: 'confirmed', nativeId: 'other', state: 'active', raw: '' })
+    .mockResolvedValueOnce({ outcome: 'confirmed', nativeId: 'n', state: '', raw: '' })
+  expect(await query()).toEqual({ decision: 'unknown', canQuery: true })
+  expect(await query()).toEqual({ decision: 'unknown', canQuery: true })
+  expect(await query()).toEqual({ decision: 'confirmed', nativeId: 'n', state: 'active' })
+  expect(invoke).toHaveBeenCalledTimes(3)
+})
+
+it('PB16 stops quota probes on cancellation and ignores mutable management timestamps', async () => {
+  const controller = new AbortController()
+  const exhausted = vi.fn(async () => {
+    controller.abort()
+    return false
+  })
+  const input = { task: 'review', prefer: 'latency' }
+  const available = vi.fn(() => true)
+  const evidence = { agents: [{ id: 'omp' as const, label: 'OMP', ready: true }], exhausted, available,
+    models: async () => ['a', 'b'].map(id => ({ id, label: id })),
+    history: [{ agent: 'omp', model: 'a', status: 'idle', generation: 1, task: 'review',
+      createdAt: '2026-12-01', updatedAt: '2026-12-29' }] }
+  await expect(recommend(root, controller.signal, input, {}, evidence)).rejects.toThrow()
+  expect(exhausted).toHaveBeenCalledOnce()
+  const report = await recommend(root, signal, input, {}, { ...evidence, exhausted: async () => false })
+  expect(available).toHaveBeenCalledOnce()
+  expect(report).toMatchObject({ comparison: 'unknown', best: [], eligible: [{ latency: null }, { latency: null }] })
 })

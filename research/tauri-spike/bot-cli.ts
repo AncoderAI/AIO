@@ -37,7 +37,8 @@ Usage:
   aio-bot project-status [--json]
   aio-bot project-context [--json]
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
-  aio-bot project-overview|project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
+  aio-bot project-overview [--offset <n> --snapshot <snapshot>] [--limit <n>] [--json]
+  aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--depends-on <json>] [--json]
   aio-bot project-bot-manage|project-task-manage|project-control|project-accept|project-tool --stdin [--json]
   aio-bot project-memory --help

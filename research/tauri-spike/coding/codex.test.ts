@@ -73,6 +73,12 @@ const fakeServer = [
   "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
   "    } else if (prompt === 'steer') {",
   "      send({ method: 'item/agentMessage/delta', params: { delta: 'before ', itemId: 'active', threadId, turnId: 'turn-1' } })",
+  "    } else if (prompt === 'resolved-first') {",
+  "      send({ method: 'serverRequest/resolved', params: { threadId, requestId: 17 } })",
+  "      send({ id: 17, method: 'item/commandExecution/requestApproval', params: { command: 'old', threadId, turnId: 'turn-1' } })",
+  "      send({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { command: 'fresh', threadId, turnId: 'turn-1' } })",
+  "    } else if (prompt === 'decline-replay') {",
+  "      send({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { command: 'restricted', additionalPermissions: {}, threadId, turnId: 'turn-1' } })",
   "    } else if (prompt === 'cancel') {",
   "      const worker = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 5000)'], { stdio: 'ignore', windowsHide: true })",
   "      send({ method: 'item/agentMessage/delta', params: { delta: String(worker.pid), itemId: 'i', threadId: frame.params.threadId, turnId: 'turn-1' } })",
@@ -81,6 +87,9 @@ const fakeServer = [
   "    }",
   "  } else if (frame.id === 'approval-1') {",
   "    if (frame.result?.decision !== 'decline') process.exit(13)",
+  "    if (prompt === 'decline-replay') {",
+  "      send({ id: frame.id, method: 'item/commandExecution/requestApproval', params: { command: 'old', threadId, turnId: 'turn-1' } })",
+  "    }",
   "    if (prompt === 'approve' || prompt === 'reject') {",
   "      send({ method: 'serverRequest/resolved', params: { threadId, requestId: frame.id } })",
   "      send({ id: frame.id, method: 'item/commandExecution/requestApproval', params: { command: 'echo test', threadId, turnId: 'turn-1' } })",
@@ -204,6 +213,20 @@ describe('Codex app-server adapter', () => {
       },
     })).resolves.toMatchObject({ text: 'hello world' })
     expect(resources).toEqual([JSON.stringify([cwd, 'echo test'])])
+  })
+
+  it.each(['resolved-first', 'decline-replay'])('keeps terminal requests closed during %s', async prompt => {
+    const { cwd, executable } = await fixture(true)
+    const resources: string[] = []
+    await expect(runCodex({
+      cwd, executable, prompt, signal: new AbortController().signal, onDelta: () => undefined,
+      onApproval: request => {
+        resources.push(request.resource)
+        if (request.resource === JSON.stringify([cwd, 'fresh'])) queueMicrotask(() => request.respond(false))
+        return () => {}
+      },
+    })).resolves.toMatchObject({ text: 'hello world' })
+    expect(resources).toEqual(prompt === 'resolved-first' ? [JSON.stringify([cwd, 'fresh'])] : [])
   })
 
   it('sends image inputs through the native app-server protocol', async () => {

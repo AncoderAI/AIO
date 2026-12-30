@@ -20,7 +20,8 @@ export async function reviewCommits(repositoryId: string, cwd: string, data: Rec
   for (const sha of [base, head]) {
     if ((await git('cat-file', '-t', sha)).trim() !== 'commit') throw new Error('Expected commit')
   }
-  const diff = await git('diff', '--no-ext-diff', '--no-textconv', '--no-color', base, head, '--')
+  const diff = await git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative',
+    '--ignore-submodules=none', '--submodule=short', base, head, '--')
   if (!diff.trim() || /^Binary files /m.test(diff)) throw new Error('Review requires a bounded text diff')
   const scope = { repositoryId, base, head }
   const reviewers = ['one', 'two'].map(task => ({ task, generation: 1, executorId: randomUUID(), readOnly: true }))
@@ -29,7 +30,7 @@ export async function reviewCommits(repositoryId: string, cwd: string, data: Rec
     'Use verdict pass, changes_requested or uncertain and findings array. Each finding requires file, side base or head,',
     'positive line number, issue, impact, evidence and position reported or disputed.', base, head, diff,
   ].join('\n')
-  const results = await Promise.all(reviewers.map(async reviewer => {
+  const settled = await Promise.allSettled(reviewers.map(async reviewer => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-review-'))
     const timeout = AbortSignal.timeout(120000)
     try {
@@ -40,8 +41,10 @@ export async function reviewCommits(repositoryId: string, cwd: string, data: Rec
     } catch {
       return { ...reviewer, status: timeout.aborted ? 'timeout' : 'failed' }
     } finally {
-      await rm(directory, { recursive: true, force: true })
+      await rm(directory, { recursive: true, force: true, maxRetries: 3 })
     }
   }))
+  const results = settled.map((entry, index) => entry.status === 'fulfilled'
+    ? entry.value : { ...reviewers[index], status: 'failed' })
   return runSkill('review', { ...scope, reviewers, results }, cwd, signal)
 }

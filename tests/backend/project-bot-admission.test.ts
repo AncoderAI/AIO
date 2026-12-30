@@ -62,13 +62,45 @@ it('blocks unknown upper bounds, exhausted budgets and missing scripts without l
 
 it('persists known receipt edges and rejects a stale generation without rewriting the graph', async () => {
   const rows = [{ ...receipt('completed'), accepted: true as const }]
-  const plan = { tasks: ['test', 'lint'], refs: [{ id: 'build-1', generation: 1 }] }
+  const plan = { dispatchId: 'dispatch-one', tasks: ['test', 'lint'], refs: [{ id: 'build-1', generation: 1 }] }
   const snapshot = await dependencies(cwd, 'p', cwd, rows, undefined, async () => {}, plan)
   expect(snapshot.filter(node => node.dependsOn.includes('build')).map(node => node.task)).toEqual(plan.tasks)
-  const retry = [...rows, receipt('failed', 2)]
+  expect(await dependencies(cwd, 'p', cwd, rows)).toEqual(await dependencies(cwd, 'other', cwd, rows))
+  const started = { ...receipt('running'), id: 'test-1', task: 'test', dispatchId: plan.dispatchId }
+  const retry = [...rows, started, receipt('failed', 2)]
   await expect(dependencies(cwd, 'p', cwd, retry, undefined, async () => {}, plan)).rejects.toThrow('latest')
   const refreshed = await dependencies(cwd, 'p', cwd, retry)
+  expect(refreshed.some(node => node.task === 'lint')).toBe(false)
   expect(() => checkParents(refreshed, ['test'])).toThrow('acceptance')
+})
+
+it('preserves manual edges when a rejected plan is retried without its automatic parents', async () => {
+  const rows = [{ ...receipt('completed'), accepted: true as const }]
+  const authorize = async () => {}
+  const plan = { dispatchId: 'retry-one', tasks: ['test'], refs: [{ id: 'build-1', generation: 1 }] }
+  const manual = await dependencies(cwd, 'p', cwd, rows, { action: 'set', task: 'test', parents: [] }, authorize)
+  await dependencies(cwd, 'p', cwd, rows, undefined, authorize, plan)
+  expect(await dependencies(cwd, 'p', cwd, rows)).toEqual(manual)
+  const run = { ...receipt('running'), id: 'test-1', task: 'test', dispatchId: 'different' }
+  const read = async (dispatchId: string) => (await dependencies(cwd, 'p', cwd, [...rows, { ...run, dispatchId }]))
+    .find(node => node.task === 'test')?.dependsOn
+  expect(await read(run.dispatchId)).toEqual([])
+  await dependencies(cwd, 'p', cwd, rows, undefined, authorize, { ...plan, refs: undefined })
+  expect(await read(plan.dispatchId)).toEqual([])
+})
+
+it('rejects automatic edges above the graph limit before writing', async () => {
+  const path = metadataPath(cwd, 'p', 'dependencies')
+  const edges = Array.from({ length: 511 }, (_, i) => ({ task: 't' + i, parents: [] }))
+  await writeProjectState(path, { cwd, edges })
+  const before = await readFile(path, 'utf8')
+  const rows = [{ ...receipt('completed'), accepted: true as const }]
+  const plan = { dispatchId: 'limit-one', tasks: ['test'], refs: [{ id: 'build-1', generation: 1 }] }
+  await expect(dependencies(cwd, 'p', cwd, rows, undefined, async () => {}, plan)).rejects.toThrow('too large')
+  await expect(dependencies(cwd, 'p', cwd, rows, undefined, async () => {}, {
+    ...plan, refs: undefined,
+  })).rejects.toThrow('too large')
+  expect(await readFile(path, 'utf8')).toBe(before)
 })
 
 it('rejects cycles and unauthorized writes before persistence, then resumes only after latest acceptance', async () => {

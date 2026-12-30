@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { ProjectActivity } from '../../research/tauri-spike/project-activity'
-import { overviewPage, ProjectResults } from '../../research/tauri-spike/project-bot/results'
+import { overviewPage, projectIdForTaskOwner, ProjectResults } from '../../research/tauri-spike/project-bot/results'
 import type { BotRecoveryResult, HeadlessJob } from '../../src/types/api'
 
 const cwd = resolve('repo')
@@ -18,6 +18,44 @@ const agent: BotRecoveryResult = {
   status: 'completed', canContinue: true, updatedAt: new Date(500).toISOString(),
 }
 const named = { listResults: async () => [agent] }
+
+it('routes worktree updates to the coordinator and refreshes predecessor actions on replacement', async () => {
+  const projects = [{ id: 'p', primaryFolder: cwd, harness: 'omp' }, { id: 'q', primaryFolder: cwd, harness: 'omp' }]
+  const journal = new ProjectActivity(100)
+  const service = new ProjectResults(journal, vi.fn())
+  const rows: BotRecoveryResult[] = [{ ...agent, status: 'running', canContinue: false }]
+  let ownerId = ''
+  const history = { listResults: async (owner: string) => {
+    ownerId = owner
+    return rows
+  } }
+  journal.record('p', 'session', 'initial', 'running')
+  const before = await service.read('p', cwd, 0, history, allow)
+  const coordinator = projectIdForTaskOwner(ownerId, projects)
+  expect(coordinator).toBe('p')
+  expect(projectIdForTaskOwner(ownerId, projects.slice(1))).toBeUndefined()
+  const failed = { ...agent, status: 'failed' as const, error: 'failed check' }
+  rows[0] = failed
+  const change = { ...failed, ownerId, projectId: 'worktree' }
+  service.taskChanged(change, coordinator)
+  const delta = await service.read('p', cwd, before.cursor, history, allow)
+  expect(delta).toMatchObject({ reset: false, rows: [failed] })
+  expect(journal.changes('worktree').changes).toEqual([])
+  service.taskChanged({ ...change, closed: true }, coordinator)
+  const closed = journal.changes('p', delta.cursor)
+  expect(closed.changes).toHaveLength(1)
+  service.taskChanged(change, coordinator)
+  const reopened = journal.changes('p', closed.cursor)
+  expect(reopened.changes).toHaveLength(1)
+  const next = { ...agent, id: 'three', task: 'retry', replaces: failed.task }
+  rows.push(next)
+  service.taskChanged({ ...next, ownerId, projectId: 'worktree' }, coordinator)
+  const replaced = await service.read('p', cwd, reopened.cursor, history, allow)
+  expect(replaced.rows).toEqual([{ ...failed, canContinue: false }, next])
+  expect((await service.read('p', cwd, 0, history, allow)).rows).toEqual(replaced.rows)
+  expect((await service.read('p', cwd, replaced.cursor, history, allow)).rows).toEqual([])
+  expect(failed.canContinue).toBe(true)
+})
 
 it('fails explicitly without the bundled overview Skill', () => {
   expect(() => overviewPage([], 0, 10)).toThrow('Skill is unavailable')

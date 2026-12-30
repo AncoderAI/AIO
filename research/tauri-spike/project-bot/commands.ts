@@ -18,8 +18,10 @@ export function projectBotQuery(command: ProjectBotCommand, params: URLSearchPar
   const before = params.get('before') ?? undefined
   const offset = params.get('offset') ?? undefined
   const limit = params.get('limit') ?? undefined
+  const snapshot = params.get('snapshot')
   const allowed = command === 'project-status' || command === 'project-context' ? []
     : command === 'project-changes' ? ['since', 'limit']
+    : command === 'project-overview' ? ['offset', 'limit', 'snapshot']
     : command === 'project-read' ? ['id', 'before', 'limit'] : ['offset', 'limit']
   if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1)) {
     throw new TypeError('Invalid Project Bot query options')
@@ -35,6 +37,14 @@ export function projectBotQuery(command: ProjectBotCommand, params: URLSearchPar
     throw new TypeError('--limit must be between 1 and 50')
   }
   const since = params.get('since')
+  if (snapshot !== null && !/^[a-f0-9]{64}$/.test(snapshot)) throw new TypeError('Invalid --snapshot')
+  if (command === 'project-overview' && Number(offset) > 0 && snapshot === null) {
+    throw new TypeError('project-overview requires --snapshot for subsequent pages')
+  }
   if (since !== null && !/^\d{1,15}$/.test(since)) throw new TypeError('Invalid --since cursor')
-  return { id, before, ...(since === null ? {} : { since: Number(since) }), offset: Number(offset ?? 0), limit: Number(limit ?? (command === 'project-read' ? 8 : 12)) }
+  return {
+    id, before, ...(since === null ? {} : { since: Number(since) }),
+    ...(snapshot === null ? {} : { snapshot }),
+    offset: Number(offset ?? 0), limit: Number(limit ?? (command === 'project-read' ? 8 : 12)),
+  }
 }

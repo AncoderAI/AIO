@@ -120,6 +120,7 @@ it('shows usage origin separately from cost source in both languages', async () 
 })
 
 it('switches groups locally and resets pagination when filtering', async () => {
+  query.mockResolvedValueOnce({ ...data, snapshot: 'version-1' })
   await render()
   await click('.usage-tabs button:nth-child(2)')
   expect(find('tbody').textContent).toContain('p1')
@@ -128,12 +129,13 @@ it('switches groups locally and resets pagination when filtering', async () => {
   expect(query).toHaveBeenCalledTimes(1)
   await click('.usage-tabs button:first-child')
   await click('[aria-label="Next page"]')
-  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, refresh: false }))
+  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, refresh: false, snapshot: 'version-1' }))
   for (const select of container.querySelectorAll('select')) {
     select.selectedIndex = 1
     await act(async () => select.dispatchEvent(new Event('change', { bubbles: true })))
   }
   expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, app: 'pi', model: 'm1', provider: 'p1' }))
+  expect(query.mock.calls.at(-1)?.[0]?.snapshot).toBeUndefined()
   await click('.usage-refresh')
   expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true, model: 'm1' }))
 })

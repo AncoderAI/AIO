@@ -377,9 +377,12 @@ export interface HeadlessBotWorkspaceHandle {
 
 const PROVIDER_NAMES = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
 
+type ApprovalCheck = { revision: number; recheck(): number }
+
 type OverviewAction = 'continue' | 'approval' | 'pause' | 'takeover'
 
-function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
+function BotResultCard({ item, chinese, onAction, onOpenOriginalSession, approvalCheck }: {
+  approvalCheck: ApprovalCheck
   item: ProjectBotOverviewItem
   chinese: boolean
   onAction(action: OverviewAction, item: ProjectBotOverviewItem): void
@@ -387,8 +390,9 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
 }) {
   const [expanded, setExpanded] = useState(false)
   const row = item.latest
-  const [decisionState, setDecisionState] = useState<{ id: string; message: string }>()
-  const handled = !!row.approvalId && decisionState?.id === row.approvalId
+  const [decisionState, setDecisionState] = useState<{ id: string; message: string; retryAfter?: number }>()
+  const currentDecision = decisionState?.id === row.approvalId ? decisionState : undefined
+  const handled = !!currentDecision && (currentDecision.retryAfter === undefined || approvalCheck.revision < currentDecision.retryAfter)
   const decide = async (decision: 'approve' | 'reject') => {
     const submit = window.prime?.headless?.decideProjectApproval
     if (!row.approvalId || !row.approval || !submit || handled) return
@@ -399,7 +403,9 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
       await submit(row.approval.projectId, row.approvalId, decision)
       finish(chinese ? '已提交' : 'Submitted')
     } catch {
-      finish(chinese ? '审批失效或提交失败，请刷新' : 'Expired or unavailable. Refresh to check.')
+      const retryAfter = approvalCheck.recheck()
+      setDecisionState(current => current?.id === id ? { id, retryAfter,
+        message: chinese ? '未确认提交，正在重新读取审批' : 'Submission unconfirmed. Checking approval…' } : current)
     }
   }
   const textRow = [...item.rows].reverse().find(({ result, error }) => result || error)
@@ -438,7 +444,8 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
           <p>{row.approval.risk}</p>
           <button type="button" disabled={handled} className="button button--compact" onClick={() => void decide('reject')}>{chinese ? '拒绝' : 'Reject'}</button>
           <button type="button" disabled={handled} className="button button--compact" onClick={() => void decide('approve')}>{chinese ? '批准一次' : 'Approve once'}</button>
-          <small role="status">{handled ? decisionState?.message : ''}</small>
+          <small role="status">{handled ? currentDecision?.message : currentDecision
+            ? (chinese ? '审批仍待处理，请重新选择' : 'Approval still pending. Choose again.') : ''}</small>
         </section> : null}
         {row.decisionReason ? <small>{chinese ? '决策依据' : 'Decision basis'}: {row.decisionReason}</small> : null}
         {row.sessionId || row.cwd ? <small>{chinese ? '原会话' : 'Original session'}: {[row.sessionId, row.cwd].filter(Boolean).join(' · ')}</small> : null}
@@ -507,6 +514,8 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
   const { locale } = useI18n()
   const chinese = locale === 'zh-CN'
   const [rows, setRows] = useState<BotRecoveryResult[]>([])
+  const requestedCheck = useRef(0)
+  const [checked, setChecked] = useState(0)
   const [graph, setGraph] = useState<ProjectDependencyTask[]>([])
   const graphRoot = useRef<HTMLDivElement>(null)
   const [failure, setFailure] = useState('')
@@ -523,14 +532,22 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
       do {
         refreshAgain = false
         try {
+          const revision = requestedCheck.current
           const results = await api.listBotResults!(projectId, cwd, conversationId)
-          if (active) { setRows(projectBotResultRows(results)); setFailure('') }
+          if (!active || revision !== requestedCheck.current) continue
+          setRows(projectBotResultRows(results))
+          setChecked(revision)
+          setGraph([])
+          setFailure('')
           if (overview && api.projectDependencies) {
             const nodes = await api.projectDependencies(projectId, cwd, conversationId)
-            if (active) setGraph(nodes)
+            if (active && revision === requestedCheck.current) setGraph(nodes)
           }
         } catch (error) {
-          if (active) setFailure(errorMessage(error))
+          if (active) {
+            setGraph([])
+            setFailure(errorMessage(error))
+          }
         }
       } while (active && refreshAgain)
       loading = false
@@ -553,7 +570,11 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
       }} />
     </div>}
     {rows.length ? overview
-      ? <ProjectBotOverviewView rows={rows} chinese={chinese} onAction={onAction} onOpenOriginalSession={onOpenOriginalSession} />
+      ? <ProjectBotOverviewView approvalCheck={{ revision: checked, recheck() {
+          const revision = ++requestedCheck.current
+          retry.current?.()
+          return revision
+        } }} rows={rows} chinese={chinese} onAction={onAction} onOpenOriginalSession={onOpenOriginalSession} />
       : <section className="headless-bot-results" aria-label={chinese ? '子任务结果' : 'Child task results'}>
       <small className="headless-bot-results__summary">{chinese
         ? `${rows.filter(({ status }) => status === 'completed').length} 项完成 · ${rows.filter(({ status }) => status === 'failed' || status === 'interrupted').length} 项失败或中断 · ${rows.filter(({ status }) => status === 'running' || status === 'idle').length} 项执行中或待验收`
@@ -564,7 +585,8 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
   </>
 }
 
-function ProjectBotOverviewView({ rows, chinese, onAction, onOpenOriginalSession }: {
+function ProjectBotOverviewView({ rows, chinese, onAction, onOpenOriginalSession, approvalCheck }: {
+  approvalCheck: ApprovalCheck
   rows: readonly BotRecoveryResult[]
   chinese: boolean
   onAction(action: OverviewAction, item: ProjectBotOverviewItem): void
@@ -575,7 +597,7 @@ function ProjectBotOverviewView({ rows, chinese, onAction, onOpenOriginalSession
     <small className="headless-bot-results__summary">{chinese
       ? `${overview.counts.resolved} 项已解决 · ${overview.counts.review} 项待验收 · ${overview.counts.attention} 项需处理 · ${overview.counts.running} 项执行中 · ${overview.counts.idle} 项空闲`
       : `${overview.counts.resolved} resolved · ${overview.counts.review} awaiting review · ${overview.counts.attention} need attention · ${overview.counts.running} running · ${overview.counts.idle} idle`}</small>
-    {overview.items.map((item) => <BotResultCard key={item.key} item={item} chinese={chinese} onAction={onAction}
+    {overview.items.map((item) => <BotResultCard approvalCheck={approvalCheck} key={item.key} item={item} chinese={chinese} onAction={onAction}
       onOpenOriginalSession={onOpenOriginalSession} />)}
   </section>
 }

@@ -40,6 +40,7 @@ interface Cursor {
   context: Context
   ordinal: number
   complete: boolean
+  headerChecked?: boolean
   codex?: boolean
   seed?: Pick<Context, 'cumulative' | 'generation'>
   preview?: Context
@@ -79,7 +80,9 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
     const saved = lookup.get(path)
     const codex = app === 'codex' && !capture
     const cached: Cursor | undefined = saved && JSON.parse(String(saved.metadata))
-    const old = rebuild || (codex && !cached?.codex) ? undefined : cached
+    // Older OMP cursors did not retain the session header's workspace.
+    const missingHeader = cached?.context.app === 'omp' && !cached.headerChecked && !capture
+    const old = rebuild || missingHeader || (codex && !cached?.codex) ? undefined : cached
     if (old?.complete && old.ino === ino && old.size === size && old.mtime === mtime) return
     const resume = old && old.ino === ino && (size > old.size || (!old.complete && size === old.size && mtime === old.mtime))
     if (!resume) await clear(path)
@@ -92,6 +95,7 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
           offset: 0,
           ordinal: 0,
           complete: false,
+          headerChecked: app === 'omp' || app === 'pi' || undefined,
           codex: codex || undefined,
           seed: rebuild?.seed,
           context: { app, session: app === 'grok-build' ? basename(dirname(path)) : basename(path, '.jsonl'), ...rebuild?.seed },

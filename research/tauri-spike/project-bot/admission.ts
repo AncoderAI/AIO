@@ -40,28 +40,50 @@ export function dependencySnapshot(edges: Edge[], rows: BotRecoveryResult[]) {
 }
 
 export async function dependencies(root: string, project: string, cwd: string, rows: BotRecoveryResult[],
-  data?: Record<string, unknown>, authorize?: () => Promise<void>, plan?: { tasks: string[]; refs: unknown }) {
+  data?: Record<string, unknown>, authorize?: () => Promise<void>,
+  plan?: { tasks: string[]; refs: unknown; dispatchId?: string }) {
   const path = metadataPath(root, project, 'dependencies')
   const saved = await metadata(path)
   if (saved !== undefined && (saved?.cwd !== cwd || !Array.isArray(saved.edges))) throw new Error('Invalid dependency scope')
-  const edges: Edge[] = saved?.edges ?? []
+  // Stage before launch so a crash cannot lose accepted edges. Only the matching
+  // durable receipt activates each task. The next write folds in accepted edges.
+  let edges: Edge[] = saved?.edges ?? []
+  if (saved?.staged !== undefined) {
+    const { dispatchId, tasks } = saved.staged
+    if (!dispatchId || typeof dispatchId !== 'string' || !Array.isArray(tasks)) throw new Error('Invalid dependency dispatch')
+    const accepted = new Set(rows.filter(row => row.source !== 'bot' && row.dispatchId === dispatchId).map(row => row.task))
+    const active = (tasks as Edge[]).filter(edge => accepted.has(edge.task))
+    edges = [...edges.filter(edge => !active.some(item => item.task === edge.task)), ...active]
+  }
   if (plan && plan.refs !== undefined && authorize) {
     await checkProjectDependencies(plan.refs, async () => rows)
     const parents = rows.filter(row => row.source !== 'bot' && Array.isArray(plan.refs)
       && plan.refs.some(ref => ref.id === row.id && ref.generation === row.generation)).map(row => row.task)
     if (parents.length) {
-      const next = edges.filter(edge => !plan.tasks.includes(edge.task))
+      if (!plan.dispatchId) throw new Error('Missing dependency dispatch ID')
+      const tasks: Edge[] = []
       for (const task of plan.tasks) {
         if (rows.some(row => row.source !== 'bot' && row.task === task)) throw new Error('Project task already started')
         const existing = edges.find(edge => edge.task === task)
-        next.push({ task, parents: [...new Set([...(existing?.parents ?? []), ...parents])] })
+        tasks.push({ task, parents: [...new Set([...(existing?.parents ?? []), ...parents])] })
       }
-      const snapshot = dependencySnapshot(next, rows)
+      const snapshot = dependencySnapshot([...edges.filter(edge => !plan.tasks.includes(edge.task)), ...tasks], rows)
+      if (snapshot.length > 512) throw new Error('Project dependency graph too large')
       checkParents(snapshot, plan.tasks)
       await authorize()
-      await writeProjectState(path, { cwd, edges: next })
+      await writeProjectState(path, { cwd, edges, staged: { dispatchId: plan.dispatchId, tasks } })
       return snapshot
     }
+  }
+  if (plan?.tasks.length) {
+    const ids = new Set(dependencySnapshot(edges, rows).map(node => node.task))
+    for (const task of plan.tasks) ids.add(task)
+    if (ids.size > 512) throw new Error('Project dependency graph too large')
+  }
+  // A rejected request ID may be reused with a different plan before any receipt exists.
+  if (plan?.dispatchId && saved?.staged && authorize) {
+    await authorize()
+    await writeProjectState(path, { cwd, edges })
   }
   if (!data || data.action === 'list') return dependencySnapshot(edges, rows)
   const { task, parents } = data

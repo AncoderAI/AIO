@@ -22,8 +22,20 @@ export async function automation(root: string, projectId: string, cwd: string, d
   const request = { projectId, agentId, requestId, action, nativeId, fingerprint: hash(Object.entries(parameters).sort(([a], [b]) => a.localeCompare(b))) }
   const path = metadataPath(root, projectId, 'automation-' + hash(requestId))
   const operations = native ? await native.operations(projectId, agentId) : []
-  const check = (record: unknown) => runSkill('automation', { request, operations, record }, cwd, signal)
-  const result = await check(await metadata(path) ?? null)
+  const check = (record: unknown, freshQuery = false) =>
+    runSkill('automation', { request, operations, record, freshQuery }, cwd, signal)
+  // Only a missing file before reservation permits a new write.
+  const lookup = async (initial: boolean) => {
+    let record
+    try {
+      record = await metadata(path)
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      return check(undefined)
+    }
+    return check(initial && record === undefined ? null : record ?? undefined)
+  }
+  const result = action === 'query' ? await check(null) : await lookup(true)
   if (result.decision !== 'invoke' || !native) return result
   await authorize()
   signal.throwIfAborted()
@@ -33,14 +45,14 @@ export async function automation(root: string, projectId: string, cwd: string, d
       await writeFile(path, JSON.stringify({ request }), { flag: 'wx', mode: 0o600 })
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      return { decision: 'unknown', canQuery: operations.includes('query') }
+      return lookup(false)
     }
   }
+  signal.throwIfAborted()
   try {
     const receipt = await native.invoke(request, parameters as Record<string, string>, signal)
-    if (action === 'query') return receipt
-    await writeProjectState(path, { request, receipt })
-    return await check({ request, receipt })
+    if (action !== 'query') await writeProjectState(path, { request, receipt })
+    return await check({ request, receipt }, action === 'query')
   } catch {
     return { decision: 'unknown', canQuery: operations.includes('query') }
   }

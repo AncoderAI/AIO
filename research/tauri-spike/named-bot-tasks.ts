@@ -71,6 +71,7 @@ type StoredOutcome = Pick<BotRecoveryResult, 'generation' | 'status' | 'updatedA
 interface NamedBotTaskState { version: 2; tasks: StoredNamedBotTask[] }
 
 export interface NamedTaskRecoveryProbe {
+  projectOwned?: boolean
   recoveryId?: string
   task: string
   agent: NamedBotTaskAgent
@@ -84,7 +85,8 @@ export interface NamedTaskRecoveryProbe {
 }
 
 interface RecoveryOptions {
-  onResultsChanged?(task: Pick<StoredNamedBotTask, 'ownerId' | 'projectId' | 'task' | 'generation' | 'status' | 'updatedAt'>): void
+  requireReady?(agent: NamedBotTaskAgent): Promise<unknown>
+  onResultsChanged?(task: Pick<StoredNamedBotTask, 'ownerId' | 'projectId' | 'task' | 'generation' | 'status' | 'updatedAt' | 'closed' | 'replaces'>): void
   reconcile?(input: NamedTaskRecoveryProbe): Promise<{ result?: string; error?: string }>
   restoreEnvironment?(task: { ownerId: string; task: string; cwd: string; projectId?: string }): {
     environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void
@@ -122,6 +124,7 @@ export interface StartNamedBotTaskInput {
   dispatchId?: string
   dispatchHash?: string
   replaces?: string
+  replacesGeneration?: number
   environment: Record<string, string>
   trustedEnvironment?: Record<string, string>
   onSettled?(): void | Promise<void>
@@ -361,9 +364,21 @@ export class NamedBotTaskService {
   async usageSessions(ownerId: string) {
     await this.load()
     await this.writes
-    return this.state.tasks.flatMap(task => task.ownerId === ownerId && task.resume
-      ? [{ task: task.task, agent: task.agent, session: task.resume, generation: task.generation }]
-      : [])
+    const includeOmp = this.state.tasks.some(task => task.ownerId === ownerId && task.agent === 'omp' && task.resume)
+    const foreign = new Set(this.state.tasks.flatMap(task =>
+      task.ownerId !== ownerId && task.agent !== 'omp' && task.resume ? [task.agent + ':' + task.resume] : []))
+    return this.state.tasks.flatMap(task => {
+      const { agent, resume: session } = task
+      if (!session) return []
+      const other = task.ownerId !== ownerId
+      // Only the index can tell whether different OMP paths share a session ID.
+      if (agent === 'omp' ? !includeOmp : other || foreign.has(agent + ':' + session)) return []
+      return [{
+        agent, session,
+        ...(agent === 'omp' && { cwd: task.cwd }),
+        ...(other ? { task: '', generation: 0, foreign: true } : { task: task.task, generation: task.generation }),
+      }]
+    })
   }
 
   async listResults(ownerId: string, includeRunning = false): Promise<BotRecoveryResult[]> {
@@ -381,7 +396,8 @@ export class NamedBotTaskService {
           ...(current && task.dispatchId ? { dispatchId: task.dispatchId } : {}),
           ...(current && task.replaces ? { replaces: task.replaces } : {}),
           ...(current && task.unconfirmed ? { unconfirmed: true as const } : {}),
-          canContinue: current && task.status !== 'running' && Boolean(task.resume) && !task.continuationBlocked,
+          canContinue: current && task.status !== 'running' && Boolean(task.resume) && !task.continuationBlocked
+            && !task.closed && !this.projectBlocked(task),
         }
       })
     })
@@ -415,41 +431,54 @@ export class NamedBotTaskService {
         await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
         workspaceVerified = true
         if (this.closing || task.generation !== generation || !task.interrupted) continue
-        if (task.phase === 'round-completed') continue
-        if (task.phase === 'admitted' && task.ownerId.startsWith('cli:')) {
-          throw new Error('Continue this CLI task explicitly to authorize execution after restart')
-        }
-        if (task.phase === 'admitted' && task.generation > 1 && task.recoveryId && this.recovery.restoreEnvironment) {
-          const capability = await this.recovery.restoreEnvironment(task)
-          if (this.closing || task.generation !== generation || !task.interrupted) {
-            capability.release()
-            continue
-          }
-          task.status = 'running'
-          delete task.interrupted
-          delete task.unconfirmed
-          delete task.error
-          this.launch(task, task.prompt, {
-            trustedEnvironment: capability.environment, onSettled: capability.release, onCapacityLease: capability.bindCapacity,
-          })
+        if (task.ownerId.startsWith('project:') && task.phase === 'admitted') {
+          // Restoring credentials cannot revalidate current project admission.
           continue
         }
-        if (!this.recovery.reconcile || task.phase === 'admitted') continue
-        const command = roundCommand(task.prompt)
-        const round = task.round ?? 1
-        receipt = await this.recovery.reconcile({
-          task: task.task, agent: task.agent, cwd: task.cwd, projectId: task.projectId, model: task.model,
-          generation, startedAt: task.startedAt, resume: task.resume, recoveryId: task.recoveryId,
-          prompt: command ? roundPrompt(command, round) : task.prompt,
-        })
-        if (command && receipt.result !== undefined && !(command.goal ? goalComplete(receipt.result) : round === command.rounds)) {
-          if (this.closing || task.generation !== generation || !task.interrupted) continue
-          if (task.phase === 'dispatched' && task.recoveryId && !receipt.error && round < command.rounds) {
-            task.phase = 'round-completed'
-            task.round = round
-            receipt = { error: `Round ${round} of ${command.rounds} completed. Continue with /resume-rounds.` }
-          } else {
-            receipt = { error: `Round ${round} of ${command.rounds} ended without completing the task. Continue explicitly.` }
+        if (task.phase === 'round-completed') {
+          if (!task.ownerId.startsWith('project:') || !task.unconfirmed || !task.round || !task.recoveryId
+            || !task.resume.trim() || task.round >= (roundCommand(task.prompt)?.rounds ?? 0)) continue
+          // The checkpoint was saved after the previous runner returned and before the next dispatch.
+          delete task.unconfirmed
+          receipt = { error: 'Completed round verified. Continue with /resume-rounds.' }
+        } else {
+          if (task.phase === 'admitted' && task.ownerId.startsWith('cli:')) {
+            throw new Error('Continue this CLI task explicitly to authorize execution after restart')
+          }
+          if (task.phase === 'admitted' && task.generation > 1 && task.recoveryId && this.recovery.restoreEnvironment) {
+            const capability = await this.recovery.restoreEnvironment(task)
+            if (this.closing || task.generation !== generation || !task.interrupted) {
+              capability.release()
+              continue
+            }
+            task.status = 'running'
+            delete task.interrupted
+            delete task.unconfirmed
+            delete task.error
+            this.launch(task, task.prompt, {
+              trustedEnvironment: capability.environment, onSettled: capability.release, onCapacityLease: capability.bindCapacity,
+            })
+            continue
+          }
+          if (!this.recovery.reconcile || task.phase === 'admitted') continue
+          const command = roundCommand(task.prompt)
+          const round = task.round ?? 1
+          receipt = await this.recovery.reconcile({
+            task: task.task, agent: task.agent, cwd: task.cwd, projectId: task.projectId, model: task.model,
+            generation, startedAt: task.startedAt, resume: task.resume, recoveryId: task.recoveryId,
+            ...(task.ownerId.startsWith('project:') ? { projectOwned: true } : {}),
+            prompt: command ? roundPrompt(command, round) : task.prompt,
+          })
+          if (command && receipt.result !== undefined && !(command.goal ? goalComplete(receipt.result) : round === command.rounds)) {
+            if (this.closing || task.generation !== generation || !task.interrupted) continue
+            if (task.phase === 'dispatched' && task.recoveryId && !receipt.error && round < command.rounds) {
+              delete task.unconfirmed
+              task.phase = 'round-completed'
+              task.round = round
+              receipt = { error: `Round ${round} of ${command.rounds} completed. Continue with /resume-rounds.` }
+            } else {
+              receipt = { error: `Round ${round} of ${command.rounds} ended without completing the task. Continue explicitly.` }
+            }
           }
         }
       } catch (error) {
@@ -535,6 +564,7 @@ export class NamedBotTaskService {
     const wasRunning = task.status === 'running' || this.active.has(this.key(ownerId, taskName))
     this.active.get(this.key(ownerId, taskName))?.abort()
     if (wasRunning && task.status === 'running') await this.wait(ownerId, taskName, generation, waitMs)
+    this.lifecycleTask(ownerId, taskName, generation)
     task.lastAction = this.action(ownerId, 'stop', reason, task.status === 'running' ? 'pending'
       : wasRunning ? 'applied' : 'already-settled')
     task.updatedAt = new Date().toISOString()
@@ -549,11 +579,13 @@ export class NamedBotTaskService {
     const wasClosed = task.closed === true
     this.active.get(this.key(ownerId, taskName))?.abort()
     if (task.status === 'running') await this.wait(ownerId, taskName, generation, waitMs)
+    this.lifecycleTask(ownerId, taskName, generation)
     const pending = task.status === 'running'
     if (!pending) task.closed = true
     task.lastAction = this.action(ownerId, 'close', reason, pending ? 'pending' : wasClosed ? 'already-closed' : 'applied')
     task.updatedAt = new Date().toISOString()
     await this.persist()
+    if (ownerId.startsWith('project:')) this.recovery.onResultsChanged?.(task)
     return summary(task)
   }
 
@@ -566,6 +598,7 @@ export class NamedBotTaskService {
     task.lastAction = this.action(ownerId, 'restore', reason, 'applied')
     task.updatedAt = new Date().toISOString()
     await this.persist()
+    if (ownerId.startsWith('project:')) this.recovery.onResultsChanged?.(task)
     return summary(task)
   }
 
@@ -620,13 +653,27 @@ export class NamedBotTaskService {
     if (input.dispatchHash !== undefined && (typeof input.dispatchHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.dispatchHash))) {
       throw new TypeError('Invalid dispatch fingerprint')
     }
+    let prior: StoredNamedBotTask | undefined
     if (input.replaces !== undefined) {
       if (!TASK_PATTERN.test(input.replaces)) throw new TypeError('Invalid previous task name')
-      const prior = this.find(ownerId, input.replaces)
+      prior = this.find(ownerId, input.replaces)
       if (!prior) throw new TypeError(`Previous task ${input.replaces} was not found in this conversation`)
       if (prior.status === 'running') throw new NamedBotTaskConflict(`Previous task ${input.replaces} is still running`)
     }
+    const generation = input.replacesGeneration ?? prior?.generation
+    const status = prior?.status
     const workspace = await this.resolveWorkspace?.(cwd, projectId)
+    if (prior && ownerId.startsWith('project:')) {
+      if (status === 'failed') {
+        if (!prior.workspace || !workspace || prior.projectId !== projectId || prior.cwd !== cwd) {
+          throw new NamedBotTaskConflict('Recovery workspace unavailable')
+        }
+        await assertNamedBotWorkspace(prior.workspace, workspace)
+      }
+      if (prior.generation !== generation || prior.status !== status || this.projectBlocked(prior)) {
+        throw new NamedBotTaskConflict('Project predecessor changed, unconfirmed or already replaced')
+      }
+    }
     if (this.find(ownerId, input.task)) throw new NamedBotTaskConflict('A named Bot task with this name already exists')
     const now = new Date().toISOString()
     const task: StoredNamedBotTask = {
@@ -680,7 +727,11 @@ export class NamedBotTaskService {
     const findReceipt = () => requestId ? task.receipts?.find((entry) => entry.requestId === requestId) : undefined
     const existing = findReceipt()
     if (existing) return replay(existing)
+    const generationAtAdmission = task.generation
+    const interruptedAtAdmission = task.interrupted
     await options.beforeStart?.()
+    const admitted = findReceipt()
+    if (admitted) return replay(admitted)
     this.assertAvailable(task, ownerId, taskName)
     if (!task.resume) throw new Error('This named Bot task has no saved continuation point')
     nativeCommand(task.agent, prompt)
@@ -696,13 +747,8 @@ export class NamedBotTaskService {
       }
       prompt = task.prompt
     }
-    const interruptedAtAdmission = task.interrupted
-    const generationAtAdmission = task.generation
-    if (this.resolveWorkspace) {
-      const currentWorkspace = await this.resolveWorkspace(task.cwd, task.projectId)
-      if (task.workspace) await assertNamedBotWorkspace(task.workspace, currentWorkspace)
-      task.workspace = currentWorkspace
-    }
+    const currentWorkspace = this.resolveWorkspace ? await this.resolveWorkspace(task.cwd, task.projectId) : undefined
+    if (task.workspace && currentWorkspace) await assertNamedBotWorkspace(task.workspace, currentWorkspace)
     const concurrent = findReceipt()
     if (concurrent) return replay(concurrent)
     this.assertAvailable(task, ownerId, taskName)
@@ -713,9 +759,10 @@ export class NamedBotTaskService {
     const previousError = task.error
     const previousGeneration = task.generation
     const previousResult = task.lastResult
-    const saved = { startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted,
+    const saved = { workspace: task.workspace, startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted,
       unconfirmed: task.unconfirmed, updatedAt: task.updatedAt, recoveryId: task.recoveryId, phase: task.phase,
       continuationBlocked: task.continuationBlocked }
+    if (currentWorkspace) task.workspace = currentWorkspace
     if (!resuming) delete task.round
     task.previous.push(outcome(task))
     task.status = 'running'
@@ -803,7 +850,7 @@ export class NamedBotTaskService {
     let releaseProjectDirectory: (() => void) | undefined
     this.active.set(key, controller)
     const checkpoint = (resume: string): void => {
-      if (!resume || task.resume === resume) return
+      if (this.active.get(key) !== controller || !resume || task.resume === resume) return
       if (task.resume) throw new Error('The Agent returned a different continuation point for this named Bot task')
       task.resume = resume
       task.updatedAt = new Date().toISOString()
@@ -841,6 +888,10 @@ export class NamedBotTaskService {
           }
         }
         admission.throwIfAborted()
+        if (this.recovery.requireReady) {
+          await this.recovery.requireReady(task.agent)
+          admission.throwIfAborted()
+        }
         if (round > 1) {
           task.round = round
           task.recoveryId = randomUUID()
@@ -885,8 +936,8 @@ export class NamedBotTaskService {
       delete task.error
     } catch (error) {
       task.status = 'failed'
-      // Revoked admission fails queued work, but keep a completed round available for explicit recovery.
-      task.interrupted = controller.signal.aborted || (admission.aborted && task.phase === 'round-completed')
+      // Readiness can fail before the next round starts. Preserve the last verified checkpoint.
+      task.interrupted = controller.signal.aborted || task.phase === 'round-completed'
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
       releaseProjectDirectory?.()
@@ -911,7 +962,13 @@ export class NamedBotTaskService {
     return this.state.tasks.find((candidate) => candidate.ownerId === ownerId && candidate.task === task)
   }
 
+  private projectBlocked(task: StoredNamedBotTask): boolean {
+    return task.ownerId.startsWith('project:') && (task.unconfirmed === true
+      || this.state.tasks.some(row => row.ownerId === task.ownerId && row.replaces === task.task))
+  }
+
   private assertAvailable(task: StoredNamedBotTask, ownerId: string, taskName: string): void {
+    if (this.projectBlocked(task)) throw new NamedBotTaskConflict('Project task is unconfirmed or already replaced')
     if (task.closed) throw new NamedBotTaskConflict('This named Bot task is closed')
     if (task.status === 'running' || this.active.has(this.key(ownerId, taskName))) {
       throw new NamedBotTaskConflict('A turn is already running for this named Bot task')

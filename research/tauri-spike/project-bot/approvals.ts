@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
 import type { BotRecoveryResult } from '../../../src/types/api'
 
 export type NativeRequest = {
@@ -9,14 +10,26 @@ export type NativeRequest = {
   respond(accept: boolean): void
 }
 
+function directoryIdentity(cwd: string) {
+  try {
+    const info = statSync(cwd, { bigint: true })
+    if (info.isDirectory()) return `${info.dev}:${info.ino}:${info.birthtimeNs}`
+  } catch {
+    // A discarded worktree can still be in scope for history.
+  }
+}
+
 export class ProjectApprovals {
   private readonly pending = new Map<string, {
     projectId: string; receipt: string; native: NativeRequest; changed(): void
+    grant: string; directory?: string
   }>()
 
-  offer(projectId: string, receipt: string, native: NativeRequest, changed: () => void) {
+  offer(projectId: string, receipt: string, native: NativeRequest, changed: () => void,
+    execution?: { projectId: string; cwd: string }) {
     const id = randomUUID()
-    this.pending.set(id, { projectId, receipt, native, changed })
+    this.pending.set(id, { projectId, receipt, native, changed, grant: execution?.projectId ?? projectId,
+      directory: execution ? directoryIdentity(execution.cwd) ?? '' : undefined })
     changed()
     return () => {
       if (this.pending.delete(id)) changed()
@@ -48,13 +61,21 @@ export class ProjectApprovals {
   }
 
   async decide(projectId: string, rows: BotRecoveryResult[], id: string, decision: unknown,
-    ownsCwd: (cwd: string) => Promise<boolean>) {
+    ownsCwd: (cwd: string, grant: string) => Promise<boolean>) {
     const entry = this.pending.get(id)
     const row = rows.find(item => item.id === entry?.receipt && item.status === 'running')
     if (!entry || (decision !== 'approve' && decision !== 'reject') ||
-      entry.projectId !== projectId || !row?.cwd || !await ownsCwd(row.cwd) ||
-      this.pending.get(id) !== entry ||
+      entry.projectId !== projectId || !row?.cwd) throw new Error('Stale or unauthorized approval')
+    const allowed = await ownsCwd(row.cwd, entry.grant)
+    if (this.pending.get(id) !== entry ||
       !this.list(projectId, rows).some(request => request.requestId === id)) throw new Error('Stale or unauthorized approval')
+    if (!allowed && entry.directory === undefined) throw new Error('Stale or unauthorized approval')
+    const current = allowed && directoryIdentity(row.cwd)
+    if (!current || (entry.directory !== undefined && entry.directory !== current)) {
+      this.pending.delete(id)
+      entry.changed()
+      throw new Error('Stale or unauthorized approval')
+    }
     this.pending.delete(id)
     try { entry.native.respond(decision === 'approve') }
     finally { entry.changed() }

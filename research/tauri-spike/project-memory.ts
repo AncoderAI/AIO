@@ -8,7 +8,7 @@ const fields = {
   list: ['path', 'offset'],
   search: ['query', 'offset'],
   read: ['path'],
-  put: ['path', 'content', 'expectedVersion'],
+  put: ['path', 'content', 'expectedVersion', 'requireNoHistory'],
   delete: ['path', 'expectedVersion'],
   history: ['path', 'offset'],
   versions: ['path', 'offset'],
@@ -70,7 +70,7 @@ function currentMemory(db: DatabaseSync, projectId: string, path: string) {
 }
 
 function updateMemory(db: DatabaseSync, projectId: string, path: string,
-  change: (current: string | null) => string | null, expectedVersion?: number) {
+  change: (current: string | null) => string | null, expectedVersion?: number, requireNoHistory = false) {
   // Serialize read-modify-write with manual edits. Closing the connection rolls back failures.
   db.exec('BEGIN IMMEDIATE')
   const current = currentMemory(db, projectId, path)
@@ -85,7 +85,9 @@ function updateMemory(db: DatabaseSync, projectId: string, path: string,
   `)
   // Capture a legacy row before its first replacement or deletion.
   if (!latest && current) append.run(projectId, path, ++version, current.content, current.updatedAt)
-  if (expectedVersion !== undefined && (expectedVersion === 0 ? !!current : expectedVersion !== version)) {
+  // An ordinary create may reuse a deleted path. Initialization must also reject tombstones.
+  if ((requireNoHistory && version !== 0) ||
+    (expectedVersion !== undefined && (expectedVersion === 0 ? !!current : expectedVersion !== version))) {
     throw new Error('Project memory conflict: reload and merge the latest version before retrying. 页面已变更，请重新读取并合并。')
   }
   const content = change(previous)
@@ -147,6 +149,9 @@ export function projectMemory(dbPath: string, projectId: string, data: Record<st
   const content = action === 'put' ? requiredText(data.content, 'content', contentLimit) : ''
   const version = action === 'restore' || action === 'revision' ? data.version : 1
   const expectedVersion = data.expectedVersion
+  if (Object.hasOwn(data, 'requireNoHistory') && (data.requireNoHistory !== true || expectedVersion !== 0)) {
+    throw new TypeError('requireNoHistory requires true and expectedVersion 0')
+  }
   if (expectedVersion !== undefined && (typeof expectedVersion !== 'number' ||
     !Number.isSafeInteger(expectedVersion) || expectedVersion < 0)) throw new TypeError('Invalid expectedVersion')
   if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) throw new TypeError('Invalid version')
@@ -197,7 +202,7 @@ export function projectMemory(dbPath: string, projectId: string, data: Record<st
         `).get(projectId, path, version)
         if (!row) throw new Error('Project memory version not found')
         return row.content as string | null
-      }, expectedVersion)
+      }, expectedVersion, data.requireNoHistory === true)
       return action === 'delete' ? { path, deleted: changed } : { path, updatedAt }
     }
     if (action === 'read') {

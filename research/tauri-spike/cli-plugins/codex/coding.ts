@@ -672,8 +672,8 @@ class CodexRpcClient {
     const params = message.params as Record<string, unknown> | undefined
     if (message.method === 'serverRequest/resolved' && params?.threadId === this.threadId) {
       const id = params?.requestId
-      if ((typeof id === 'number' || typeof id === 'string') &&
-        (this.earlyApprovals.has(id) || this.approvalCleanup.has(id))) {
+      // A reconnect can deliver resolution before the original request.
+      if (this.activeTurn?.onApproval && this.threadId && (typeof id === 'number' || typeof id === 'string')) {
         this.earlyApprovals.delete(id)
         this.approvalCleanup.get(id)?.()
         this.approvalCleanup.set(id, undefined)
@@ -851,6 +851,10 @@ class CodexRpcClient {
         })
         this.approvalCleanup.set(id, cleanup)
         return
+      }
+      if (turn?.onApproval && id !== undefined && this.turnId && this.threadId &&
+        params?.turnId === this.turnId && params.threadId === this.threadId) {
+        this.approvalCleanup.set(id, undefined)
       }
       this.write({ id: message.id, result: { decision: 'decline' } })
     } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {

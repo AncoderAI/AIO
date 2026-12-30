@@ -35,6 +35,7 @@ function counters(u: Fields) {
 export interface Context {
   app: UsageApp
   session: string
+  sessionCwd?: string | null
   provider?: string
   model?: string
   cumulative?: number[]
@@ -79,7 +80,11 @@ export function parseLine(line: string, state: Context, replay?: (parent: string
     if (row.type !== 'assistant' || m.model === '<synthetic>') return
   } else {
     if (row.type === 'title') state.app = 'omp'
-    if (row.type === 'session') state.session = label(row.id, state.session)
+    if (row.type === 'session') {
+      state.session = label(row.id, state.session)
+      state.sessionCwd = state.sessionCwd === undefined && typeof row.cwd === 'string' && row.id === state.session
+        ? row.cwd : null
+    }
     if (!(row.type === 'message' && m.role === 'assistant') && !(app === 'omp' && row.type === 'model_usage')) return
   }
 

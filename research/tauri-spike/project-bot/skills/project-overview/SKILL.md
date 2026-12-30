@@ -3,7 +3,9 @@ name: project-overview
 description: 汇报当前项目进度、待处理事项或决策依据，在用户要求时协调暂停、接管、关闭和恢复。查询进度不启动任务。
 ---
 
-通过 AIO_BOT_NODE 和 AIO_BOT_CLI 调用项目命令，加 --json。只问进度时只读，零派发。按 project-overview 返回的 counts 汇报，按 nextOffset 用 --offset 翻页，不累加各页总数。补查 project-status 和 project-board。需要详情时查 project-sessions、project-task-list、project-task-wait 或 project-read --id <job 回执>。按 project-agent 的增量读取规则处理重置和重复事件，切换项目时丢弃旧游标与旧响应。
+通过 AIO_BOT_NODE 和 AIO_BOT_CLI 调用项目命令，加 --json。只问进度时只读，零派发。首查 project-overview --json，按返回的 counts 汇报，不累加各页总数。有 nextOffset 时用 project-overview --offset <nextOffset> --snapshot <首屏返回的 snapshot> --json 翻页。快照失效时丢弃已读各页，从首屏重新查询。
+
+补查 project-status 和 project-board。需要详情时查 project-sessions、project-task-list、project-task-wait 或 project-read --id <job 回执>。按 project-agent 的增量读取规则处理重置和重复事件，切换项目时丢弃旧游标、快照与旧响应。
 
 按工作项和最新代次计数，保留历史证据。将失败、未确认、审批阻塞置顶，随后列出执行中、待验收、空闲、已解决。空闲只表示本轮结束，验收通过或用户确认才算解决。对每个异常说明执行者、原会话或任务、证据和下一步。只引用真实决策记录，不推测派发理由。标出需要用户处理的原始审批，查看不代表批准。
 

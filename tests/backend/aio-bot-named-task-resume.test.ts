@@ -854,6 +854,72 @@ describe('named Bot task continuation', () => {
       task.status === 'idle' && task.generation === 2)).toBe(true)
   })
 
+  it('excludes disputed usage even when the second owner only saved a checkpoint', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-usage-claims-'))
+    directories.push(cwd)
+    const file = join(cwd, 'tasks.json')
+    const run: NamedBotTaskRunner = async ({ onResume, prompt }) => {
+      onResume('shared')
+      if (prompt === 'fail') throw new Error('failed after checkpoint')
+      return { resume: 'shared', text: 'done' }
+    }
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
+    const service = namedTasks(file, runners)
+    const start = async (project: string, agent: 'codex' | 'pi', prompt: string) => {
+      await service.start('project:' + project, cwd, project, { task: agent, agent, prompt, environment: {} })
+      await service.waitForProject(project)
+    }
+    await start('alpha', 'codex', 'first')
+    expect(await service.usageSessions('project:alpha')).toHaveLength(1)
+    await start('beta', 'codex', 'fail')
+    await start('alpha', 'pi', 'independent')
+    const check = async (tasks: NamedBotTaskService) => {
+      expect(await tasks.usageSessions('project:alpha')).toEqual([
+        { task: 'pi', agent: 'pi', session: 'shared', generation: 1 },
+      ])
+      expect(await tasks.usageSessions('project:beta')).toEqual([])
+    }
+    await check(service)
+    await service.close()
+    await check(namedTasks(file, runners))
+  })
+
+  it('includes redacted OMP claims in usage revalidation even when session paths differ', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-usage-omp-'))
+    directories.push(cwd)
+    const file = join(cwd, 'tasks.json')
+    const id = randomUUID()
+    const session = join(cwd, 'local_' + id + '.jsonl')
+    const alias = join(cwd, 'copy_' + id + '.jsonl')
+    const run: NamedBotTaskRunner = async ({ prompt, onResume }) => {
+      onResume(prompt === 'private-copy' ? alias : session)
+      if (prompt === 'private-copy') throw new Error('failed after checkpoint')
+      return { resume: session, text: 'done' }
+    }
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
+    const service = namedTasks(file, runners)
+    const start = async (project: string, task: string) => {
+      await service.start('project:' + project, cwd, project, { task, agent: 'omp', prompt: task, environment: {} })
+      await service.waitForProject(project)
+    }
+    await start('alpha', 'local')
+    const local = { task: 'local', agent: 'omp', session, generation: 1, cwd }
+    expect(await service.usageSessions('project:alpha')).toEqual([local])
+    expect(await service.usageSessions('project:beta')).toEqual([])
+    await start('beta', 'private-copy')
+    const claim = { task: '', generation: 0, agent: 'omp', session: alias, cwd, foreign: true }
+    expect(await service.usageSessions('project:alpha')).toEqual(expect.arrayContaining([local, claim]))
+    await start('beta', 'private-same')
+    const check = async (tasks: NamedBotTaskService) => {
+      const scope = await tasks.usageSessions('project:alpha')
+      expect(scope).toHaveLength(3)
+      expect(scope).toEqual(expect.arrayContaining([local, claim, { ...claim, session }]))
+    }
+    await check(service)
+    await service.close()
+    await check(namedTasks(file, runners))
+  })
+
   it('aborts active work and persists its terminal state before close resolves', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-bot-named-close-'))
     directories.push(directory)

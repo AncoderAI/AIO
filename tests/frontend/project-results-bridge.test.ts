@@ -88,3 +88,23 @@ it('keeps terminal results across reordered pages and stops obsolete or unstable
     vi.unstubAllGlobals()
   }
 })
+
+it('rechecks approval state from zero after an unconfirmed decision', async () => {
+  vi.resetModules()
+  const invoke = vi.fn()
+    .mockResolvedValueOnce({ rows: [{ id: 'job', approvalId: 'pending' }], cursor: 5, reset: true })
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ rows: [], cursor: 5, reset: true })
+  vi.stubGlobal('window', { __TAURI__: { core: { invoke } } })
+  try {
+    await import('../../research/tauri-spike/workbench-renderer')
+    const api = window.prime.headless!
+    const read = () => api.listBotResults!('p', '/repo', 'project-bot-p')
+    await read()
+    await expect(api.decideProjectApproval!('p', 'pending', 'approve')).rejects.toThrow(/offline/)
+    expect(await read()).toEqual([])
+    expect(invoke.mock.calls[2][1].args[4]).toBe(0)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

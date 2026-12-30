@@ -43,6 +43,7 @@ function plan(input) {
 
 function reconcile({ run, receipt, cancelRequested }) {
   const keys = ['projectId', 'nodeId', 'runId']
+  if (record(run) && 'jobId' in run) keys.push('jobId')
   if (!record(run) || !keys.every(key => id(run[key])) || typeof cancelRequested !== 'boolean') return invalid
   if (receipt === null) return { next: 'recheck', terminal: false }
   if (!record(receipt) || !keys.every(key => receipt[key] === run[key])) return { error: 'receipt_mismatch' }

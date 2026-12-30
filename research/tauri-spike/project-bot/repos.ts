@@ -30,11 +30,15 @@ export async function repositoryCatalog(projectId: string, roots: Grant[], owns:
 }
 
 export async function repositoryLinks(path: string, primary: string, targets: Target[], data: Record<string, unknown>) {
-  const state: Links = await metadata(path) ?? { version: 0, linked: [] }
+  const saved = await metadata(path)
+  const state: Links = saved === undefined ? { version: 0, linked: [] } : saved
+  if (!state || !Number.isSafeInteger(state.version) || state.version < 0 || !Array.isArray(state.linked)
+    || state.linked.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))
+    || new Set(state.linked).size !== state.linked.length) throw new Error('Invalid repository links')
   const home = targets.find(row => relative(primary, row.cwd) === '')?.repositoryId
   if (data.action !== 'list') {
     const id = data.repositoryId
-    if (data.version !== state.version || typeof id !== 'string' || id === home
+    if (data.version !== state.version || state.version === Number.MAX_SAFE_INTEGER || typeof id !== 'string' || id === home
       || (data.action !== 'link' && data.action !== 'unlink')) throw new Error('Invalid repository or stale version')
     const links = new Set(state.linked)
     if (data.action === 'link') {

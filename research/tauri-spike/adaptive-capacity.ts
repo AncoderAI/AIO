@@ -259,6 +259,10 @@ export class AdaptiveCapacityController {
         if (released) throw new AdaptiveCapacityError('Capacity lease is already released', 'closed')
         if (delegated) return delegated.runYielded(task, signal)
         if (suspended) throw new Error('Capacity lease is already yielded')
+        if (signal?.aborted) {
+          release()
+          throw new DOMException('Capacity request was cancelled', 'AbortError')
+        }
         suspended = true
         this.active -= 1
         this.drain()
@@ -270,17 +274,26 @@ export class AdaptiveCapacityController {
             const abort = () => resumeController?.abort()
             signal?.addEventListener('abort', abort, { once: true })
             try {
-              delegated = await this.acquire({
+              if (signal?.aborted) throw new DOMException('Capacity request was cancelled', 'AbortError')
+              const resumed = await this.acquire({
                 projectId: waiting.projectId,
                 ...(waiting.ownerProjectId ? { ownerProjectId: waiting.ownerProjectId } : {}),
                 signal: resumeController.signal,
               })
+              if (resumeController.signal.aborted) {
+                resumed.release()
+                throw new DOMException('Capacity request was cancelled', 'AbortError')
+              }
+              delegated = resumed
+            } catch (error) {
+              released = true
+              throw error
             } finally {
               signal?.removeEventListener('abort', abort)
               resumeController = undefined
+              suspended = false
             }
           }
-          suspended = false
         }
       }
       waiting.resolve({
