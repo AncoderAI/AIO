@@ -215,6 +215,25 @@ it.each(['admitted', 'dispatched'] as const)('recovers %s continuation without d
     result: phase === 'admitted' ? 'resumed admitted turn' : 'verified native result' }])
 })
 
+it('keeps the full verified UTF-8 result after reopening without rerunning the task', async () => {
+  const { task, workspace, runners, run, resolveWorkspace, file } = await fixture()
+  await writeFile(file, JSON.stringify({ version: 2, tasks: [
+    { ...task, previous: [], phase: 'dispatched', prompt: 'work', startedAt: task.updatedAt, workspace },
+  ] }))
+  const result = 'x'.repeat(1024 * 1024 - 1) + '🚀tail'
+  const reconcile = vi.fn(async () => ({ result }))
+  const service = new NamedBotTaskService(file, runners, resolveWorkspace, { reconcile })
+  await service.recoverInterrupted()
+
+  const reopened = new NamedBotTaskService(file, runners, resolveWorkspace, { reconcile })
+  await reopened.recoverInterrupted()
+  const [receipt] = await reopened.listResults(task.ownerId)
+  expect(receipt).toMatchObject({ status: 'completed', generation: task.generation })
+  expect(receipt.result).toBe(result)
+  expect(reconcile).toHaveBeenCalledOnce()
+  expect(run).not.toHaveBeenCalled()
+})
+
 it.each(['close', 'continue'] as const)('ignores a late receipt after %s', async (action) => {
   const { task, workspace, runners, resolveWorkspace, file } = await fixture()
   await writeFile(file, JSON.stringify({ version: 2, tasks: [

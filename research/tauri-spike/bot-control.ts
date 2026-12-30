@@ -1053,7 +1053,9 @@ export class BotControlService {
         }
       }
       const authorization = this.authorization(request)
-      if (!authorization) return json(response, 401, { error: 'Invalid Bot token' })
+      if (!authorization) return json(response, 401, {
+        error: 'Invalid Bot token (HTTP 401). Use a fresh authorized Bot turn or renew CLI pairing. Do not reuse credentials from a closed turn.',
+      })
       const { session } = authorization
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })

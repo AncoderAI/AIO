@@ -632,6 +632,7 @@ describe('BotControlService', () => {
     const delegatedInput = start.mock.calls[0]![3]
     const delegatedEnvironment = delegatedInput.trustedEnvironment!
     await service.close(first.id)
+    await expect(runBotCli(['task-list', '--json'], first.env)).rejects.toThrow(/HTTP 401.*fresh authorized Bot turn/)
     expect((await request(delegatedEnvironment, '/v1/terminals')).status).toBe(403)
     expect((await request(delegatedEnvironment, '/v1/queues/nested')).status).toBe(403)
     expect((await request(delegatedEnvironment, '/v1/events')).status).toBe(403)
@@ -655,6 +656,8 @@ describe('BotControlService', () => {
     expect((await request(nestedInput.trustedEnvironment!, '/v1/tasks')).status).toBe(401)
 
     const nextTurn = await service.prepare('D:\\workspace', 'project', 'conversation-1')
+    expect((await request(nextTurn.env, '/v1/tasks')).status).toBe(200)
+    expect((await request(first.env, '/v1/tasks')).status).toBe(401)
     expect((await request(nextTurn.env, '/v1/tasks/settings-fix/input', continueRequest)).status).toBe(202)
     expect(continueTask).toHaveBeenCalledWith('conversation-1', 'settings-fix', 'Add regression coverage', expect.objectContaining({
       environment: {}, trustedEnvironment: expect.objectContaining({ AIO_BOT_PARENT_TASK: 'settings-fix' }),
