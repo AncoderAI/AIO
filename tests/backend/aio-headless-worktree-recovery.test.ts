@@ -366,7 +366,7 @@ describe('headless worktree process recovery', () => {
     }
   }, 120_000)
 
-  it('restores closed worktree tabs across restart and clears only safe recycle bin entries', async () => {
+  it('restores closed tabs across restart and force clears only recycled worktrees', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-trash-'))
     roots.push(root)
     const source = join(root, 'source')
@@ -429,15 +429,8 @@ describe('headless worktree process recovery', () => {
       const entries = await service.request<{ id: string }[]>('projects:list-trashed-agent-worktrees')
       expect(entries.map(({ id }) => id).sort()).toEqual([clean.id, dirty.id, ignored.id, unmerged.id].sort())
       expect(await service.request('projects:list-agent-worktrees', source, false)).toMatchObject([{ id: active.id }])
-      expect(await service.request('projects:clear-agent-worktree-trash')).toMatchObject({
-        removed: [clean.id], retained: expect.arrayContaining([dirty, ignored, unmerged].map(({ id }) => ({ id, reason: 'unsafe-or-unavailable' }))),
-      })
-      await expect(stat(clean.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
-      expect((await git(source, 'branch', '--list', clean.branch)).stdout.trim()).toBe('')
-      const registered = await service.request<{ id: string }[]>('projects:list')
-      expect(registered.map(({ id }) => id)).not.toContain(clean.projectId)
       expect(await service.request('projects:restore-trashed-agent-worktree', dirty.id)).toMatchObject({ id: dirty.id, tab })
-      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(2)
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(3)
       expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
       expect(await readFile(join(ignored.cwd, 'local-secrets', 'settings.txt'), 'utf8')).toBe('keep ignored')
       expect((await git(unmerged.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(unmergedHead)
@@ -445,15 +438,28 @@ describe('headless worktree process recovery', () => {
       await expect(recover(otherOwner.id)).rejects.toThrow()
       await git(unmerged.cwd, 'switch', '-c', 'unexpected-branch')
       await expect(recover(owner.id)).rejects.toThrow('different branch')
-      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(2)
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(3)
       await git(unmerged.cwd, 'switch', unmerged.branch)
       await expect(recover(owner.id)).resolves.toMatchObject({
         id: unmerged.id, ownerProjectId: owner.id, projectId: unmerged.projectId, cwd: unmerged.cwd,
         branch: unmerged.branch, kind: 'headless', role: 'bot', agent: unmerged.agent, status: 'ready',
       })
-      expect(await service.request('projects:list-trashed-agent-worktrees')).toMatchObject([{ id: ignored.id }])
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(2)
       expect((await git(unmerged.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(unmergedHead)
       expect(await service.request('projects:list-agent-worktrees', source, false)).toHaveLength(3)
+      await archive(dirty)
+      await archive(unmerged)
+      const recycled = [clean, dirty, ignored, unmerged]
+      const summary = await service.request<{ removed: string[]; retained: unknown[] }>('projects:clear-agent-worktree-trash')
+      expect(summary.retained).toEqual([])
+      expect(summary.removed.sort()).toEqual(recycled.map(record => record.id).sort())
+      const registered = await service.request<{ id: string }[]>('projects:list')
+      for (const record of recycled) {
+        await expect(stat(record.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+        expect((await git(source, 'branch', '--list', record.branch)).stdout.trim()).toBe('')
+        expect(registered.map(project => project.id)).not.toContain(record.projectId)
+      }
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toEqual([])
       await expect(stat(active.cwd)).resolves.toBeDefined()
     } finally {
       await service.close().catch(() => undefined)
@@ -591,13 +597,16 @@ describe('headless worktree process recovery', () => {
       expect(rows).toMatchObject([{ ownerProjectId: owner.id, branch }])
       await service.request('projects:clear-agent-worktree-trash')
       await expect(stat(path)).resolves.toBeDefined()
-      expect(await service.request('projects:release-unassigned-integration', rows[0])).toEqual({ status: 'released' })
+      await writeFile(join(path, 'dirty.txt'), 'discard only on explicit clear')
+      expect(await service.request('projects:release-unassigned-integration', rows[0])).toEqual({ status: 'refused' })
+      expect(await service.request('projects:release-unassigned-integration', { ...rows[0], force: true })).toEqual({ status: 'released' })
       expect(await service.request('projects:list-unassigned-integrations')).toEqual([])
       expect((await git(source, 'rev-parse', branch)).stdout.trim()).toBe(rows[0].head)
       await git(source, 'worktree', 'add', path, branch)
-      const [reopened] = await service.request<unknown[]>('projects:list-unassigned-integrations')
+      const [reopened] = await service.request<{ head: string }[]>('projects:list-unassigned-integrations')
       await service.request('projects:add-selected', path)
       expect(await service.request('projects:release-unassigned-integration', reopened)).toEqual({ status: 'refused' })
+      expect(await service.request('projects:release-unassigned-integration', { ...reopened, force: true })).toEqual({ status: 'refused' })
       await expect(stat(path)).resolves.toBeDefined()
     } finally {
       await service.close()

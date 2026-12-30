@@ -112,7 +112,7 @@ export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange,
     }
   }
 
-  const releaseHistorical = async (folders: UnassignedIntegration[]) => {
+  const releaseHistorical = async ({ folders, kind }: BulkAction) => {
     setProgress(t('worktreeTrash.scanning'))
     setHistoricalReasons(new Map())
     const rows = await scanHistorical()
@@ -137,7 +137,7 @@ export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange,
         continue
       }
       try {
-        const status = releaseStatus(await releaseIntegration(entry))
+        const status = releaseStatus(await releaseIntegration(kind === 'clear' ? { ...entry, force: true } : entry))
         if (status === 'refused') {
           reasons.set(key, 'worktreeTrash.historicalUnsafe')
           continue
@@ -188,7 +188,7 @@ export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange,
         }
       }
       if (action.folders.length) {
-        try { await releaseHistorical(action.folders) } catch (failure) { failures.push(errorMessage(failure)) }
+        try { await releaseHistorical(action) } catch (failure) { failures.push(errorMessage(failure)) }
       }
       if (failures.length) setError(failures.join(' '))
     })
@@ -353,7 +353,7 @@ export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange,
           <button type="button" className="button button--danger" onClick={() => void confirmBulk(confirming)}>{t('common.confirm')}</button>
         </>}>
         {confirming.clearTrash ? <p>{t('worktreeTrash.confirmClear')}</p> : null}
-        {confirming.folders.length ? <p>{t('worktreeTrash.confirmRelease', { count: confirming.folders.length })}</p> : null}
+        {confirming.folders.length ? <p>{t(confirming.kind === 'clear' ? 'worktreeTrash.confirmForceRelease' : 'worktreeTrash.confirmRelease', { count: confirming.folders.length })}</p> : null}
       </Modal> : null}
     </Modal>
   )

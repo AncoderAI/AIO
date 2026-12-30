@@ -928,6 +928,105 @@ export class AgentWorktreeManager {
     }
   }
 
+  /** Explicit recycle-bin clear only. Never use this for idle or close-time disposal. */
+  async purgeTrash(entry: AgentWorktreeTrashEntry, canRemove: (path: string) => boolean): Promise<boolean> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(entry.tab.sourceCwd)
+    const record = this.state.worktrees.find(item => item.id === entry.id)
+    if (!record?.trash || record.trash.trashedAt !== entry.trashedAt
+      || owner.ownerProjectId !== record.ownerProjectId || entry.ownerProjectId !== record.ownerProjectId
+      || record.projectId !== entry.tab.projectId || record.projectId === owner.ownerProjectId
+      || record.cwd !== entry.cwd || record.branch !== entry.branch || this.discarding.has(record.projectId)) return false
+    this.discarding.add(record.projectId)
+    try {
+      const trees = await listGitWorktrees(owner.cwd)
+      const repository = trees.find(tree => tree.current)?.path
+      if (!repository) return false
+      const root = await projectWorktreeDirectory(repository)
+      const targets = new Map<string, string>()
+      const automation = record.automation
+      const integrations: { integrationPath: string; integrationBranch: string }[] = [...(automation?.retainedIntegrations ?? [])]
+      if (automation?.integrationPath || automation?.integrationBranch) {
+        if (!automation.integrationPath || !automation.integrationBranch) return false
+        integrations.push({ integrationPath: automation.integrationPath, integrationBranch: automation.integrationBranch })
+      }
+      for (const { integrationPath, integrationBranch } of integrations) {
+        const id = basename(integrationPath)
+        if (!isAbsolute(integrationPath) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
+          || integrationBranch !== `aio/integration/${id}`) return false
+        targets.set(resolve(integrationPath), integrationBranch)
+      }
+      if (record.branch !== `aio/session/${basename(record.cwd)}` || targets.has(record.cwd)) return false
+      const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
+      const valid = await runWorktreeGit(repository, ['check-ref-format', `refs/heads/${record.branch}`], options)
+      if (valid.code !== 0 || valid.timedOut || valid.outputExceeded) return false
+      targets.set(record.cwd, record.branch)
+      const eligible = (path: string, branch: string) => record.trash?.trashedAt === entry.trashedAt
+        && canRemove(path) && !this.state.worktrees.some(other => other !== record && (
+          other.projectId === record.projectId || other.id === record.id || contains(path, other.cwd) || other.branch === branch
+          || other.automation?.integrationBranch === branch
+          || (other.automation?.integrationPath && contains(path, other.automation.integrationPath))
+          || other.automation?.retainedIntegrations?.some(item => item.integrationBranch === branch || contains(path, item.integrationPath))
+        ))
+      const inspect = async (path: string, branch: string, registrations: typeof trees) => {
+        if (relative(root, dirname(path)) !== '' || !eligible(path, branch)) return
+        const linked = registrations.find(tree => relative(tree.path, path) === '')
+        if (linked?.locked || (linked && linked.branch !== branch)
+          || registrations.some(tree => tree !== linked && (tree.branch === branch || contains(path, tree.path)))) return
+        const tip = await runWorktreeGit(repository, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], options)
+        if (tip.timedOut || tip.outputExceeded || (tip.code !== 0 && tip.code !== 1)) return
+        const head = tip.code === 0 ? tip.stdout.trim() : undefined
+        if (linked && (!head || linked.head !== head)) return
+        const directory = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error
+          return undefined
+        })
+        if (!linked) {
+          if (directory && !await emptyOwnedDirectory(path)) return
+        } else if (!directory) {
+          if (!linked.prunable) return
+        } else {
+          if (!directory.isDirectory() || directory.isSymbolicLink() || relative(await realpath(path), path) !== ''
+            || !(await lstat(join(path, '.git'))).isFile()) return
+          const actual = await listGitWorktrees(path)
+          if (relative(actual[0].path, registrations[0].path) !== ''
+            || !actual.some(tree => tree.current && tree.branch === branch && relative(tree.path, path) === '')) return
+        }
+        return { linked: !!linked, present: !!directory, head }
+      }
+      // Validate every paired checkout before removing any, then recheck each snapshot.
+      const plans = []
+      for (const [path, branch] of targets) {
+        const snapshot = await inspect(path, branch, trees)
+        if (!snapshot) return false
+        plans.push({ path, branch, snapshot })
+      }
+      for (const { path, branch, snapshot } of plans) {
+        const current = await inspect(path, branch, await listGitWorktrees(repository))
+        if (!current || current.head !== snapshot.head || current.linked !== snapshot.linked
+          || current.present !== snapshot.present || !eligible(path, branch)) return false
+        if (current.linked) {
+          const result = await runWorktreeGit(repository, ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', path], options)
+          if (result.code !== 0 || result.timedOut || result.outputExceeded) return false
+        } else if (current.present) {
+          await rmdir(path)
+        }
+        if ((await listGitWorktrees(repository)).some(tree => tree.branch === branch || relative(tree.path, path) === '')
+          || await lstat(path).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')
+          || !eligible(path, branch)) return false
+        if (current.head) {
+          const result = await runWorktreeGit(repository, ['update-ref', '--no-deref', '-d', `refs/heads/${branch}`, current.head], options)
+          if (result.code !== 0 || result.timedOut || result.outputExceeded) return false
+        }
+      }
+      this.state.worktrees = this.state.worktrees.filter(item => item !== record)
+      await this.persist()
+      return true
+    } finally {
+      this.discarding.delete(record.projectId)
+    }
+  }
+
   /**
    * Removes a clean worktree whose branch is unchanged or already merged; used
    * when its tab closes. A background sweep passes the close intent it acted

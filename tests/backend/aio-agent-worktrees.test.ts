@@ -630,7 +630,7 @@ describe('AgentWorktreeManager', () => {
     expect(await manager.listTrash()).toEqual([])
   }, 30_000)
 
-  it('retains a missing checkout with unmerged commits', async () => {
+  it.each(['missing', 'pruned'])('only force purges a %s checkout with unmerged commits', async state => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)
     const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
@@ -644,9 +644,36 @@ describe('AgentWorktreeManager', () => {
     const [entry] = await manager.listTrash()
     if (!entry) throw new Error('Expected a trashed worktree')
     await rm(record.cwd, { recursive: true, force: true })
+    if (state === 'pruned') await git(cwd, 'worktree', 'prune', '--expire', 'now')
     expect(await manager.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(false)
     expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toContain(record.branch)
     expect(await manager.listTrash()).toMatchObject([{ id: record.id }])
+    expect(await manager.purgeTrash(entry, () => true)).toBe(true)
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
+    expect(await manager.listTrash()).toEqual([])
+  }, 30_000)
+
+  it.each(['locked', 'switched', 'reused', 'busy', 'stale'])('refuses force purge of a %s archive', async state => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    await manager.trash(cwd, record.id, {
+      id: 'protected', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })
+    const [entry] = await manager.listTrash()
+    if (!entry) throw new Error('Expected a trashed worktree')
+    if (state === 'locked') await git(cwd, 'worktree', 'lock', record.cwd)
+    if (state === 'switched') await git(record.cwd, 'switch', '-c', 'other')
+    if (state === 'reused') {
+      await git(cwd, 'worktree', 'remove', '--', record.cwd)
+      await mkdir(record.cwd)
+    }
+    if (state === 'stale') entry.trashedAt = '2000-01-01T00:00:00.000Z'
+    await writeFile(join(record.cwd, 'keep.txt'), 'keep')
+    expect(await manager.purgeTrash(entry, () => state !== 'busy')).toBe(false)
+    expect(await readFile(join(record.cwd, 'keep.txt'), 'utf8')).toBe('keep')
+    expect(await manager.listTrash()).toHaveLength(1)
   }, 30_000)
 
   it('allows either restore or cleanup to win for the same archived worktree', async () => {
@@ -715,7 +742,7 @@ describe('AgentWorktreeManager', () => {
     expect((await git(cwd, 'branch', '--list', record.branch, integration.branch)).stdout).toBe('')
   }, 30_000)
 
-  it('persists every retained integration and clears the archive only when all are clean', async () => {
+  it('persists every retained integration and force clears dirty integrations only on explicit purge', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)
     const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
@@ -746,8 +773,9 @@ describe('AgentWorktreeManager', () => {
     await expect(stat(first.path)).resolves.toBeDefined()
     await expect(readFile(join(second.path, 'keep.txt'), 'utf8')).resolves.toBe('keep\n')
 
-    await rm(join(second.path, 'keep.txt'))
-    expect(await restarted.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(true)
+    expect(await restarted.purgeTrash(entry, path => path !== second.path)).toBe(false)
+    await expect(stat(first.path)).resolves.toBeDefined()
+    expect(await restarted.purgeTrash(entry, () => true)).toBe(true)
     await expect(stat(first.path)).rejects.toHaveProperty('code', 'ENOENT')
     await expect(stat(second.path)).rejects.toHaveProperty('code', 'ENOENT')
   }, 30_000)

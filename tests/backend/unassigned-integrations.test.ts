@@ -78,6 +78,26 @@ describe('unassigned integrations', () => {
     expect(existsSync(current.cwd)).toBe(true)
   })
 
+  it('rechecks historical ownership, locks and identity even when discarding edits', async () => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    writeFileSync(join(current.cwd, 'dirty.local'), 'private')
+    const options = { force: true, available: () => true, refresh: async (): Promise<AgentWorktreeRecord[]> => [] }
+    const release = (candidate = entry) => releaseUnassignedIntegration(candidate, current.repository, [], options)
+    await expect(release({ ...entry, head: '0'.repeat(40) })).resolves.toEqual({ status: 'refused' })
+    await expect(release({ ...entry, cwd: current.repository })).resolves.toEqual({ status: 'refused' })
+    git(current.repository, 'worktree', 'lock', current.cwd)
+    await expect(release()).resolves.toEqual({ status: 'refused' })
+    git(current.repository, 'worktree', 'unlock', current.cwd)
+    options.refresh = async () => [{ cwd: current.cwd } as AgentWorktreeRecord]
+    await expect(release()).resolves.toEqual({ status: 'refused' })
+    expect(readFileSync(join(current.cwd, 'dirty.local'), 'utf8')).toBe('private')
+    options.refresh = async () => []
+    await expect(release()).resolves.toEqual({ status: 'released' })
+    expect(existsSync(current.cwd)).toBe(false)
+    expect(git(current.repository, 'rev-parse', current.branch)).toBe(current.head)
+  }, 30_000)
+
   it('refuses a stale release after external removal and leaves the historical branch intact', async () => {
     const current = fixture()
     const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
