@@ -930,22 +930,35 @@ describe('HeadlessBotWorkspace', () => {
     const active = vi.fn(async () => [{
       projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const, job: holder,
     }])
+    const offerBotInput = vi.fn(async (_jobId: string, _inputId: string) => true)
     Object.assign(window.prime!.headless!, {
       active,
+      offerBotInput,
       onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
     })
     await render('project-a', '/repo', 'conversation-1', initialSession)
     await act(async () => { await Promise.resolve() })
     expect(active).toHaveBeenCalledWith('project-a')
     expect(container.querySelector('[data-testid="headless-bot-cancel"]')).not.toBeNull()
+    expect.soft(container.textContent).not.toContain('The previous turn is still running')
+    steer.mockResolvedValueOnce(true)
+    await typeAndSend('steered into this turn')
+    expect(steer).toHaveBeenCalledWith(holder.id, 'steered into this turn')
+    expect(container.textContent).not.toContain('The previous turn is still running')
+    await typeAndSend('handled by the inbox')
+    expect(container.textContent).toContain('The previous turn is still running')
+    const handledInputIds = [offerBotInput.mock.calls[0][1]]
+    await act(async () => emit?.({ ...holder, handledInputIds }))
+    expect(container.textContent).not.toContain('The previous turn is still running')
     await typeAndSend('after the blocker')
     expect(run).not.toHaveBeenCalled()
     expect(container.textContent).toContain('after the blocker')
+    expect.soft(container.textContent).toContain('The previous turn is still running')
     expect(container.querySelector('[role="alert"]')).toBeNull()
     if (access !== 'writable') await render('project-a', '/repo', 'conversation-1', initialSession, true, undefined,
       access === 'archive', access === 'failed validation')
     await act(async () => emit?.({
-      ...holder, status: 'idle', text: 'working finished', completedAt: Date.now(),
+      ...holder, handledInputIds, status: 'idle', text: 'working finished', completedAt: Date.now(),
     }))
     if (access === 'failed validation') {
       expect(run).not.toHaveBeenCalled()
@@ -961,6 +974,7 @@ describe('HeadlessBotWorkspace', () => {
     }
     expect(run).toHaveBeenCalledTimes(1)
     expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'after the blocker' })
+    expect(container.textContent).not.toContain('The previous turn is still running')
   })
 
   it('cancels an adopted host turn through the host API', async () => {
@@ -2438,9 +2452,15 @@ describe('HeadlessBotWorkspace', () => {
     const running: HeadlessJob = {
       id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: '',
     }
-    getJob.mockResolvedValue(running)
+    const confirmation = deferred<HeadlessJob>()
+    getJob.mockReturnValue(confirmation.promise)
     await render()
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(getJob).toHaveBeenCalledWith(running.id)
+    expect(container.textContent).toContain('persist this follow-up')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect.soft(container.textContent).not.toContain('The previous turn is still running')
+    await act(async () => confirmation.resolve(running))
     // The follow-up was only queued, so it must not be marked uncertain. It
     // also must not race the restored turn, which is still running.
     expect(run).toHaveBeenCalledTimes(1)
@@ -2451,6 +2471,7 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(run).toHaveBeenCalledTimes(2)
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'persist this follow-up', botConversationId: 'conversation-1' })
+    expect(container.textContent).not.toContain('The previous turn is still running')
     // The admitted turn was not persisted as a queued input, so reopening does
     // not replay or duplicate it.
     expect(container.textContent).not.toContain('active turn')

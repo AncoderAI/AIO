@@ -1894,6 +1894,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const nextMessage = scope?.handoffBlocked || (handoff?.awaitingFirstTurn && scope?.queued?.[0]?.deliveryUncertain)
     ? undefined : scope?.queued?.find((message) => !message.deliveryUncertain)
+  // Delivered inputs stay in the queue until settlement so a failed turn can retry them.
+  const showRestoredQueueHint = !writesBlocked && running && scope?.restoredJobId
+    && scope.restoredJobId === scope.adoptedJobId && scope.adoptedJobId === scope.job?.id
+    && !scope.queuePaused && !scope.waitingForWorktree && nextMessage
+    && scope.queued?.some(({ deliveryUncertain, steered, persistenceId }) =>
+      !deliveryUncertain && !steered && !(persistenceId && scope.job?.handledInputIds?.includes(persistenceId)))
   const runningInputJobId = !writesBlocked && !scope?.queuePaused && !handoffRequest && !handoff?.awaitingFirstTurn && !scope?.handoffBlocked
     && busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
   const mayOfferRunningInput = useStableCallback((jobId: string) => jobId === runningInputJobId)
@@ -2478,8 +2484,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
             <button type="submit" className="button button--compact" disabled={!canSend || (!isEditing.text.trim() && !editableImages?.length)}>{t('headlessBot.sendEdited')}</button>
           </footer>
         </form> : null}
-        {index === displayedMessages.length - 1 && scope?.restoredJobId && running && nextMessage
-          && !scope.queuePaused && !scope.waitingForWorktree && !readOnly ? <p className="headless-bot-workspace__hint" role="status">
+        {index === displayedMessages.length - 1 && showRestoredQueueHint ? <p className="headless-bot-workspace__hint" role="status">
             {locale === 'zh-CN'
               ? '上一次任务仍在运行，队列将在它结束后继续发送。'
               : 'The previous turn is still running. Queued input will continue when it finishes.'}
