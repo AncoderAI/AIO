@@ -525,7 +525,7 @@ describe('HeadlessBotWorkspace', () => {
     await render('project-a', '/repo', 'project-bot-project-a')
     expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'project-bot-project-a')
     expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(1)
-    expect(container.textContent).toContain('Stored findings')
+    expect(container.querySelector('.headless-bot-result summary')?.textContent).toContain('Generation 1 · Stored findings')
     expect(container.textContent).toContain('Needs attention')
     await act(async () => notify?.())
     expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(1)

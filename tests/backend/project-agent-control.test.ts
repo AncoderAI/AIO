@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { runBotCli } from '../../research/tauri-spike/bot-cli'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
@@ -109,9 +109,10 @@ async function fixture(withDependency = false, linked = false) {
     { id: 'gpt-project', label: 'Project fixture' },
   ])
   const manageProjectBot = vi.fn(async () => ({ id: 'coding:frontend' }))
+  const policy = { model: 'gpt-project', reasoningEffort: 'high' }
   const control = new BotControlService(undefined, {
     projectRepository: linked ? async () => workspaces[1] : undefined,
-    executorDefaults: async () => ({ model: 'gpt-project', reasoningEffort: 'high' }),
+    executorDefaults: async () => ({ ...policy }),
     projectTool: async ({ projectId }, data) => ({ projectId, tool: data.tool }),
     projectReceipts: withDependency ? async () => [{
       id: 'build-1', task: 'build', agent: 'codex', source: 'agent', status: 'completed', generation: 1,
@@ -136,11 +137,25 @@ async function fixture(withDependency = false, linked = false) {
   const ordinary = await control.prepare(workspaces[0].cwd, 'alpha', 'ordinary-alpha')
   return {
     alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot, tasks, control, nested,
-    statePath: join(root, 'named-tasks.json'), root,
+    statePath: join(root, 'named-tasks.json'), root, policy,
   }
 }
 
 describe('Project Bot Agent control', () => {
+  it('PB08 recovers a completed single dispatch after a lost reply without a second start', async () => {
+    const { ordinary, runs, tasks } = await fixture()
+    const input = { task: 'inspect', agent: 'codex' as const, prompt: 'secret ' + randomUUID(), requestId: 'pb08-lost' }
+    const first = await request(ordinary.env, '/v1/tasks', { method: 'POST', body: JSON.stringify(input) })
+    expect(first.status).toBe(202)
+    await tasks.waitForProject('alpha')
+    const client = createBotClient(ordinary.env)
+    await expect(client.startTask(input)).resolves.toMatchObject({
+      task: 'inspect', generation: 1, status: 'idle', replayed: true,
+    })
+    await expect(client.startTask({ ...input, prompt: 'different' })).rejects.toThrow(/different task plan/i)
+    expect(runs).toHaveLength(1)
+  })
+
   it('PB15/21 binds delegated reads to the linked workspace and blocks uncounted writes across turns', async () => {
     const { alpha, tasks, runs, listModels, workspaces, nested, control } = await fixture(false, true)
     const repository = { version: 1 }
@@ -295,7 +310,7 @@ describe('Project Bot Agent control', () => {
   })
 
   it('retries only unstarted rows after a partial project plan failure', async () => {
-    const { alpha, runs, tasks } = await fixture(true)
+    const { alpha, runs, tasks, policy } = await fixture(true)
     const requestId = 'project-partial-pb04'
     const plan = { requestId, dependsOn: [{ id: 'build-1', generation: 1 }], tasks: [
       { task: 'inspect', agent: 'codex', prompt: `secret ${randomUUID()}` },
@@ -323,6 +338,13 @@ describe('Project Bot Agent control', () => {
     })
     expect(changed.status).toBe(409)
     expect(spy).toHaveBeenCalledTimes(2)
+    policy.model = 'changed-model'
+    expect((await send()).status).toBe(409)
+    policy.model = 'gpt-project'
+    policy.reasoningEffort = 'low'
+    expect((await send()).status).toBe(409)
+    expect(spy).toHaveBeenCalledTimes(2)
+    policy.reasoningEffort = 'high'
     const retried = await send()
     expect(retried.status).toBe(202)
     expect(await retried.json()).toMatchObject({

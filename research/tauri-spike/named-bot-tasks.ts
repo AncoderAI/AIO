@@ -55,6 +55,7 @@ export interface NamedBotTaskAction {
 interface StoredNamedBotTask extends NamedBotTaskSummary {
   ownerId: string
   dispatchHash?: string
+  selectionHash?: string
   resume?: string
   workspace?: NamedBotWorkspaceIdentity
   prompt?: string
@@ -124,6 +125,7 @@ export interface StartNamedBotTaskInput {
   model?: string
   dispatchId?: string
   dispatchHash?: string
+  selectionHash?: string
   replaces?: string
   replacesGeneration?: number
   environment: Record<string, string>
@@ -243,6 +245,7 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     || (value.resume !== undefined && typeof value.resume !== 'string')
     || (value.dispatchId !== undefined && !isContinuationId(value.dispatchId))
     || (value.dispatchHash !== undefined && (typeof value.dispatchHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.dispatchHash)))
+    || (value.selectionHash !== undefined && (typeof value.selectionHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.selectionHash)))
     || (value.replaces !== undefined && (typeof value.replaces !== 'string' || !TASK_PATTERN.test(value.replaces)))
     || (value.unconfirmed !== undefined && value.unconfirmed !== true)
     || (value.status !== 'running' && value.status !== 'idle' && value.status !== 'failed')
@@ -275,6 +278,7 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     projectId: value.projectId, model: value.model, resume: value.resume,
     codexReasoningEffort: typeof value.codexReasoningEffort === 'string' ? value.codexReasoningEffort : undefined,
     dispatchId: value.dispatchId, dispatchHash: value.dispatchHash, replaces: value.replaces,
+    selectionHash: value.selectionHash,
     unconfirmed: value.status === 'running' || value.unconfirmed === true ? true : undefined,
     status: value.status === 'running' ? 'failed' : value.status,
     generation: typeof value.generation === 'number' && Number.isSafeInteger(value.generation) && value.generation >= 0 ? value.generation : 0,
@@ -332,7 +336,7 @@ function parseWorkspace(value: unknown): NamedBotWorkspaceIdentity | undefined {
 function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
   const { ownerId: _ownerId, dispatchHash: _dispatchHash, resume: _resume, workspace: _workspace, previous: _previous, receipts: _receipts,
     prompt: _prompt, round: _round, interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId,
-    phase: _phase, ...visible } = task
+    phase: _phase, selectionHash: _selectionHash, ...visible } = task
   return { ...visible }
 }
 
@@ -406,13 +410,15 @@ export class NamedBotTaskService {
     return results.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id))
   }
 
-  async findDispatch(ownerId: string, requestId: string): Promise<{ hash?: string; tasks: NamedBotTaskSummary[] } | undefined> {
+  async findDispatch(ownerId: string, requestId: string): Promise<{
+    hash?: string; selectionHash?: string; tasks: NamedBotTaskSummary[]
+  } | undefined> {
     await this.load()
     if (!isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
     const tasks = this.state.tasks.filter((task) => task.ownerId === ownerId && task.dispatchId === requestId)
     if (!tasks.length) return
     await this.writes
-    return { hash: tasks[0]?.dispatchHash, tasks: tasks.map(summary) }
+    return { hash: tasks[0]?.dispatchHash, selectionHash: tasks[0]?.selectionHash, tasks: tasks.map(summary) }
   }
 
   recoverInterrupted(): Promise<void> {
@@ -658,7 +664,8 @@ export class NamedBotTaskService {
     }
     if (this.find(ownerId, input.task)) throw new NamedBotTaskConflict('A named Bot task with this name already exists')
     if (input.dispatchId !== undefined && !isContinuationId(input.dispatchId)) throw new TypeError('Invalid dispatch request ID')
-    if (input.dispatchHash !== undefined && (typeof input.dispatchHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.dispatchHash))) {
+    if ([input.dispatchHash, input.selectionHash].some(hash =>
+      hash !== undefined && (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)))) {
       throw new TypeError('Invalid dispatch fingerprint')
     }
     let prior: StoredNamedBotTask | undefined
@@ -689,6 +696,7 @@ export class NamedBotTaskService {
       codexReasoningEffort: input.codexReasoningEffort,
       ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
       ...(input.dispatchHash ? { dispatchHash: input.dispatchHash } : {}),
+      ...(input.selectionHash ? { selectionHash: input.selectionHash } : {}),
       ...(input.replaces ? { replaces: input.replaces } : {}),
       status: 'running', generation: 1, createdAt: now, updatedAt: now, workspace, previous: [], startedAt: now,
       prompt: input.prompt, recoveryId: randomUUID(), phase: 'dispatched',

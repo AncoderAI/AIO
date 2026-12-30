@@ -479,9 +479,8 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
       ...(inputPending ? { inputPending } : {}), ...(nativeSteered ? { nativeSteered } : {}) }
   }
   if (parsed.command === 'task-start') {
-    path = '/v1/tasks'; method = 'POST'
-    const { timeoutMs: _timeoutMs, ...input } = parsed.args
-    body = input
+    const { timeoutMs: waitMs, ...input } = parsed.args
+    return startNamedTask(baseUrl, token, input, namedTaskWaitTimeout(waitMs), Math.max(timeoutMs, 30_000))
   }
   if (parsed.command === 'task-continue' || parsed.command === 'project-task-continue') {
     const taskPath = parsed.command === 'project-task-continue' ? '/v1/project-tasks' : '/v1/tasks'
@@ -495,12 +494,6 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     if (parsed.command === 'queue-pause') { path += '/pause'; method = 'POST'; body = {} }
     if (parsed.command === 'queue-status' && typeof parsed.args.taskId === 'string') path += `?taskId=${encodeURIComponent(parsed.args.taskId)}`
     if (parsed.command === 'queue-wait') return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs))
-  }
-  if (parsed.command === 'task-start') {
-    const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs)
-    const admitted = await request(baseUrl, token, path, method, body, Math.max(timeoutMs, 30_000))
-    const task = String(parsed.args.task)
-    return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs)
   }
   if (parsed.command === 'events' && parsed.args.wait === 'next') return requestBotEvent(baseUrl, token, path, 0)
   const requestTimeout = parsed.command === 'events' && parsed.args.wait === 'next'
@@ -567,14 +560,7 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
       const { timeoutMs = 0, ...input } = options
       if (input.requestId !== undefined && !isContinuationId(input.requestId)) fail('Invalid --request-id')
       namedTaskWaitTimeout(timeoutMs)
-      const send = () => call('/v1/tasks', 'POST', input, 30_000)
-      const admitted = await send().catch((error) => {
-        if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
-        return send()
-      })
-      if (admitted.task === options.task && admitted.replayed === true && Number.isSafeInteger(admitted.generation)
-        && Number(admitted.generation) > 0 && (admitted.status === 'idle' || admitted.status === 'failed')) return admitted
-      return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs)
+      return startNamedTask(baseUrl, token, input, timeoutMs, 30_000)
     },
     async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number; requestId?: string }, prompt?: string) {
       const task = typeof taskOrOptions === 'string' ? taskOrOptions : taskOrOptions.task
@@ -692,6 +678,19 @@ async function continueTask(baseUrl: string, token: string, tasksPath: string, t
   if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation)
     && Number(admitted.generation) > 0 && (admitted.status === 'idle' || admitted.status === 'failed')) return admitted
   return waitForNamedTask(baseUrl, token, task, admitted, waitMs, tasksPath)
+}
+
+async function startNamedTask(baseUrl: string, token: string, input: Record<string, unknown>, waitMs: number, timeoutMs: number) {
+  const body = { ...input, requestId: input.requestId ?? randomUUID() }
+  const send = () => request(baseUrl, token, '/v1/tasks', 'POST', body, timeoutMs)
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
+    return send()
+  })
+  const task = String(input.task)
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation)
+    && Number(admitted.generation) > 0 && (admitted.status === 'idle' || admitted.status === 'failed')) return admitted
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs)
 }
 
 async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0,

@@ -64,7 +64,7 @@ describe('AIO Bot CLI', () => {
         '/v1/tasks', '/v1/tasks/settings-fix?generation=1&waitMs=0', '/v1/tasks/settings-fix/input',
         '/v1/tasks/settings-fix?generation=2&waitMs=0', '/v1/tasks',
       ])
-      expect(calls[0]?.body).toEqual({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.' })
+      expect(calls[0]?.body).toEqual({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.', requestId: expect.any(String) })
       expect(calls[2]?.body).toEqual({ prompt: 'Add regression coverage.', requestId: expect.any(String) })
       await expect(bot.continueTask({ task: 'settings-fix', prompt: '' })).rejects.toThrow(/requires a prompt/)
       await expect(bot.continueTask('../foreign', 'test')).rejects.toThrow(/valid task name/)
@@ -197,7 +197,7 @@ describe('AIO Bot CLI', () => {
       await requestBotControl(baseUrl, 'secret', start)
       await requestBotControl(baseUrl, 'secret', continuation)
       expect(calls[0]).toMatchObject({ url: '/v1/tasks', body: {
-        task: 'settings-fix', agent: 'pi', prompt: 'Inspect state.\nImplement the fix.',
+        task: 'settings-fix', agent: 'pi', prompt: 'Inspect state.\nImplement the fix.', requestId: expect.any(String),
       } })
       expect(calls[1]?.url).toBe('/v1/tasks/settings-fix?generation=1&waitMs=0')
       expect(calls[2]).toMatchObject({ url: '/v1/tasks/settings-fix/input', body: { prompt: 'Add tests' } })

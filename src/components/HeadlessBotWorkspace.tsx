@@ -421,6 +421,11 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession, approva
   }
   const textRow = [...item.rows].reverse().find(({ result, error }) => result || error)
   const text = textRow?.result || textRow?.error || ''
+  const historyLabel = textRow && textRow !== row
+    ? textRow.generation === row.generation
+      ? (chinese ? '上次结果' : 'Previous result')
+      : (chinese ? `第 ${textRow.generation} 代` : `Generation ${textRow.generation}`)
+    : ''
   const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text
   const status = item.status === 'resolved' ? (chinese ? '已解决' : 'Resolved')
     : item.status === 'review' ? (chinese ? '已完成待验收' : 'Completed, awaiting review')
@@ -445,7 +450,7 @@ function BotResultCard({ item, chinese, onAction, onOpenOriginalSession, approva
     <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
       <summary>
         {item.task} · {source} · {status}
-        {!expanded && preview ? <small>{preview}</small> : null}
+        {!expanded && preview ? <small>{historyLabel && `${historyLabel} · `}{preview}</small> : null}
       </summary>
       {expanded ? <>
         <small>{PROVIDER_NAMES[row.agent]}{row.model ? ` · ${row.model}` : ''}</small>

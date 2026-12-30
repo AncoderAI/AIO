@@ -969,6 +969,16 @@ export class BotControlService {
         return { ...choice, codexReasoningEffort: defaults?.reasoningEffort,
           model: choice.model?.trim() ?? defaults?.model ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent) }
       }))
+      // Bind pending choices to the original plan, even across a restart after partial admission.
+      const selectionHash = project && tasks.length > 1
+        ? createHash('sha256').update(JSON.stringify(tasks.map(({ task }) => {
+          const choice = priorRows.find(row => row.task === task) ?? resolved.find(row => row.task === task)
+          return [task, choice?.model, choice?.codexReasoningEffort]
+        }))).digest('hex')
+        : undefined
+      if (prior && selectionHash && prior.selectionHash !== selectionHash) {
+        throw new NamedBotTaskConflict('Cannot confirm original model selection for remaining tasks. Review the partial plan.')
+      }
       if (project && session.projectId) {
         await this.queueOptions?.projectAdmission?.({ projectId: session.projectId, cwd: session.cwd, dispatchId: id },
           pending.map(task => task.task), session.closed.signal, refs)
@@ -998,7 +1008,7 @@ export class BotControlService {
             started.push(await namedTasks.start(session.ownerId, target?.cwd ?? session.cwd, target?.projectId ?? session.projectId, {
               task, agent, model, prompt: input, replaces, environment: {},
               ...(project && replaces ? { replacesGeneration: known.get(replaces)?.generation } : {}), ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
-              dispatchId: id, dispatchHash: fingerprint,
+              dispatchId: id, dispatchHash: fingerprint, selectionHash,
               trustedEnvironment: delegated.environment, onSettled: delegated.release,
               onCapacityLease: delegated.bindCapacity,
               ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
@@ -1308,7 +1318,7 @@ export class BotControlService {
           if (catalog) {
             const result = await this.dispatchTasks(session, [input], typeof requestId === 'string' ? requestId : undefined)
             return result.tasks.length
-              ? json(response, 202, result.tasks[0])
+              ? json(response, 202, result.replayed ? { ...result.tasks[0], replayed: true } : result.tasks[0])
               : json(response, 400, { error: 'error' in result ? result.error : 'Task could not be started' })
           }
           const { task, agent, prompt, model = defaultBotModel(agent), replaces } = input
@@ -1317,7 +1327,7 @@ export class BotControlService {
             const prior = await namedTasks.findDispatch(session.ownerId, requestId)
             if (prior) {
               if (prior.hash !== fingerprint) throw new NamedBotTaskConflict('Dispatch request ID already used for a different task plan')
-              return json(response, 202, prior.tasks[0])
+              return json(response, 202, { ...prior.tasks[0], replayed: true })
             }
           }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
