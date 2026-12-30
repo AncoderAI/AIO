@@ -208,6 +208,7 @@ describe('Project Bot Agent control', () => {
     const manage = (data: unknown, env = alpha.env) => runBotCli(['project-bot-manage', '--stdin', '--json'],
       env, Readable.from([JSON.stringify(data)]))
     await expect(manage(create, ordinary.env)).rejects.toThrow()
+    await expect(manage({ ...create, workspace: '../outside' })).rejects.toThrow()
     for (const override of [{ cwd: workspaces[1].cwd }, { agent: 'pi' }, { model: 'unavailable' }, { name: '' }]) {
       await expect(manage({ ...create, ...override })).rejects.toThrow()
     }
@@ -217,6 +218,9 @@ describe('Project Bot Agent control', () => {
     expect(manageProjectBot).toHaveBeenCalledWith({
       cwd: workspaces[0].cwd, projectId: 'alpha', ownerId: expect.stringMatching(/^project:/),
     }, create, expect.any(AbortSignal))
+    await expect(manage({ ...create, workspace: 'worktree' })).resolves.toContain('coding:frontend')
+    expect(manageProjectBot).toHaveBeenLastCalledWith(expect.anything(),
+      { ...create, workspace: 'worktree' }, expect.any(AbortSignal))
     expect(runs).toHaveLength(0)
   })
 

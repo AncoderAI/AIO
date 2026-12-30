@@ -220,6 +220,7 @@ export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange,
           </div>
         </header>
         <div className="worktree-trash">
+          {entries.length > 0 ? <p>{t('worktreeTrash.autoRelease')}</p> : null}
           {error ? <p role="alert">{error}</p> : null}
           {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
           {releaseResult ? <p role="status">{t('worktreeTrash.historicalResult', releaseResult)}</p> : null}
@@ -246,6 +247,7 @@ export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange,
                       <div className="worktree-trash__entry">
                         <strong>{entry.branch}</strong>
                         <code title={entry.cwd}>{entry.cwd}</code>
+                        <span>{t(entry.released ? 'worktreeTrash.released' : 'worktreeTrash.onDisk')}</span>
                         {reason ? <span>{t(retainedLabels.get(reason) ?? 'worktreeTrash.failed')}</span> : null}
                       </div>
                       <button type="button" className="button button--compact" aria-label={t('worktreeTrash.restoreAria', { branch: entry.branch })} disabled={pending !== null} onClick={() => void restore(entry)}>

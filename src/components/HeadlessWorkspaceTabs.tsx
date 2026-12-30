@@ -380,6 +380,27 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const currentScope = scopeKey(projectId, cwd)
+  useEffect(() => window.prime?.headless?.onEvent?.(job => {
+    const owner = job.ownerProjectId ?? job.projectId
+    const source = owner === projectId ? cwd : projects?.find(project => project.id === owner)?.primaryFolder
+    const { projectId: grant, cwd: directory, botConversationId, resume, worktreeId } = job
+    if (!job.projectBotCreated || job.role !== 'bot' || !owner || !source || !grant || !directory
+      || !botConversationId || !resume || (owner !== grant && !worktreeId)) return
+    const key = scopeKey(owner, source)!
+    const id = crypto.randomUUID()
+    setScopes(current => {
+      const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
+      if (scope.tabs.some(tab => tab.botConversationId === botConversationId)) return current
+      const tab: HeadlessWorkspaceTab = {
+        id, projectId: grant, cwd: directory, sourceCwd: source, ownerProjectId: owner,
+        provider: job.pluginId, companionProvider: defaultProvider, role: 'bot', botConversationId,
+        worktreeId, resume, submitted: true, running: false, lastUserInput: job.projectBotName,
+        lazyWorktree: !worktreeId && !sessionWorktreeUnavailable,
+        ordinal: 1 + Math.max(0, ...scope.tabs.filter(item => item.provider === job.pluginId && item.role === 'bot').map(item => item.ordinal)),
+      }
+      return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab] } }
+    })
+  }), [cwd, defaultProvider, projectId, projects, sessionWorktreeUnavailable])
   const projectBotScope = projectId ? projectBotConversationId(projectId) : undefined
   const projectBot = projectBotScope ? scopes[projectBotScope]?.tabs[0] : undefined
   const projectBotFocused = Boolean(reconciledTrash && projectBot && !projectBot.closed && scopes[projectBot.id]?.detailActive)

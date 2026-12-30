@@ -33,6 +33,7 @@ function element<T extends Element>(selector: string, parent: ParentNode = docum
 it('groups worktrees by project and shows why skipped worktrees were retained', async () => {
   const first = entry('first', 'alpha')
   const second = entry('second', 'alpha')
+  second.released = true
   const third = entry('third', 'beta')
   const onRestore = vi.fn(async () => undefined)
   const clear = vi.fn(async () => ({ removed: [first.id], retained: [{ id: third.id, reason: 'busy' }] }))
@@ -50,6 +51,9 @@ it('groups worktrees by project and shows why skipped worktrees were retained', 
     const dialog = element('#workbench-worktree-trash')
     const alpha = element('section[aria-label="Alpha"]', dialog)
     const beta = element('section[aria-label="Beta"]', dialog)
+    expect(dialog.textContent).toContain('After an hour in the recycle bin')
+    expect(alpha.textContent).toContain('Disk space released')
+    expect(beta.textContent).toContain('Checkout retained')
     expect(alpha.querySelectorAll('li')).toHaveLength(2)
     expect(beta.querySelectorAll('li')).toHaveLength(1)
     await act(async () => button('Alpha', alpha).click())

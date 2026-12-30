@@ -13,6 +13,36 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 beforeEach(() => { window.localStorage.clear() })
 
+it('lets the user continue a Project Bot assignment in the same ordinary Bot tab', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const listeners = new Set<(job: HeadlessJob) => void>()
+  const session: HeadlessSession = { id: 'coding:thread', pluginId: 'codex', role: 'bot', resume: 'thread',
+    botConversationId: 'conversation', projectId: 'source', cwd: '/tree', title: 'Migration', updatedAt: new Date().toISOString(), messages: [] }
+  const run = vi.fn().mockResolvedValue({ id: 'next', result: new Promise(() => {}), cancel: async () => true })
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: { run, listSessions: async () => [session], readSession: async () => session,
+      onEvent: (listener: (job: HeadlessJob) => void) => { listeners.add(listener); return () => listeners.delete(listener) } },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    const job: HeadlessJob = { ...session, id: 'first', status: 'idle', text: 'done', projectBotCreated: true,
+      projectBotName: 'Migration', projectId: 'child', ownerProjectId: 'source', worktreeId: 'tree' }
+    await act(async () => { for (const listener of listeners) { listener(job); listener(job) } })
+    expect(container.querySelectorAll('.headless-workspace-tab__close')).toHaveLength(1)
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab button')!.click())
+    await submitPrompt(container, 'continue migration')
+    expect(run).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][0]).toMatchObject({ projectId: 'child', cwd: '/tree', role: 'bot', resume: 'thread',
+      worktreeId: 'tree', botConversationId: 'conversation', prompt: 'continue migration' })
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 it.each(['switch', 'dirty', 'offline', 'trash-failed', 'agent'] as const)('changes a Bot base safely (%s)', async scenario => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -852,9 +882,10 @@ it.each([false, true])('restores earlier turns after Bot adoption (settled befor
     id: 'live', pluginId: 'claude', projectId: 'tree-project', cwd: '/tree/1',
     role: 'bot', status: 'running', text: 'live reply', resume: 'resume-1', botConversationId: 'bot-live',
   }
-  let emit!: (job: HeadlessJob) => void
+  const listeners = new Set<(job: HeadlessJob) => void>()
+  const emit = (event: HeadlessJob) => { for (const listener of listeners) listener(event) }
   const headless = {
-    onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    onEvent: (listener: typeof emit) => { listeners.add(listener); return () => listeners.delete(listener) },
     listSessions: async () => [restoredSummary],
     readSession: () => history.promise,
     active: async () => [{ projectId: job.projectId, state: 'running', jobId: job.id, pluginId: job.pluginId, job }],

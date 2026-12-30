@@ -31,7 +31,7 @@ interface ProjectBotLifecycleState { version: 1; bots: ProjectBotRecord[] }
 export interface ProjectBotLifecycleScope { projectId: string; cwd: string; ownerId: string }
 
 export interface ProjectBotLifecycleDependencies {
-  start(options: HeadlessStartOptions, signal: AbortSignal, name: string, reason: string): Promise<HeadlessJob>
+  start(options: HeadlessStartOptions, signal: AbortSignal, name: string, reason: string, workspace?: 'worktree'): Promise<HeadlessJob>
   waitForSession(job: HeadlessJob, signal: AbortSignal): Promise<HeadlessJob & { resume: string }>
   cancel(jobId: string): Promise<boolean>
   active(projectId: string): HeadlessJob[]
@@ -113,14 +113,14 @@ export class ProjectBotLifecycle {
     const started = await this.dependencies.start({
       pluginId: input.agent, projectId: scope.projectId, cwd: path, prompt: input.prompt,
       model: input.model, role: 'bot', botConversationId: conversationId,
-    }, signal, input.name, input.reason)
+    }, signal, input.name, input.reason, input.workspace)
     const job = await this.dependencies.waitForSession(started, signal).catch(async (error) => {
       await this.dependencies.cancel(started.id).catch(() => false)
       throw error
     })
     const created: ProjectBotRecord = {
       id: this.dependencies.sessionId(job), conversationId,
-      projectId: scope.projectId, ownerId: scope.ownerId, scopeCwd: path, cwd: path,
+      projectId: scope.projectId, ownerId: scope.ownerId, scopeCwd: path, cwd: resolve(job.cwd ?? path),
       name: input.name, agent: input.agent, model: input.model, reason: input.reason,
       position: scoped.length + 1, state: 'open', generation: randomUUID(), createdAt: now, updatedAt: now,
       lastJobId: started.id,

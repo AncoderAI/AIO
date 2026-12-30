@@ -65,6 +65,31 @@ afterEach(async () => {
 describe('AgentWorktreeManager', () => {
   const botOptions = { kind: 'headless', agent: 'codex', role: 'bot' } as const
 
+  it('releases a committed coordinator Bot without losing its unmerged branch or original baseline', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const ordinary = await manager.create(cwd, botOptions)
+    expect(await manager.releaseDeliveredBot(cwd, ordinary.id, () => true)).toBe(false)
+    const bot = await manager.create(cwd, botOptions, undefined, true)
+    const file = join(bot.cwd, 'shared.txt')
+    await writeFile(file, 'local change\n')
+    expect(await manager.releaseDeliveredBot(cwd, bot.id, () => true)).toBe(false)
+    await git(bot.cwd, 'commit', '-am', 'delivery')
+    const tip = (await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    expect(await manager.releaseDeliveredBot(cwd, bot.id, () => false)).toBe(false)
+    expect(await managerFor(root).releaseDeliveredBot(cwd, bot.id, () => true)).toBe(true)
+    await expect(stat(bot.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'rev-parse', bot.branch)).stdout.trim()).toBe(tip)
+    expect((await git(cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(bot.baseCommit)
+    const restarted = managerFor(root)
+    expect(await restarted.findByProjectId(bot.projectId)).toMatchObject({
+      released: true, baseCommit: bot.baseCommit, lastSessionCommit: tip,
+    })
+    await restarted.restoreBotWorktree(bot.ownerProjectId, bot.cwd, cwd)
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(tip)
+    expect((await readFile(file, 'utf8')).trim()).toBe('local change')
+  }, 60_000)
+
   async function remoteRepository(name = 'origin') {
     const { root, cwd } = await repository()
     const remote = join(root, 'remote')
@@ -434,6 +459,104 @@ describe('AgentWorktreeManager', () => {
     expect(await readFileAt(record.cwd)).toBe('base\n')
     expect(await restarted.listTrash()).toEqual([])
   }, 30_000)
+
+  describe('releaseArchived', () => {
+    async function archivedBot() {
+      const { root, cwd } = await repository()
+      const manager = managerFor(root)
+      const bot = await manager.create(cwd, botOptions)
+      expect(await manager.trash(cwd, bot.id, {
+        id: 'closed-bot', ordinal: 1, projectId: bot.projectId, cwd: bot.cwd, ownerProjectId: bot.ownerProjectId,
+        sourceCwd: cwd, provider: bot.agent, role: 'bot', worktreeId: bot.id,
+      })).toBe(true)
+      const [entry] = await manager.listTrash()
+      if (!entry) throw new Error('Expected a trashed bot')
+      return { root, cwd, manager, bot, entry }
+    }
+
+    it('frees a clean checkout and preserves the archived tab and branch tip for restore and reopen', async () => {
+      const { root, cwd, manager, bot, entry } = await archivedBot()
+      await git(bot.cwd, 'commit', '--allow-empty', '-qm', 'session tip')
+      const tip = (await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+      expect(await manager.releaseArchived(cwd, bot.id, entry.trashedAt, () => true)).toBe(false)
+      await git(cwd, 'merge', '--ff-only', bot.branch)
+
+      expect(await manager.releaseArchived(cwd, bot.id, entry.trashedAt, () => true)).toBe(true)
+      await expect(stat(bot.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+      expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.match(/^worktree /gm)).toHaveLength(1)
+      expect((await git(cwd, 'rev-parse', `refs/heads/${bot.branch}`)).stdout.trim()).toBe(tip)
+
+      const restarted = managerFor(root)
+      expect(await restarted.listTrash()).toEqual([{ ...entry, released: true }])
+      expect(await restarted.restoreTrash(cwd, bot.id)).toEqual({ ...entry, released: true })
+      expect(await restarted.listTrash()).toEqual([])
+      expect(await managerFor(root).restoreBotWorktree(bot.ownerProjectId, bot.cwd, cwd))
+        .toMatchObject({ id: bot.id, projectId: bot.projectId, cwd: bot.cwd, status: 'ready', released: false })
+      expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+      expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(tip)
+    }, 30_000)
+
+    it('considers only one checkout per tick even when the oldest one stays busy', async () => {
+      const { manager, cwd, bot } = await archivedBot()
+      const second = await manager.create(cwd, botOptions)
+      await manager.trash(cwd, second.id, {
+        id: 'second', ordinal: 2, projectId: second.projectId, cwd: second.cwd, ownerProjectId: second.ownerProjectId,
+        sourceCwd: cwd, provider: second.agent, role: second.role, worktreeId: second.id,
+      })
+      const later = Date.now() + 3_601_000
+      const idle = (projectId: string) => projectId !== bot.projectId
+      const reports: string[] = []
+      const report = (id: string) => { reports.push(id) }
+      expect(await manager.releaseExpiredTrash(later, idle, report)).toBe(true)
+      expect(reports).toEqual([])
+      expect(await manager.releaseExpiredTrash(later + 60_000, idle, report)).toBe(false)
+      expect(reports).toEqual([second.id])
+      expect(await stat(bot.cwd)).toBeDefined()
+      await expect(stat(second.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    }, 30_000)
+
+    it('waits an hour, rechecks activity before removal and skips already released entries', async () => {
+      const { manager, entry, bot } = await archivedBot()
+      const reports: string[] = []
+      const report = (id: string) => { reports.push(id) }
+      const later = Date.now() + 3_601_000
+      await manager.releaseExpiredTrash(Date.now(), () => true, report)
+      let checks = 0
+      await manager.releaseExpiredTrash(later, () => ++checks < 5, report)
+      expect(reports).toEqual([])
+      expect(await stat(bot.cwd)).toBeDefined()
+      await manager.releaseExpiredTrash(later, () => true, report)
+      await manager.releaseExpiredTrash(later, () => true, report)
+      expect(reports).toEqual([entry.id])
+      await expect(stat(bot.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    }, 30_000)
+
+    it.each(['stale timestamp', 'busy callback', 'ignored .env', 'dirty tracked file'])(
+      'retains the archived checkout and tab for a %s',
+      async reason => {
+        const { root, cwd, manager, bot, entry } = await archivedBot()
+        const ignored = reason === 'ignored .env'
+        const file = join(bot.cwd, ignored ? '.env' : 'shared.txt')
+        if (ignored) {
+          await writeFile(join(cwd, '.git', 'info', 'exclude'), '.env\n')
+          await writeFile(file, 'local only\n')
+          expect((await git(bot.cwd, 'status', '--porcelain')).stdout).toBe('')
+        } else if (reason === 'dirty tracked file') {
+          await writeFile(file, 'unsaved changes\n')
+        }
+        const contents = await readFile(file, 'utf8')
+        const timestamp = reason === 'stale timestamp' ? '2000-01-01T00:00:00.000Z' : entry.trashedAt
+
+        expect(await manager.releaseArchived(cwd, bot.id, timestamp, () => reason !== 'busy callback')).toBe(false)
+        expect(await readFile(file, 'utf8')).toBe(contents)
+        expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+        const restarted = managerFor(root)
+        expect(await restarted.listTrash()).toEqual([entry])
+        expect((await restarted.findByProjectId(bot.projectId))?.released).not.toBe(true)
+      },
+      30_000,
+    )
+  })
 
   it('clears an archived worktree whose checkout was removed outside AIO', async () => {
     const { root, cwd } = await repository()

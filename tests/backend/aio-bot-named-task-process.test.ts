@@ -1,10 +1,10 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { createInterface } from 'node:readline'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { botConversationOwnerId } from '../../research/tauri-spike/bot-conversation'
 import { projectTaskOwner } from '../../research/tauri-spike/project-bot/agent-access'
@@ -21,6 +21,7 @@ function workbenchEnv(): NodeJS.ProcessEnv {
 }
 
 class WorkbenchProcess {
+  readonly createdBots: import('../../src/types/api').HeadlessJob[] = []
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>()
   private sequence = 0
   private stderr = ''
@@ -37,6 +38,10 @@ class WorkbenchProcess {
           clearTimeout(timer)
           resolveReady()
           return
+        }
+        if (message.event === 'headless:event' && 'payload' in message) {
+          const job = message.payload as import('../../src/types/api').HeadlessJob
+          if (job.projectBotCreated) this.createdBots.push(job)
         }
         if (message.id === undefined) return
         const request = this.pending.get(message.id)
@@ -291,6 +296,16 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = JSON.stringify({ blocked: result.error?.includes('Project dependency requires successful acceptance') })
     } else if (prompt.includes('Repeat login check after restart')) {
       text = await runCli(['project-task-continue', 'recheck', 'recall-secret', '--json'])
+    } else if (prompt.includes('CREATE ISOLATED ASSIGNMENT')) {
+      text = await runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify({
+        action: 'create', name: 'Builder', agent: 'codex', model: 'm-project', workspace: 'worktree',
+        reason: 'Isolate edits', prompt: 'COMMIT ISOLATED CHANGE' }))
+    } else if (prompt.includes('COMMIT ISOLATED CHANGE')) {
+      require('node:fs').writeFileSync('result.txt', 'delivered')
+      const git = (...args) => require('node:child_process').execFileSync('git', args, { windowsHide: true })
+      git('add', 'result.txt')
+      git('commit', '-qm', 'delivery')
+      text = 'committed'
     } else if (prompt.includes('MANAGE PROJECT BOT')) {
       const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
       const created = await manage({ action: 'create', name: 'Migration', agent: 'codex', model: 'm-project',
@@ -455,6 +470,49 @@ describe('named Bot tasks through a restarted workbench process', () => {
       expect(await ask('Repeat login check after restart')).toMatchObject({
         task: 'recheck', generation: 2, lastResult: 'CHILD_RESUMED:child-thread',
       })
+    } finally {
+      await service.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }, 120_000)
+
+  it('opens an ordinary Bot, releases its committed checkout and accepts a manual follow-up', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-project-bot-release-'))
+    const profile = join(root, 'profile')
+    const cwd = join(root, 'repo')
+    await mkdir(profile)
+    await mkdir(cwd)
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' })
+    git('init', '-q')
+    git('config', 'user.name', 'AIO Test')
+    git('config', 'user.email', 'test@example.invalid')
+    await writeFile(join(cwd, 'app-server'), fakeCodex)
+    git('add', 'app-server')
+    git('commit', '-qm', 'fixture')
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    const service = new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    try {
+      await service.request('projects:list-initial', 'codex', true, 1)
+      const owner = await service.request<{ id: string }>('projects:add-selected', cwd)
+      const parent = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: owner.id, cwd, role: 'bot', botConversationId: `project-bot-${owner.id}`,
+        prompt: 'CREATE ISOLATED ASSIGNMENT',
+      })
+      const answer = await waitForJob(service, parent.id, 60_000)
+      expect(answer.status, answer.error || answer.text).toBe('idle')
+      const child = await waitForJob(service, JSON.parse(answer.text).lastJobId)
+      expect(child.text, child.error).toBe('committed')
+      expect(service.createdBots).toMatchObject([{ role: 'bot', ownerProjectId: owner.id, resume: child.resume,
+        botConversationId: child.botConversationId, worktreeId: expect.any(String) }])
+      await vi.waitFor(async () => { await expect(stat(child.cwd!)).rejects.toHaveProperty('code', 'ENOENT') }, { timeout: 20_000 })
+      const next = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', role: 'bot', cwd: child.cwd, projectId: child.projectId, resume: child.resume,
+        worktreeId: service.createdBots[0].worktreeId, botConversationId: child.botConversationId, prompt: 'PROJECT DELIVERY',
+      })
+      expect(await waitForJob(service, next.id)).toMatchObject({ resume: child.resume, text: 'ORIGINAL BOT RECEIVED' })
     } finally {
       await service.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true, maxRetries: 3 })

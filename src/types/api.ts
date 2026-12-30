@@ -529,6 +529,7 @@ export interface AgentWorktreeTrashTab {
 }
 
 export interface AgentWorktreeTrashEntry {
+  released?: boolean
   id: string
   ownerProjectId: string
   branch: string
@@ -1089,6 +1090,10 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  /** Present on the notification that opens an ordinary Bot created by the coordinator. */
+  projectBotCreated?: boolean
+  projectBotName?: string
+  worktreeId?: string
   worktreeRequest?: string
   recoveryWarning?: string
   prediction?: import('../lib/prediction-protocol').Prediction

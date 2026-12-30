@@ -39,6 +39,24 @@ const create = { action: 'create' as const, name: 'Frontend', agent: 'codex' as 
   model: 'gpt-exact', reason: 'Requested frontend owner', prompt: 'Fix the login form' }
 
 describe('ProjectBotLifecycle', () => {
+  it('starts a worktree Bot once and tracks its actual directory under the original coordinator', async () => {
+    const { service, scope, start, active, root } = await fixture()
+    start.mockImplementationOnce(async options => {
+      const job = { ...options, id: 'isolated', ownerProjectId: scope.projectId, projectId: 'child',
+        cwd: join(root, 'child'), status: 'running', resume: 'thread', text: '' } as HeadlessJob
+      active.push(job)
+      return job
+    })
+    const request = { ...create, workspace: 'worktree' as const }
+    await expect(service.manage(scope, request, signal())).resolves.toMatchObject({
+      id: 'coding:thread', status: 'running', lastJobId: 'isolated', projectId: scope.projectId,
+    })
+    await expect(service.manage(scope, request, signal())).rejects.toThrow(/already exists/)
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({ prompt: create.prompt }), expect.any(AbortSignal),
+      create.name, create.reason, 'worktree')
+  })
+
   it('keeps the committed generation usable after a failed close write', async () => {
     const { root, scope, active, service } = await fixture()
     await service.manage(scope, create, signal())
@@ -66,7 +84,7 @@ describe('ProjectBotLifecycle', () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({
       pluginId: 'codex', model: 'gpt-exact', role: 'bot', projectId: 'project', cwd: root,
       prompt: 'Fix the login form', botConversationId: expect.any(String),
-    }), expect.any(AbortSignal), create.name, create.reason)
+    }), expect.any(AbortSignal), create.name, create.reason, undefined)
 
     const reopened = new ProjectBotLifecycle(join(root, 'state.json'), {
       start, waitForSession: async (job) => job as HeadlessJob & { resume: string },

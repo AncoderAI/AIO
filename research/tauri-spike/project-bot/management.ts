@@ -6,7 +6,7 @@ type Scope = { projectId: string; cwd: string; ownerId: string }
 type Change = { action: 'stop' | 'close' | 'restore' | 'reorder'; reason: string; position?: number }
 export type ProjectBotManagement =
   | { action: 'list' }
-  | { action: 'create'; name: string; agent: HeadlessProvider; model: string; prompt: string; reason: string }
+  | { action: 'create'; name: string; agent: HeadlessProvider; model: string; prompt: string; reason: string; workspace?: 'worktree' }
   | (Change & { id: string; generation: string })
 
 export type ProjectTaskManagement = Pick<NamedBotTaskService, 'stop' | 'closeTask' | 'restoreTask' | 'reorder'>
@@ -42,7 +42,8 @@ export async function manageProjectExecutor(
   }
   const reason = required(data.reason, 512)
   if (bot && manage && action === 'create') {
-    fields(data, ['action', 'name', 'agent', 'model', 'prompt', 'reason', 'dependsOn'])
+    fields(data, ['action', 'name', 'agent', 'model', 'prompt', 'reason', 'dependsOn', 'workspace'])
+    if (data.workspace !== undefined && data.workspace !== 'worktree') throw new TypeError('Invalid Bot workspace')
     const name = required(data.name, 128).trim()
     const prompt = required(data.prompt, 64 * 1024)
     const model = required(data.model, 256)
@@ -52,7 +53,8 @@ export async function manageProjectExecutor(
     const models = await catalog.listModels(agent.id, scope.cwd, scope.projectId)
     if (!models.some(row => row.id === model)) throw new TypeError('Requested Bot model is unavailable')
     signal.throwIfAborted()
-    return manage(scope, { action, name, agent: agent.id, model, prompt, reason }, signal)
+    return manage(scope, { action, name, agent: agent.id, model, prompt, reason,
+      ...(data.workspace === 'worktree' ? { workspace: 'worktree' as const } : {}) }, signal)
   }
   if (action !== 'stop' && action !== 'close' && action !== 'restore' && action !== 'reorder') {
     throw new TypeError('Invalid management action')

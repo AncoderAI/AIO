@@ -2317,8 +2317,20 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       context.feishu.onJob(job)
       if (job.status === 'idle' && job.role === 'bot' && job.projectId) {
         const projectId = job.projectId
-        const settling = headlessRecovery.clearProject(projectId)
-          .catch((error) => diagnostic(`[workbench-service] clear idle Bot checkpoint: ${errorMessage(error)}`))
+        const settling = headlessRecovery.clearProject(projectId).then(async () => {
+          if (!job.ownerProjectId || !job.resume) return
+          const record = await agentWorktrees.findByProjectId(projectId)
+          if (!record?.coordinatorCreated || record.ownerProjectId !== job.ownerProjectId
+            || !job.cwd || relative(record.cwd, job.cwd) !== '') return
+          const repository = ownerRepository(record)
+          if (!repository) return
+          await context.namedTasks?.waitForProject(projectId)
+          await agentWorktrees.releaseDeliveredBot(repository, record.id, () =>
+            !context.shuttingDown && !headless.isProjectRunning(projectId)
+            && !startingWorktreeProjects.has(projectId) && !recoveringHeadlessProjects.has(projectId)
+            && !context.namedTasks?.hasActiveProject(projectId) && !worktreeAutomation.isRunning(record.id))
+        })
+          .catch((error) => diagnostic(`[workbench-service] settle idle Bot: ${errorMessage(error)}`))
           .finally(() => { settlingWorktreeProjects.delete(projectId) })
         settlingWorktreeProjects.set(projectId, settling)
       }
@@ -2377,11 +2389,23 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       .finally(() => { worktreeRetryActive = false })
   }, 30_000)
   worktreeRetryTimer.unref()
-    // Finish durable close requests after a busy turn or a partial Git removal.
+  // Share the disposal lock and shutdown barrier with explicit close requests.
+  let nextTrashSweep = Date.now() + 2 * 60_000
   let disposalTask: Promise<void> | undefined
   const disposalTimer = setInterval(() => {
     if (disposalTask || context.shuttingDown) return
     disposalTask = (async () => {
+      if (!smoke && Date.now() >= nextTrashSweep) {
+        nextTrashSweep = Date.now() + 15 * 60_000
+        const more = await agentWorktrees.releaseExpiredTrash(Date.now(), (projectId, id, ownerId) =>
+          !context.shuttingDown && !startingWorktreeProjects.has(projectId)
+          && !headless.isProjectRunning(ownerId) && !context.namedTasks?.hasActiveProject(ownerId)
+          && !settlingWorktreeProjects.has(projectId) && !recoveringHeadlessProjects.has(projectId)
+          && !headless.isProjectRunning(projectId) && !worktreeAutomation.isRunning(id)
+          && !context.namedTasks?.hasActiveProject(projectId),
+        (id, error) => diagnostic(`[workbench-service] archived worktree ${id}: ${error ? errorMessage(error) : 'released'}`))
+        nextTrashSweep = Date.now() + (more ? 1 : 15) * 60_000
+      }
       for (const snapshot of await agentWorktrees.all()) {
         if (snapshot.trash || !snapshot.disposeRequestedAt || context.shuttingDown) continue
         // Re-read before acting: a restored tab claims its worktree before it
@@ -2642,12 +2666,21 @@ After context compaction or a restart, use task-list --json to find your existin
   }, { acquire: acquireCapacity })
   context.namedTasks = namedTasks
   const projectBotLifecycle = new ProjectBotLifecycle(resolve(appDataPath, 'project-bot-lifecycle-v1.json'), {
-    start: async (options, signal, name, reason) => {
+    start: async (options, signal, name, reason, workspace) => {
       const defaults = await executorDefaults(context, options.projectId!, options.cwd, options.pluginId, options.model, signal)
       if (defaults.reasoningEffort) options.codexReasoningEffort = defaults.reasoningEffort
-      const job = await projectDirectoryIsolation.startJob(options.cwd, signal,
-        () => dispatch(context, { id: randomUUID(), channel: 'headless:start', args: [options] }, signal) as Promise<HeadlessJob>,
-        id => context.headless.get(id).status === 'running')
+      signal.throwIfAborted()
+      const tree = workspace === 'worktree' ? await context.agentWorktrees.create(options.cwd,
+        { kind: 'headless', role: 'bot', agent: options.pluginId }, undefined, true) : undefined
+      const launch = tree ? { ...options, projectId: tree.projectId, cwd: tree.cwd, worktreeId: tree.id } : options
+      const job = await projectDirectoryIsolation.startJob(launch.cwd, signal,
+        () => dispatch(context, { id: randomUUID(), channel: 'headless:start', args: [launch] }, signal) as Promise<HeadlessJob>,
+        id => context.headless.get(id).status === 'running').catch(async error => {
+          if (tree && !context.headless.isProjectRunning(tree.projectId)) {
+            await context.agentWorktrees.requestDispose(tree.id).catch(failure => diagnostic(errorMessage(failure)))
+          }
+          throw error
+        })
       projectResults.bind(options.projectId!, options.cwd, name, context.headless.get(job.id), reason)
       return job
     },
@@ -2666,11 +2699,11 @@ After context compaction or a restart, use task-list --json to find your existin
         }
       }
       if (!job.resume) throw new Error(job.error ?? 'Bot ended without a resumable session')
-      projectResults.linkSession(job.projectId!, job.id, job.pluginId === 'omp' ? ompHistoryId(job.resume) : `coding:${job.resume}`)
+      projectResults.linkSession(job.ownerProjectId ?? job.projectId!, job.id, job.pluginId === 'omp' ? ompHistoryId(job.resume) : `coding:${job.resume}`)
       return { ...job, resume: job.resume }
     },
     cancel: (jobId) => context.headless.cancel(jobId),
-    active: (projectId) => context.headless.listActive(projectId),
+    active: (projectId) => context.headless.listActive().filter(job => (job.ownerProjectId ?? job.projectId) === projectId),
     sessions: async (scope) => listProjectHeadlessSessions(context, await projectHistoryScope(context, scope.projectId)),
     sessionId: (job) => job.pluginId === 'omp' ? ompHistoryId(job.resume) : `coding:${job.resume}`,
   })
@@ -2716,7 +2749,22 @@ After context compaction or a restart, use task-list --json to find your existin
     },
     manageProjectBot: async (scope, input, signal) => {
       await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))
-      return projectBotLifecycle.manage(scope, input, signal)
+      const result = await projectBotLifecycle.manage(scope, input, signal)
+      if (input.action === 'create' && isRecord(result) && typeof result.lastJobId === 'string') {
+        // A tab notification must never turn an already accepted job into a failed dispatch.
+        try {
+          const job = context.headless.get(result.lastJobId)
+          const tree = job.projectId && job.ownerProjectId ? await context.agentWorktrees.findByProjectId(job.projectId) : undefined
+          if (job.role === 'bot' && job.resume && (job.ownerProjectId ?? job.projectId) === scope.projectId) {
+            emit({ event: 'headless:event', payload: {
+              ...job, projectBotCreated: true, projectBotName: input.name, worktreeId: tree?.id,
+            } })
+          }
+        } catch (error) {
+          diagnostic(`[workbench-service] open created Bot tab: ${errorMessage(error)}`)
+        }
+      }
+      return result
     },
     sendProjectBot: (scope, id, prompt, signal) => sendExistingBot(
       context, scope, id, prompt, signal, projectBotLifecycle, projectDirectoryIsolation,
