@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { BotRecoveryResult, HeadlessProvider } from '../../src/types/api'
 import { isRecord } from '../../electron/main/validation'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
+import { GitCheckUnavailableError } from './git-ancestry'
 import { assertNamedBotWorkspace, type NamedBotWorkspaceIdentity } from './named-bot-workspace'
 import type { CapacityLease } from './adaptive-capacity'
 
@@ -410,10 +411,11 @@ export class NamedBotTaskService {
         || !this.resolveWorkspace || this.closing) continue
       const generation = task.generation
       let receipt: { result?: string; error?: string }
-      let workspaceVerified = false
+      let continuationBlocked = true
+      let requireExplicitRetry = false
       try {
         await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
-        workspaceVerified = true
+        continuationBlocked = false
         if (this.closing || task.generation !== generation || !task.interrupted) continue
         if (task.phase === 'round-completed') continue
         if (task.phase === 'admitted' && task.ownerId.startsWith('cli:')) {
@@ -453,11 +455,15 @@ export class NamedBotTaskService {
           }
         }
       } catch (error) {
+        if (error instanceof GitCheckUnavailableError) {
+          continuationBlocked = Boolean(task.continuationBlocked)
+          requireExplicitRetry = task.phase === 'admitted'
+        }
         receipt = { error: error instanceof Error ? error.message : String(error) }
       }
       if (this.closing || task.generation !== generation || !task.interrupted) continue
       if (receipt.result !== undefined) {
-        task.lastResult = limitedResult(receipt.result)
+        task.lastResult = receipt.result
         task.status = 'idle'
         delete task.prompt
         delete task.round
@@ -465,12 +471,14 @@ export class NamedBotTaskService {
         delete task.interrupted
         delete task.unconfirmed
       } else {
-        const error = receipt.error?.slice(0, 500) ?? (task.continuationBlocked && workspaceVerified
+        // A later startup scan must not dispatch a turn whose verification failed.
+        if (requireExplicitRetry) delete task.prompt
+        const error = receipt.error?.slice(0, 500) ?? (task.continuationBlocked && !continuationBlocked
           ? 'AIO stopped while this task was running' : task.error)
-        if (error === task.error && Boolean(task.continuationBlocked) === !workspaceVerified) continue
+        if (!requireExplicitRetry && error === task.error && Boolean(task.continuationBlocked) === continuationBlocked) continue
         task.error = error
       }
-      task.continuationBlocked = !workspaceVerified
+      task.continuationBlocked = continuationBlocked
       task.updatedAt = new Date().toISOString()
       try { await this.persist() } finally { this.recovery.onResultsChanged?.(task) }
     }
@@ -697,6 +705,7 @@ export class NamedBotTaskService {
       prompt = task.prompt
     }
     const interruptedAtAdmission = task.interrupted
+    if (task.workspace && !this.resolveWorkspace) throw new Error('Cannot revalidate the saved task workspace')
     const generationAtAdmission = task.generation
     if (this.resolveWorkspace) {
       const currentWorkspace = await this.resolveWorkspace(task.cwd, task.projectId)
@@ -836,7 +845,10 @@ export class NamedBotTaskService {
           try {
             await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
           } catch (error) {
-            task.continuationBlocked = true
+            task.continuationBlocked = !(error instanceof GitCheckUnavailableError)
+            if (error instanceof GitCheckUnavailableError && !task.resume) {
+              throw new Error(`${error.message} No Agent started. Retry explicitly with a new task name and request ID once Git is available.`)
+            }
             throw error
           }
         }
@@ -886,7 +898,9 @@ export class NamedBotTaskService {
     } catch (error) {
       task.status = 'failed'
       // Revoked admission fails queued work, but keep a completed round available for explicit recovery.
-      task.interrupted = controller.signal.aborted || (admission.aborted && task.phase === 'round-completed')
+      task.interrupted = error instanceof GitCheckUnavailableError
+        ? task.phase === 'round-completed'
+        : controller.signal.aborted || (admission.aborted && task.phase === 'round-completed')
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
       releaseProjectDirectory?.()

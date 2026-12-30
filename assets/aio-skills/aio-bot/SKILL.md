@@ -43,6 +43,18 @@ and restoration to AIO. If workspace identity or branch authorization fails, sto
 edits and report the mismatch. Do not create a replacement checkout or keep
 editing in an unauthorized directory.
 
+For [GIT_CHECK_UNAVAILABLE], stop writes in the affected checkout. Report the
+temporary verification failure and preserve unrelated schedules. Do not disable
+a recurring job solely for this error. Each later run must pass fresh host
+verification before writing. Check the receipt before any explicit retry.
+Never replay an uncertain dispatch or bypass a confirmed identity mismatch.
+
+For bounded periodic checks use a named /loop task with its own scoped access.
+Keep the checks and the work they monitor in the same task namespace. Never
+launch a detached poller with the current turn's AIO_BOT_* credentials. They
+expire when the turn closes. For existing parent tasks use a fresh authorized
+turn of their owner. On HTTP 401 stop using the stale credentials.
+
 ## Control command
 
 The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. Use named headless tasks for coding, review, and verification with OMP, Claude Code, Codex, Grok Build, or PI. The primary Bot chooses the Agent and model automatically using the user's instructions and the available catalog.

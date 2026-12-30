@@ -3,6 +3,12 @@ import { resolve } from 'node:path'
 
 import type { AgentWorktreeRecord } from '../../src/types/api'
 import { runProcess } from '../../electron/main/process-utils'
+import { assertGitAncestor } from './git-ancestry'
+
+function checkAncestry(cwd: string, base: string, head: string, mismatchMessage: string) {
+  return assertGitAncestor(base, head, mismatchMessage, args =>
+    runProcess('git', args, { cwd, timeoutMs: 5_000, maxBytes: 64 * 1024 }))
+}
 
 export interface NamedBotWorkspaceIdentity {
   version: 1
@@ -96,10 +102,7 @@ export async function resolveNamedBotWorkspaceIdentity(
     }
     const head = await gitValue(realPath, ['rev-parse', '--verify', 'HEAD^{commit}'], 'Managed Git HEAD inspection')
     if (head !== managed.baseCommit) {
-      const ancestry = await runProcess('git', ['merge-base', '--is-ancestor', managed.baseCommit, head], {
-        cwd: realPath, timeoutMs: 5_000, maxBytes: 64 * 1024,
-      })
-      if (ancestry.code !== 0 || ancestry.timedOut) throw new Error('The managed branch no longer extends its authorized base')
+      await checkAncestry(realPath, managed.baseCommit, head, 'The managed branch no longer extends its authorized base')
     }
     identity.managed = {
       id: managed.id,
@@ -124,10 +127,8 @@ export async function assertNamedBotWorkspace(expected: NamedBotWorkspaceIdentit
     const current = actual.git?.detachedHead
     if (!current) throw new Error('The named Bot task workspace attached its saved detached checkout to a branch')
     if (current !== expected.git.detachedHead) {
-      const ancestry = await runProcess('git', ['merge-base', '--is-ancestor', expected.git.detachedHead, current], {
-        cwd: actual.realPath, timeoutMs: 5_000, maxBytes: 64 * 1024,
-      })
-      if (ancestry.code !== 0) throw new Error('The named Bot task detached HEAD no longer directly extends its saved commit')
+      await checkAncestry(actual.realPath, expected.git.detachedHead, current,
+        'The named Bot task detached HEAD no longer directly extends its saved commit')
     }
   } else if (expected.git?.branch !== actual.git?.branch) {
     throw new Error('The named Bot task workspace changed branches or detached from its saved branch')
