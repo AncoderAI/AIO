@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 
 import { createClaudeRunner } from '../../research/tauri-spike/cli-plugins/claude/coding'
 
@@ -60,6 +60,10 @@ it.skipIf(!installedClaude || !existsSync(installedClaude))('resumes AIO real Cl
     for (const event of events) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
     response.end()
   })
+  // The runner reads settings in the parent before spawning the CLI.
+  vi.stubEnv('CLAUDE_CONFIG_DIR', config)
+  const firstRunner = createClaudeRunner()
+  const secondRunner = createClaudeRunner()
   try {
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
@@ -78,25 +82,24 @@ it.skipIf(!installedClaude || !existsSync(installedClaude))('resumes AIO real Cl
       HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', ALL_PROXY: 'http://127.0.0.1:9',
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost',
     }
-    const firstRunner = createClaudeRunner()
     const first = await firstRunner.run({
       executable: installedClaude!, cwd, role: 'bot', prompt: 'Use the available fixture skill and remember CLAUDE_FIRST_MEMORY.',
       environment, signal: new AbortController().signal, onDelta: () => undefined,
     })
     await firstRunner.close()
     expect(first).toMatchObject({ text: 'CLAUDE_FIRST_COMPLETE' })
-    const secondRunner = createClaudeRunner()
     const second = await secondRunner.run({
       executable: installedClaude!, cwd, role: 'bot', nativeId: first.nativeId,
       prompt: 'Continue this session and recall the earlier memory.',
       environment, signal: new AbortController().signal, onDelta: () => undefined,
     })
-    await secondRunner.close()
     expect(second).toMatchObject({ nativeId: first.nativeId, text: 'CLAUDE_SECOND_RESUMED' })
     expect(bodies).toHaveLength(3)
     expect(JSON.stringify(bodies[1])).toContain(skillSentinel)
     expect(JSON.stringify(bodies[2])).toContain('CLAUDE_FIRST_MEMORY')
   } finally {
+    vi.unstubAllEnvs()
+    await Promise.all([firstRunner.close(), secondRunner.close()])
     server.closeAllConnections()
     await new Promise<void>(resolveClose => server.close(() => resolveClose()))
     if (dirname(root) === tempRoot && await realpath(root) === root) await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })

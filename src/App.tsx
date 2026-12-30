@@ -1,7 +1,8 @@
 import { predictionSession } from '@/lib/prediction'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createRef, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet } from 'lucide-react'
+import { prewarmMemory, ProjectMemoryDialog } from '@/components/ProjectMemoryDialog'
+import { BookOpen, ChartColumn, GitBranch, MonitorCloud, Network, PanelLeft, Settings, Trash2, Wallet, X } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
 import { SubscriptionPanel } from '@/components/SubscriptionPanel'
@@ -24,6 +25,8 @@ import { GatewayModelSelector } from '@/components/GatewayModelSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { LongRunPanel } from '@/components/LongRunPanel'
 import { NightTaskList } from '@/components/NightTaskList'
+import { WorkflowPanel } from '@/components/WorkflowPanel'
+import { ProjectTools } from '@/components/ProjectTools'
 import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest, TerminalTaskTarget } from '@/components/TerminalDrawer'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
@@ -57,6 +60,7 @@ import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
 import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type GatewayAgentId, type HeadlessProvider, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSession, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import type { WorkflowPage, WorkflowRun, WorkflowsApi } from '@/types/workflow'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -115,9 +119,10 @@ const HARNESS_PROVIDER_DOCS: Record<HarnessId, string> = {
   omp: 'https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md',
 }
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
-const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'usage', 'settings'])
+const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'usage', 'settings', 'memory'])
 const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   projects: 'nav.projects',
+  memory: 'nav.memory',
   activity: 'nav.activity',
   plugins: 'nav.capabilities',
   skills: 'nav.skills',
@@ -125,6 +130,16 @@ const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   gateway: 'gateway.title',
   usage: 'usage.title',
 }
+function shareHistoryCheck<T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>) {
+  const existing = cache.get(key)
+  if (existing) return existing
+  const pending = read().finally(() => {
+    if (cache.get(key) === pending) cache.delete(key)
+  })
+  cache.set(key, pending)
+  return pending
+}
+
 const LoadingPanel = ({ label }: { label: string }) => {
   const { t } = useI18n()
   const viewKey = LOADING_VIEW_LABEL_KEYS[label as WorkspaceView]
@@ -189,13 +204,17 @@ export default function App() {
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
-  const [pendingHistory, setPendingHistory] = useState<{ id: string; generation: number; preview?: HeadlessSession }>()
-  const historyOpenRequest = useRef<{ projectId: string; summary?: HeadlessSessionSummary } | undefined>(undefined)
+  const historyOpenRequest = useRef<{ projectId: string; generation: number; summary?: HeadlessSessionSummary } | undefined>(undefined)
+  const [pendingHistory, setPendingHistory] = useState<{ summary: HeadlessSessionSummary; generation: number; preview?: HeadlessSession }>()
+  const historyWorktrees = useRef(new Map<string, Promise<AgentWorktreeRecord[]>>())
+  const historyTrash = useRef(new Map<string, Promise<AgentWorktreeTrashEntry[]>>())
   const cancelHistoryOpen = useCallback((matches?: (projectId: string, summary?: HeadlessSessionSummary) => boolean) => {
     const target = historyOpenRequest.current
     if (matches && (!target || !matches(target.projectId, target.summary))) return
     historyOpenRequest.current = undefined
     setPendingHistory(undefined)
+    historyWorktrees.current.clear()
+    historyTrash.current.clear()
   }, [])
   const setView = useCallback((nextView: WorkspaceView) => {
     cancelHistoryOpen()
@@ -387,6 +406,12 @@ export default function App() {
     })
   }, [])
   const activeCwd = workspaceCwd(activeProject, activeSession)
+  const workflowProjectKey = activeProjectId && activeCwd ? `${activeProjectId}\0${activeCwd}` : ''
+  const workflowScope = useMemo(() => ({
+    key: workflowProjectKey,
+    pendingStart: createRef<Promise<WorkflowRun>>(),
+  }), [workflowProjectKey])
+  const projectToolsAvailable = view === 'session' && !!workflowProjectKey && !!(bridge?.projectTools || bridge?.workflows)
   const codingSelectorAvailable = typeof window !== 'undefined'
     && Boolean((window as typeof window & { __TAURI__?: unknown }).__TAURI__)
   const mentionableSessions = useMemo(() => sessions.filter((session) => !session.archived
@@ -504,6 +529,7 @@ export default function App() {
     reportError(t('transcript.filePreviewOutside'))
   }, [activeProject, bridge, reportError, showPreview, t])
   const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
+  const [projectToolsWidth, setProjectToolsWidth] = useState(320)
   const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
   const hideAutomaticSidebar = useCallback(() => {
     setSidebarVisibility((current) => current === 'automatic' ? 'hidden' : current)
@@ -764,6 +790,10 @@ export default function App() {
     setView('session')
     if (gitSnapshot.cwd === activeCwd) void refreshGit()
   }, [activeCwd, gitSnapshot.cwd, refreshGit, setView])
+  useLayoutEffect(() => {
+    const request = historyOpenRequest.current
+    if (request && request.generation !== workspace.workspaceGeneration) cancelHistoryOpen()
+  }, [workspace.workspaceGeneration, cancelHistoryOpen])
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
@@ -1260,9 +1290,11 @@ export default function App() {
   const [trashedWorktrees, setTrashedWorktrees] = useState<AgentWorktreeTrashEntry[]>([])
   const trashRequest = useRef(0)
   const refreshTrashedWorktrees = useStableCallback(() => {
+    const request = ++trashRequest.current
+    historyWorktrees.current.clear()
+    historyTrash.current.clear()
     const projects = bridge?.projects
     if (!projects?.listTrashedAgentWorktrees) return
-    const request = ++trashRequest.current
     void projects.listTrashedAgentWorktrees().then((entries) => {
       if (request === trashRequest.current) setTrashedWorktrees(entries)
     }).catch(reportError)
@@ -1275,11 +1307,17 @@ export default function App() {
   const shouldLoadSidebarProject = useStableCallback((id: string) => expandedHistoryProjects.has(id)
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeProjectBotOwnerId, setActiveProjectBotOwnerId] = useState<string>()
+  const [projectToolsScope, setProjectToolsScope] = useState<string>()
+  const switchingProject = !!pendingHistory && pendingHistory.summary.projectId !== activeProjectId
+  const projectToolsOpen = projectToolsAvailable && !switchingProject && !railPage && !gitGraphVisible && projectToolsScope === workflowProjectKey
+  useLayoutEffect(() => {
+    if (!projectToolsOpen) setProjectToolsScope(undefined)
+  }, [projectToolsOpen])
   const openProjectBot = useStableCallback(async (project: ProjectRecord) => {
     cancelHistoryOpen()
-    const request = { projectId: project.id }
-    historyOpenRequest.current = request
     const generation = workspace.workspaceRef.current.generation
+    const request = { projectId: project.id, generation }
+    historyOpenRequest.current = request
     try {
       const owner = project.inferred ? await grantProject(project) : project
       if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
@@ -1448,17 +1486,18 @@ export default function App() {
   const sidebarSessions = useMemo(() => [...new Map([
     ...Object.values(backgroundSidebarSessions).flat(), ...sessions,
   ].map((session) => [session.id, session])).values()], [backgroundSidebarSessions, sessions])
-  const pendingHistoryId = pendingHistory?.generation === workspace.workspaceGeneration ? pendingHistory.id : undefined
+  const currentHistory = pendingHistory?.generation === workspace.workspaceGeneration ? pendingHistory : undefined
+  const loadingHistory = currentHistory?.preview ? undefined : currentHistory?.summary
   const openHeadlessHistory = useStableCallback(async (summary: HeadlessSessionSummary) => {
     const project = projects.find(({ id }) => id === summary.projectId)
-    if (!project || !bridge?.headless?.readSession) return
+    if (!project || !bridge?.headless?.readSession) return cancelHistoryOpen()
     if (isProjectBot(summary, project.id)) {
       await openProjectBot(project)
       return
     }
-    const request = { projectId: project.id, summary }
-    historyOpenRequest.current = request
     const generation = workspace.workspaceRef.current.generation
+    const request = { projectId: project.id, generation, summary }
+    historyOpenRequest.current = request
     const isCurrent = () => historyOpenRequest.current === request && workspace.workspaceRef.current.generation === generation
     const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
     const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
@@ -1476,28 +1515,41 @@ export default function App() {
       }
       const loaded = headlessTabsRef.current?.loadedSession(summary, sourceCwd, { suspendWrites: summary.cwd !== project.primaryFolder })
       const preview = inCurrentProject && summary.cwd !== project.primaryFolder ? loaded : undefined
-      setPendingHistory({ id: summary.id, generation, preview })
-      const [restored, worktrees, knownTrash] = await Promise.all([
+      setPendingHistory({ summary, generation, preview })
+      expandHeadlessPane()
+      setGitGraphOpen(false)
+      setPageHistory((history) => history.length ? [] : history)
+      const checkWorktrees = () => shareHistoryCheck(historyWorktrees.current, project.primaryFolder,
+        () => bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? Promise.resolve([]))
+      const checkTrash = () => shareHistoryCheck(historyTrash.current, project.id,
+        () => bridge.projects.listTrashedAgentWorktrees?.() ?? Promise.resolve([]))
+      let revision = trashRequest.current
+      const [restored, worktrees, trash] = await Promise.all([
         loaded ?? bridge.headless.readSession(project.id, summary.id),
-        bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? [],
-        summary.cwd !== project.primaryFolder ? bridge.projects.listTrashedAgentWorktrees?.() ?? [] : undefined,
+        checkWorktrees(),
+        summary.cwd !== project.primaryFolder ? checkTrash() : [],
       ])
       if (!isCurrent()) return
       if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
-      const trash = knownTrash ?? (restored.cwd !== project.primaryFolder ? await bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [])
-      if (!isCurrent()) return
-      const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
+      let status = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
+      // A slow session read can outlive the ledger snapshot, even without a local trash event.
+      if (revision !== trashRequest.current || (!loaded && restored.cwd !== project.primaryFolder && !status.readOnly)) {
+        do {
+          revision = trashRequest.current
+          const [currentTrees, currentTrash] = await Promise.all([checkWorktrees(), checkTrash()])
+          if (!isCurrent()) return
+          status = headlessHistoryWorktree(project, restored.cwd, currentTrees, currentTrash, platform)
+        } while (revision !== trashRequest.current)
+      }
+      const { worktree, readOnly, recoverable } = status
       const unverified = restored.cwd !== project.primaryFolder
         && (!bridge.projects.listAgentWorktrees || !bridge.projects.listTrashedAgentWorktrees)
       if (loaded && headlessTabsRef.current?.loadedSession(summary, sourceCwd) !== loaded) return
       const isolatedSession = worktree && restored.projectId !== worktree.projectId ? { ...restored, projectId: worktree.projectId } : restored
-      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified)) return
+      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified, !unverified && recoverable)) return
       reveal()
-    } catch (error) {
-      if (isCurrent()) reportError(error)
-    } finally {
-      if (historyOpenRequest.current === request) cancelHistoryOpen()
-    }
+    } catch (error) { if (isCurrent()) reportError(error) }
+    finally { if (historyOpenRequest.current === request) cancelHistoryOpen() }
   })
   const worktreeProjectNames = useMemo(() => new Map([...projectLibrary, ...projects].map((project) => [project.id, project.name])), [projectLibrary, projects])
   const restoreWorktreeTab = useStableCallback(async (entry: AgentWorktreeTrashEntry) => {
@@ -1595,6 +1647,10 @@ export default function App() {
   const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
     if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))
   }} />
+    : view === 'memory' ? activeProject
+      ? <ProjectMemoryDialog key={activeProject.id} project={activeProject} />
+      : <div className="memory-page"><h1>{t('nav.memory')}</h1><p>{t('memory.choose')}</p>
+          <button className="button" type="button" onClick={() => setView('projects')}>{t('nav.projects')}</button></div>
     : view === 'activity' ? <ActivityPage />
     : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
     : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
@@ -1607,7 +1663,11 @@ export default function App() {
         setBrowserGeneration((value) => value + 1)
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
-  const filesDockMax = Math.max(FILES_DOCK_MIN, window.innerWidth - 44 - (sidebarVisible ? 280 : 0) - 80)
+  const availableWidth = window.innerWidth - 44 - (sidebarVisible ? 280 : 0)
+  const toolsMax = Math.max(260, Math.min(460, availableWidth - 380))
+  const toolsWidth = Math.min(projectToolsWidth, toolsMax)
+  const toolsDockWidth = projectToolsOpen && window.innerWidth > 760 ? toolsWidth : 0
+  const filesDockMax = Math.max(FILES_DOCK_MIN, availableWidth - toolsDockWidth - 80)
   const boundedFilesDockWidth = Math.min(filesDockMax, Math.max(FILES_DOCK_MIN, filesDockWidth))
   const filesTreeMax = Math.max(FILES_TREE_MIN, Math.min(520, window.innerWidth - 480, boundedFilesDockWidth - 108))
   const boundedFilesTreeWidth = Math.min(filesTreeMax, Math.max(FILES_TREE_MIN, filesTreeWidth))
@@ -1821,7 +1881,7 @@ export default function App() {
     </main>
   )
   const workbenchPage = <div className="workbench-page"><Suspense fallback={<LoadingPanel label={view} />}>{page}</Suspense></div>
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--files-pane-user-width': `${filesPaneWidth}px`, '--files-pane-min-width': `${filesPaneMin}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--project-tools-width': `${toolsDockWidth}px`, '--files-pane-user-width': `${filesPaneWidth}px`, '--files-pane-min-width': `${filesPaneMin}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
     onPointerDownCapture={(event) => {
       terminalOwnsKeyboard.current = terminalVisible && event.target instanceof Element && Boolean(event.target.closest('.terminal-surface:not([hidden])'))
     }}
@@ -1868,15 +1928,52 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
-      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => setRailPage(subscriptionsOpen ? null : 'subscriptions')}><Wallet size={17} /></IconButton>
-      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => setRailPage(worktreeTrashOpen ? null : 'trash')}><Trash2 size={17} /></IconButton> : null}
+      {projectToolsAvailable ? <IconButton
+        id="workbench-project-tools-button"
+        label={t('projectTools.toggle')}
+        disabled={switchingProject}
+        aria-expanded={projectToolsOpen}
+        aria-controls="workbench-project-tools"
+        className={projectToolsOpen ? 'is-active' : ''}
+        onClick={() => {
+          setGitGraphOpen(false)
+          setProjectToolsScope(projectToolsOpen ? undefined : workflowProjectKey)
+        }}
+      ><MonitorCloud size={17} /></IconButton> : null}
+      <IconButton id="workbench-memory-button" label={t('nav.memory')} className={activeRailView === 'memory' ? 'is-active' : ''} aria-current={activeRailView === 'memory' ? 'page' : undefined}
+        onPointerEnter={() => prewarmMemory(activeProjectId)} onFocus={() => prewarmMemory(activeProjectId)}
+        onClick={() => setView('memory')}><BookOpen size={17} /></IconButton>
+      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(subscriptionsOpen ? null : 'subscriptions') }}><Wallet size={17} /></IconButton>
+      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(worktreeTrashOpen ? null : 'trash') }}><Trash2 size={17} /></IconButton> : null}
       <IconButton id="workbench-usage-button" label={t('usage.title')} className={activeRailView === 'usage' ? 'is-active' : ''} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={activeRailView === 'gateway' ? 'is-active' : ''} aria-current={activeRailView === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={activeRailView === 'settings' ? 'is-active' : ''} aria-current={activeRailView === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
     <div className="workbench-content" inert={railPage !== null || undefined}>
-    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={pendingHistoryId ?? activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={pendingHistoryId ? undefined : activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={pendingHistoryId ? undefined : workspace.activeSessionId} activeView={pendingHistoryId ? 'session' : view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} pendingHeadlessSession={currentHistory?.summary} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
+    {projectToolsOpen && activeProjectId && activeCwd ? (
+      <section id="workbench-project-tools" key={workflowScope.key} className="project-tools-panel" aria-labelledby="workbench-project-tools-button">
+        <header>
+          <MonitorCloud size={16} />
+          <strong>{t('projectTools.title')}</strong>
+          <IconButton label={t('projectTools.close')} onClick={() => setProjectToolsScope(undefined)}><X size={16} /></IconButton>
+        </header>
+        <div className="project-tools-panel__scroll">
+          {bridge?.projectTools ? <ProjectTools api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} /> : null}
+          {bridge?.workflows ? <ProjectWorkflows
+            pendingStart={workflowScope.pendingStart}
+            workflows={bridge.workflows}
+            projectId={activeProjectId}
+            cwd={activeCwd}
+            reportError={reportError}
+            onRevealWorkspace={revealInFileManager}
+          /> : null}
+        </div>
+        <footer>{t('projectTools.resizeHint')}</footer>
+        <ResizeHandle orientation="vertical" inverted label={t('projectTools.resize')} value={toolsWidth} min={260} max={toolsMax} defaultValue={320} containerSelector=".app-shell" cssVariable="--project-tools-width" testId="project-tools-resize" onChange={setProjectToolsWidth} />
+      </section>
+    ) : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
       <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
     </aside> : null}
@@ -1926,9 +2023,16 @@ export default function App() {
                   canCancelSubmission={Boolean(bridge?.terminal.cancelTaskSubmission)}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
-                headless={<HeadlessWorkspaceTabs skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
+                headless={<>
+                  {loadingHistory && <div className="headless-history-loading" role="status">
+                    <strong>{loadingHistory.title}</strong>
+                    <span>{t('common.loading')}</span>
+                    <button type="button" onClick={() => cancelHistoryOpen()}>{t('common.cancel')}</button>
+                  </div>}
+                  <div className="headless-history-content" hidden={!!loadingHistory} inert={!!loadingHistory}>
+                  <HeadlessWorkspaceTabs skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
                   ref={headlessTabsRef}
-                  previewSession={pendingHistoryId ? pendingHistory?.preview : undefined}
+                  previewSession={currentHistory?.preview}
                   projects={projects}
                   cardsLayout={settingsState.settings.headlessWorkspaceCards}
                   onCardsLayoutChange={(headlessWorkspaceCards) => { void settingsState.updateSettings({ headlessWorkspaceCards }) }}
@@ -1950,31 +2054,36 @@ export default function App() {
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}
-                  legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
+                  legacyAgent={!workspace.activeSessionId}
+                  legacy={(visible, controls, codexModel, codexReasoningEffort, agent) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
                       skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
                       projectId={activeProject?.id}
                       cwd={activeCwd}
-                      choice={defaultWorkspaceCli ?? 'none'}
-                      model={defaultWorkspaceCli === 'codex' ? codexModel : configuredGatewayRoute(defaultWorkspaceCli)}
+                      {...agent}
+                      model={agent.choice === 'codex' ? codexModel : configuredGatewayRoute(agent.choice)}
                       codexReasoningEffort={codexReasoningEffort}
                       resolveModelRoute={resolveGatewayRoute}
                       showEmpty={false}
                       onMessageAccepted={settingsState.settings.headlessWorkspaceCards ? () => headlessTabsRef.current?.showConversation() : undefined}
                       botPicker={controls}
-                      available={!registry || ompReady}
                       visible={visible && !workspace.activeSessionId}
                       messageEnterAction={settingsState.settings.messageEnterAction}
                       onOpenFileLink={bridge ? openTranscriptFile : undefined}
                     />
                   </>}
                   messageEnterAction={settingsState.settings.messageEnterAction}
-                />}
+                  />
+                  </div>
+                </>}
                 terminalCollapsed={terminalPaneCollapsed}
                 headlessCollapsed={headlessPaneCollapsed}
                 onToggleTerminal={() => setDualWorkspaceLayout((layout) => layout === 'terminal-collapsed' ? 'split' : 'terminal-collapsed')}
-                onToggleHeadless={() => setDualWorkspaceLayout((layout) => layout === 'bot-collapsed' ? 'split' : 'bot-collapsed')}
+                onToggleHeadless={() => {
+                  if (!headlessPaneCollapsed) cancelHistoryOpen()
+                  setDualWorkspaceLayout(headlessPaneCollapsed ? 'split' : 'bot-collapsed')
+                }}
               />
             </div>
             {view !== 'session' ? workbenchPage : null}
@@ -2021,4 +2130,159 @@ export default function App() {
     {toast ? <div className="toast" role="status">{toast}<button type="button" aria-label={t('common.dismiss')} onClick={() => setToast(null)}>×</button></div> : null}
     {bridge ? <AgentBrowserLayer tabs={agentBrowser.tabs} visibleTabId={agentTabVisible ? activeAgentTabId : null} rect={agentTabVisible ? agentSlotRect : null} pointerEvent={agentBrowser.pointerEvent} onAttach={agentBrowser.attach} onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={() => hideInspectorOnExit()} /> : null}
   </div></I18nProvider>
+}
+
+function ProjectWorkflows({ workflows, projectId, cwd, pendingStart, reportError, onRevealWorkspace }: {
+  workflows: WorkflowsApi
+  pendingStart: { current: Promise<WorkflowRun> | null }
+  projectId: string
+  cwd: string
+  reportError(error: unknown): void
+  onRevealWorkspace(path: string): void
+}) {
+  const [page, setPage] = useState<WorkflowPage>({ runs: [], revision: '', issues: [] })
+  const [initialQuery, setInitialQuery] = useState<'loading' | 'failed' | 'ready'>('loading')
+  const [starting, setStarting] = useState(false)
+  const revision = useRef<string | undefined>(undefined)
+  const sequence = useRef(0)
+  const active = useRef(false)
+  const loadingHistory = useRef(false)
+
+  const applyRun = useCallback((run: WorkflowRun) => {
+    sequence.current += 1
+    setPage((previous) => ({ ...previous, runs: [run, ...previous.runs.filter((item) => item.id !== run.id)] }))
+  }, [])
+
+  // Keep the promise until a mounted panel in this workspace receives its result.
+  const observeStart = useCallback(async (request: Promise<WorkflowRun>) => {
+    setStarting(true)
+    const current = () => active.current && pendingStart.current === request
+    try {
+      const run = await request
+      if (current()) applyRun(run)
+    } catch (error) {
+      if (current()) reportError(error)
+    } finally {
+      if (current()) {
+        pendingStart.current = null
+        setStarting(false)
+      }
+    }
+  }, [applyRun, pendingStart, reportError])
+
+  useLayoutEffect(() => {
+    active.current = true
+    if (pendingStart.current) void observeStart(pendingStart.current)
+    return () => {
+      active.current = false
+      sequence.current += 1
+    }
+  }, [observeStart, pendingStart])
+
+  const refreshPage = useCallback(async (cursor?: string) => {
+    const request = ++sequence.current
+    const current = () => active.current && request === sequence.current
+    try {
+      if (!workflows.page) {
+        const runs = await workflows.list(projectId, cwd)
+        if (current()) {
+          setPage({ runs, revision: '', issues: [] })
+          setInitialQuery('ready')
+        }
+        return
+      }
+      const query = cursor ? { cursor } : revision.current === undefined ? {} : { revision: revision.current }
+      let result = await workflows.page(projectId, cwd, query)
+      if (!current() || result.unchanged) return
+      if (cursor && result.revision === revision.current) {
+        const { runs, nextCursor } = result
+        setPage((previous) => {
+          const seen = new Set(previous.runs.map((run) => run.id))
+          return { ...previous, nextCursor, runs: [...previous.runs, ...runs.filter((run) => !seen.has(run.id))] }
+        })
+        return
+      }
+      if (cursor) {
+        // A cursor from another revision cannot safely be appended.
+        result = await workflows.page(projectId, cwd, {})
+        if (!current() || result.unchanged) return
+      }
+      revision.current = result.revision
+      setPage(result)
+      setInitialQuery('ready')
+    } catch (error) {
+      if (current()) {
+        setInitialQuery((state) => state === 'ready' ? state : 'failed')
+        throw error
+      }
+    }
+  }, [cwd, projectId, workflows])
+
+  useEffect(() => {
+    let cancelled = false
+    let errorReported = false
+    let timer: number | undefined
+    const scheduleRefresh = () => {
+      if (!cancelled) timer = window.setTimeout(refresh, 2_000)
+    }
+    const refresh = () => {
+      if (loadingHistory.current) return scheduleRefresh()
+      void refreshPage()
+        .then(() => { errorReported = false })
+        .catch((error) => {
+          if (cancelled || errorReported) return
+          errorReported = true
+          reportError(error)
+        })
+        .finally(scheduleRefresh)
+    }
+    refresh()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [refreshPage, reportError])
+
+  async function perform<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await action()
+    } catch (error) {
+      if (active.current) reportError(error)
+      throw error
+    }
+  }
+
+  return (
+    <WorkflowPanel
+      initialQuery={initialQuery}
+      starting={starting}
+      runs={page.runs}
+      issues={page.issues}
+      onStart={async (input) => {
+        if (pendingStart.current) return
+        const request = Promise.resolve().then(() => workflows.start(projectId, cwd, input))
+        pendingStart.current = request
+        void observeStart(request)
+        await request
+      }}
+      onResume={async (id, input) => {
+        const run = await perform(() => workflows.resume(projectId, cwd, id, input))
+        if (active.current) applyRun(run)
+      }}
+      onRevealWorkspace={onRevealWorkspace}
+      onLoadMore={page.nextCursor ? async () => {
+        loadingHistory.current = true
+        try {
+          await perform(() => refreshPage(page.nextCursor))
+        } finally {
+          loadingHistory.current = false
+        }
+      } : undefined}
+      onResolveIssue={workflows.resolveIssue ? (id, action) => perform(async () => {
+        await workflows.resolveIssue?.(projectId, cwd, id, action)
+        if (active.current) await refreshPage()
+      }) : undefined}
+      onReport={workflows.report ? (attemptId) => perform(() => workflows.report!(projectId, cwd, attemptId)) : undefined}
+    />
+  )
 }

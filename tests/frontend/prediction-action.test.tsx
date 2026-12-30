@@ -115,6 +115,7 @@ it.each([
   setInputPredictionEnabled(true)
   await start(override)
   expect(host.querySelector('.prediction-ghost')).toBeNull()
+  expect(input.value).toBe('')
   await press()
   vi.useFakeTimers()
   type('draft')
@@ -140,8 +141,9 @@ it('ignores a late reply after a scope switch even when the old effort is restor
 it('invalidates the suggestion and draft job on effort changes', async () => {
   setInputPredictionEnabled(true)
   await start()
-  expect(host.querySelector('.prediction-ghost')).toBeTruthy()
+  expect(input.value).toBe('Review')
   await render('high')
+  expect(input.value).toBe('')
   expect(host.querySelector('.prediction-ghost')).toBeNull()
   vi.useFakeTimers()
   type('draft')

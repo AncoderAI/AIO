@@ -58,7 +58,7 @@ async function send() {
 const picker = () => container.querySelector<HTMLButtonElement>('[data-headless-tab] [data-testid="headless-new-bot"] button')!
 const saved = () => JSON.parse(localStorage.getItem(storageKey)!).scopes[id].tabs[0]
 
-it.each(['omp', 'claude'] as const)('restores %s history without inheriting a worktree or stale resume', async (pluginId) => {
+it.each(['omp', 'claude'] as const)('keeps the saved Agent when hydrating %s history without inheriting a worktree or stale resume', async (pluginId) => {
   const session: HeadlessSession = {
     id: 'history', pluginId, projectId: owner.id, role: 'bot', botConversationId: id,
     title: 'History', cwd: '/old', updatedAt: '2026-12-01T00:00:00Z', messages: [],
@@ -78,12 +78,13 @@ it.each(['omp', 'claude'] as const)('restores %s history without inheriting a wo
   await act(async () => tabs.current!.openProjectBot(owner.id, owner.primaryFolder))
   await send()
   expect(claim).not.toHaveBeenCalled()
-  expect(run.mock.calls[0][0]).toMatchObject({ pluginId, cwd: '/primary', projectId: owner.id })
+  expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'omp', cwd: '/primary', projectId: owner.id, prompt: 'hello' })
+  expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
   expect(run.mock.calls[0][0]).not.toHaveProperty('worktreeId')
   expect(run.mock.calls[0][0].resume).toBeUndefined()
 })
 
-it('clears the live token when a different provider restores an empty transcript', async () => {
+it('keeps the active Agent and its token when another Agent history is reopened', async () => {
   await renderTabs()
   const history: HeadlessSession = {
     id: 'first', pluginId: 'omp', projectId: owner.id, role: 'bot', botConversationId: id,
@@ -92,11 +93,12 @@ it('clears the live token when a different provider restores an empty transcript
   }
   await act(async () => tabs.current!.restoreSession(history, owner.primaryFolder))
   await act(async () => tabs.current!.restoreSession({
-    ...history, id: 'second', pluginId: 'claude', messages: [], resume: undefined,
+    ...history, id: 'second', pluginId: 'claude', messages: [{ role: 'user', text: 'Other task' }], resume: 'other',
   }, owner.primaryFolder))
   await send()
-  expect(run.mock.calls[0][0].pluginId).toBe('claude')
-  expect(run.mock.calls[0][0].resume).toBeUndefined()
+  expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'omp', resume: 'old', prompt: 'hello' })
+  expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
+  expect(container.textContent).not.toContain('Other task')
 })
 
 it('keeps the provider editable after rejection and locks it after acceptance', async () => {

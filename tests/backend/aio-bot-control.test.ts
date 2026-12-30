@@ -1,3 +1,6 @@
+import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
+import { projectContext } from '../../research/tauri-spike/project-bot/context'
+import type { BotRecoveryResult } from '../../src/types/api'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -25,9 +28,215 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('fails closed without the bundled context Skill', () => {
+    expect(() => projectContext({
+      enabled: true, strategy: 'recent', managerBudget: 100, botBudget: 0, turns: 0, totalTokens: 0, lastTokens: 0,
+    })).toThrow(/unavailable/)
+  })
+
+  it('checks latest accepted dependencies and control credentials before dispatch', async () => {
+    const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
+    const receipt: BotRecoveryResult = {
+      id: 'job:build', generation: 1, status: 'completed', task: 'build', agent: 'codex',
+      updatedAt: new Date().toISOString(), canContinue: false, accepted: true,
+    }
+    const rows: BotRecoveryResult[] = []
+    const projectReceipts = vi.fn(async () => rows)
+    const service = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(), sendProjectBot, projectReceipts,
+      projectControl: new ProjectBotControl(join(tmpdir(), 'aio-control-' + crypto.randomUUID())),
+    })
+    active.push(service)
+    const { env } = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const send = (prompt = 'test') => runBotCli([
+      'project-send', '--id', 'coding:original', '--depends-on', JSON.stringify([{ id: receipt.id, generation: 1 }]),
+      '--stdin', '--json',
+    ], env, Readable.from([prompt]))
+    await expect(send()).rejects.toThrow(/dependency/)
+    for (const change of [
+      { status: 'failed' as const }, { accepted: undefined }, { unconfirmed: true as const }, { generation: 2 },
+    ]) {
+      rows.splice(0, rows.length, { ...receipt, ...change })
+      await expect(send()).rejects.toThrow(/dependency/)
+    }
+    rows.unshift(receipt)
+    await expect(send()).rejects.toThrow(/dependency/)
+    rows.pop()
+    await expect(send('leak ' + env.AIO_BOT_CAPABILITY)).rejects.toThrow(/credential/)
+    expect(sendProjectBot).not.toHaveBeenCalled()
+    await send()
+    expect(projectReceipts).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'owner', cwd: '/owner' }))
+    expect(sendProjectBot).toHaveBeenCalledTimes(1)
+  })
+
+  it('scopes workflow HTTP routes and dispatches stages through headless capacity', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-control-'))
+    let notifyReleased!: () => void
+    const released = new Promise<void>(resolve => { notifyReleased = resolve })
+    const release = vi.fn(() => notifyReleased())
+    const acquireCapacity = vi.fn(async () => ({ requestId: 'workflow', release, runYielded: async <T>(task: () => Promise<T>) => task() }))
+    const runCodex = vi.fn(async () => 'AIO status: completed\nPlan verified')
+    const service = new BotControlService(undefined, {
+      directory: join(directory, 'queues'),
+      workflowDatabase: join(directory, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      createWorkspace: async () => ({ cwd: directory, projectId: 'workflow-worktree' }),
+      acquireCapacity,
+      runCodex,
+    })
+    active.push(service)
+    try {
+      service.initializeWorkflows()
+      const bot = await service.prepare(directory, 'owner-project')
+      const withoutProject = await service.prepare(directory)
+      expect((await request(withoutProject.env, '/v1/workflows')).status).toBe(400)
+      const start = await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Deliver stage recovery' }),
+      })
+      expect(start.status).toBe(201)
+      const started = await start.json() as { id: string }
+      // Start acknowledges admission. Wait for the runner before polling its persisted receipt.
+      await released
+      await vi.waitFor(async () => {
+        const listed = await (await request(bot.env, '/v1/workflows')).json() as { workflows: Array<Record<string, unknown>> }
+        expect(listed.workflows[0]).toMatchObject({ id: started.id, status: 'ready' })
+      })
+      expect(runCodex).toHaveBeenCalledWith(expect.objectContaining({
+        cwd: directory, projectId: 'workflow-worktree', environment: {},
+        prompt: expect.stringContaining('Execute only this workflow stage: plan'),
+      }))
+      expect(acquireCapacity).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: 'workflow-worktree', ownerProjectId: 'owner-project', signal: expect.any(AbortSignal),
+      }))
+      expect(release).toHaveBeenCalledOnce()
+    } finally {
+      await service.stop()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps uncertain workflow resolution on the desktop and scopes HTTP workflow authority', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-authority-'))
+    const runCodex = vi.fn()
+      .mockResolvedValueOnce('AIO status: failed\nCompile failed')
+      .mockResolvedValue('AIO status: completed\nCompile repaired')
+    const service = new BotControlService(undefined, {
+      directory: join(directory, 'queues'),
+      workflowDatabase: join(directory, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      createWorkspace: async () => ({ cwd: directory, projectId: 'workflow-worktree' }),
+      runCodex,
+    })
+    active.push(service)
+    try {
+      const bot = await service.prepare(directory, 'owner-project')
+      const other = await service.prepare(directory, 'other-project')
+      const inbox = await service.prepare(directory, 'owner-project', undefined, undefined, undefined, { inputsOnly: true })
+      const projectBot = await service.prepare(directory, 'owner-project', undefined, undefined, undefined, { projectBot: true })
+      expect((await request(inbox.env, '/v1/workflows')).status).toBe(403)
+      expect((await request(projectBot.env, '/v1/workflows')).status).toBe(403)
+
+      const start = await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Repair compilation' }),
+      })
+      expect(start.status).toBe(201)
+      const started = await start.json() as { id: string }
+      let failed!: { stages: Array<{ status: string; attemptId?: string }> }
+      await vi.waitFor(async () => {
+        const body = await (await request(bot.env, '/v1/workflows')).json() as { workflows: Array<typeof failed> }
+        failed = body.workflows[0]!
+        expect(failed.stages[0]).toMatchObject({ status: 'failed', attemptId: expect.any(String) })
+      })
+      const attemptId = failed.stages[0]!.attemptId!
+      expect((await request(bot.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'confirm', attemptId, summary: 'looks done' }),
+      })).status).toBe(403)
+      expect((await request(bot.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId, verified: true }),
+      })).status).toBe(403)
+      expect((await request(other.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId }),
+      })).status).not.toBe(200)
+      expect((await request(bot.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId }),
+      })).status).toBe(200)
+      await vi.waitFor(() => expect(runCodex).toHaveBeenCalledTimes(2))
+
+      runCodex.mockRejectedValueOnce(new Error('Connection dropped after dispatch'))
+      const uncertainStart = await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Do not blindly replay' }),
+      })
+      const uncertainId = ((await uncertainStart.json()) as { id: string }).id
+      let uncertainAttempt = ''
+      await vi.waitFor(async () => {
+        const body = await (await request(bot.env, '/v1/workflows')).json() as {
+          workflows: Array<{ id: string; stages: Array<{ status: string; attemptId?: string }> }>
+        }
+        const run = body.workflows.find((candidate) => candidate.id === uncertainId)
+        expect(run?.stages[0]).toMatchObject({ status: 'blocked', attemptId: expect.any(String) })
+        uncertainAttempt = run!.stages[0]!.attemptId!
+      })
+      expect((await request(bot.env, `/v1/workflows/${uncertainId}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId: uncertainAttempt }),
+      })).status).not.toBe(200)
+      expect((await request(bot.env, `/v1/workflows/${uncertainId}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'confirm', attemptId: uncertainAttempt, summary: 'checked' }),
+      })).status).toBe(403)
+      expect(runCodex).toHaveBeenCalledTimes(3)
+
+      await service.close(bot.id)
+      expect((await request(bot.env, '/v1/workflows')).status).toBe(401)
+    } finally {
+      await service.stop()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('rechecks workflow authorization after capacity admission', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-revoke-'))
+    const runCodex = vi.fn(async () => 'AIO status: completed\nUnexpected dispatch')
+    const workflowAuthorize = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error('Workspace authorization revoked'))
+    const service = new BotControlService(undefined, {
+      directory: join(directory, 'queues'),
+      workflowDatabase: join(directory, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      workflowAuthorize,
+      createWorkspace: async () => ({ cwd: directory, projectId: 'workflow-worktree' }),
+      acquireCapacity: async () => ({ requestId: 'workflow', release: vi.fn(), runYielded: async <T>(task: () => Promise<T>) => task() }),
+      runCodex,
+    })
+    active.push(service)
+    try {
+      const bot = await service.prepare(directory, 'owner-project')
+      expect((await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Do not dispatch after revocation' }),
+      })).status).toBe(201)
+      await vi.waitFor(() => expect(workflowAuthorize).toHaveBeenCalledTimes(2))
+      expect(runCodex).not.toHaveBeenCalled()
+    } finally {
+      await service.stop()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses project dispatch when the host has no control service', async () => {
+    const sendProjectBot = vi.fn()
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
+    active.push(service)
+    const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const reply = await request(project.env, '/v1/project-send', {
+      method: 'POST', body: JSON.stringify({ id: 'coding:original', prompt: 'continue' }),
+    })
+    expect(reply.status).toBe(403)
+    expect(sendProjectBot).not.toHaveBeenCalled()
+  })
+
   it('allows only the Project Bot to send a prompt, with scope supplied by the host', async () => {
     const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
-    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot,
+      projectControl: new ProjectBotControl(join(tmpdir(), 'aio-control-' + crypto.randomUUID())) })
     active.push(service)
     const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
     const ordinary = await service.prepare('/owner', 'owner')
@@ -49,6 +258,35 @@ describe('BotControlService', () => {
     expect((await post(project.env)).status).toBe(401)
   })
 
+  it('passes explicit attachment choices once and rejects invalid project-send input at both boundaries', async () => {
+    const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot,
+      projectControl: new ProjectBotControl(join(tmpdir(), 'aio-control-' + crypto.randomUUID())) })
+    active.push(service)
+    const { env } = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const id = 'coding:original'
+    const first = crypto.randomUUID().toUpperCase()
+    const args = ['project-send', '--id', id, '--stdin', '--json']
+    const send = (...flags: string[]) => runBotCli([...args, ...flags], env, Readable.from(['hello']))
+    for (const attachments of [null, first, {}, [1], [''], ['file.txt'], [' ' + first], [first, first], [first, first.toLowerCase()]]) {
+      await expect(send('--attachments', JSON.stringify(attachments))).rejects.toThrow(/attachments/)
+      expect((await request(env, '/v1/project-send', {
+        method: 'POST', body: JSON.stringify({ id, prompt: 'hello', attachments }),
+      })).status).toBe(400)
+    }
+    await expect(send('--attachments')).rejects.toThrow()
+    await expect(send('--attachments', '[')).rejects.toThrow()
+    await expect(send('--attachments', '[]', '--attachments', '[]')).rejects.toThrow(/Duplicate/)
+    expect(sendProjectBot).not.toHaveBeenCalled()
+    for (const ids of [[first, crypto.randomUUID()], []]) {
+      await send('--attachments', JSON.stringify(ids))
+      expect(sendProjectBot).toHaveBeenLastCalledWith(expect.anything(), id, 'hello', expect.any(AbortSignal), ids)
+    }
+    sendProjectBot.mockRejectedValueOnce(new Error('unconfirmed'))
+    await expect(send('--attachments', '[]')).rejects.toThrow()
+    expect(sendProjectBot).toHaveBeenCalledTimes(3)
+  })
+
   it('isolates Project Bot queries from ordinary and input-only tokens and revokes pending reads', async () => {
     let finish!: (value: string) => void
     const readProject = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
@@ -57,7 +295,12 @@ describe('BotControlService', () => {
     const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
     const ordinary = await service.prepare('/owner', 'owner')
     const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
-    for (const token of [ordinary, inbox]) expect((await request(token.env, '/v1/project-status')).status).toBe(403)
+    for (const token of [ordinary, inbox]) {
+      for (const path of ['project-status', 'project-overview', 'project-context']) expect((await request(token.env, '/v1/' + path)).status).toBe(403)
+      for (const path of ['project-control', 'project-accept']) {
+        expect((await request(token.env, '/v1/' + path, { method: 'POST', body: '{}' })).status).toBe(403)
+      }
+    }
     expect((await request(project.env, '/v1/tasks')).status).toBe(403)
     expect((await request(project.env, '/v1/project-status?projectId=other')).status).toBe(400)
     expect(readProject).not.toHaveBeenCalled()
@@ -170,6 +413,51 @@ describe('BotControlService', () => {
       await service.stop()
       try { await expect(readFile(discoveryFile)).rejects.toMatchObject({ code: 'ENOENT' }) }
       finally { await rm(dir, { recursive: true, force: true }) }
+    }
+  })
+
+  it('runs the workflow CLI lifecycle through a standard project pairing without remote confirmation authority', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-paired-workflow-'))
+    const discoveryFile = join(dir, '.aio', 'control-v1.json')
+    const runCodex = vi.fn()
+      .mockResolvedValueOnce('AIO status: failed\nCompilation failed')
+      .mockResolvedValue('AIO status: completed\nCompilation repaired')
+    const service = new BotControlService(undefined, {
+      directory: join(dir, 'queues'), discoveryFile,
+      workflowDatabase: join(dir, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      createWorkspace: async () => ({ cwd: dir, projectId: 'paired-worktree' }),
+      runCodex,
+    })
+    active.push(service)
+    try {
+      const { code } = await service.issuePairingCode(dir, 'paired-project')
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8')) as { url: string }
+      const pairing = await fetch(`${url}/v1/pair`, { method: 'POST', body: JSON.stringify({ code }) })
+      expect(pairing.status).toBe(200)
+      const { token } = await pairing.json() as { token: string }
+      const env = { AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token }
+
+      const started = JSON.parse(await runBotCli(['workflow-start', 'codex', 'Repair', 'compilation', '--json'], env)) as { id: string }
+      let attemptId = ''
+      await vi.waitFor(async () => {
+        const result = JSON.parse(await runBotCli(['workflow-list', '--json'], env)) as {
+          workflows: Array<{ id: string; stages: Array<{ status: string; attemptId?: string }> }>
+        }
+        const run = result.workflows.find((candidate) => candidate.id === started.id)
+        expect(run?.stages[0]).toMatchObject({ status: 'failed', attemptId: expect.any(String) })
+        attemptId = run!.stages[0]!.attemptId!
+      })
+
+      const resumed = JSON.parse(await runBotCli(['workflow-resume', started.id, 'retry', attemptId, '--json'], env)) as { id: string }
+      expect(resumed.id).toBe(started.id)
+      await vi.waitFor(() => expect(runCodex).toHaveBeenCalledTimes(2))
+      expect((await request(env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'confirm', attemptId, summary: 'remote approval' }),
+      })).status).toBe(403)
+    } finally {
+      await service.stop()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 
@@ -349,11 +637,20 @@ describe('BotControlService', () => {
     })
     active.push(service)
 
+    const project = await service.prepare('D:\\workspace', 'project', undefined, undefined, undefined, { projectBot: true })
+    const startRequest = {
+      method: 'POST', body: JSON.stringify({ task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test' }),
+    }
+    const continueRequest = { method: 'POST', body: JSON.stringify({ prompt: 'Add regression coverage' }) }
+    expect((await request(project.env, '/v1/tasks', startRequest)).status).toBe(403)
+    expect((await request(project.env, '/v1/tasks/settings-fix/input', continueRequest)).status).toBe(403)
+    expect(start).not.toHaveBeenCalled()
+    expect(continueTask).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+
     const first = await service.prepare('D:\\workspace', 'project', 'conversation-1')
     expect(first.env.AIO_BOT_CONVERSATION_ID).toBe('conversation-1')
-    expect((await request(first.env, '/v1/tasks', {
-      method: 'POST', body: JSON.stringify({ task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test' }),
-    })).status).toBe(202)
+    expect((await request(first.env, '/v1/tasks', startRequest)).status).toBe(202)
     expect(start.mock.calls[0][3]).not.toHaveProperty('admissionSignal')
     expect(start).toHaveBeenCalledWith('conversation-1', 'D:\\workspace', 'project', expect.objectContaining({
       task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test', environment: {},
@@ -364,6 +661,7 @@ describe('BotControlService', () => {
     const delegatedInput = start.mock.calls[0]![3]
     const delegatedEnvironment = delegatedInput.trustedEnvironment!
     await service.close(first.id)
+    await expect(runBotCli(['task-list', '--json'], first.env)).rejects.toThrow(/HTTP 401.*fresh authorized Bot turn/)
     expect((await request(delegatedEnvironment, '/v1/terminals')).status).toBe(403)
     expect((await request(delegatedEnvironment, '/v1/queues/nested')).status).toBe(403)
     expect((await request(delegatedEnvironment, '/v1/events')).status).toBe(403)
@@ -387,9 +685,9 @@ describe('BotControlService', () => {
     expect((await request(nestedInput.trustedEnvironment!, '/v1/tasks')).status).toBe(401)
 
     const nextTurn = await service.prepare('D:\\workspace', 'project', 'conversation-1')
-    expect((await request(nextTurn.env, '/v1/tasks/settings-fix/input', {
-      method: 'POST', body: JSON.stringify({ prompt: 'Add regression coverage' }),
-    })).status).toBe(202)
+    expect((await request(nextTurn.env, '/v1/tasks')).status).toBe(200)
+    expect((await request(first.env, '/v1/tasks')).status).toBe(401)
+    expect((await request(nextTurn.env, '/v1/tasks/settings-fix/input', continueRequest)).status).toBe(202)
     expect(continueTask).toHaveBeenCalledWith('conversation-1', 'settings-fix', 'Add regression coverage', expect.objectContaining({
       environment: {}, trustedEnvironment: expect.objectContaining({ AIO_BOT_PARENT_TASK: 'settings-fix' }),
       onSettled: expect.any(Function),

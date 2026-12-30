@@ -156,7 +156,7 @@ describe('agent RPC command frame bounds', () => {
         { type: 'follow_up', message },
         { type: 'set_heartbeat', schedule: '0 * * * *', prompt: message },
       ]) {
-        await expect(manager.command('runtime-auth-policy', command)).rejects.toThrow('Network MCP authentication is managed outside AncoderWork')
+        await expect(manager.command('runtime-auth-policy', command)).rejects.toThrow('Network MCP authentication is managed outside AIO')
       }
       expect(wireCommand).not.toHaveBeenCalled()
     } finally {
@@ -744,10 +744,12 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
   if (command.type === 'sleepy') {
-    setTimeout(() => send({ id: command.id, type: 'response', command: 'sleepy', success: true }), 300)
+    setTimeout(() => {
+      send({ id: command.id, type: 'response', command: 'sleepy', success: true })
+      send({ type: 'late_response_sent' })
+    }, 300)
   }
 })
-setInterval(() => {}, 1000)
 `)
     chmodSync(executable, 0o755)
     const events: Array<{ event: { type?: unknown } }> = []
@@ -755,7 +757,7 @@ setInterval(() => {}, 1000)
     try {
       const request = (runtime as unknown as { request(command: RpcObject, timeoutMs: number): Promise<RpcObject> }).request.bind(runtime)
       await expect(request({ type: 'sleepy' }, 100)).rejects.toThrow(/timed out after delivery.*do not retry automatically/)
-      await new Promise((resolveWait) => setTimeout(resolveWait, 400))
+      await waitUntil(() => events.some((envelope) => envelope.event.type === 'late_response_sent'))
       expect(events.some((envelope) => envelope.event.type === 'orphan_response')).toBe(false)
     } finally {
       await runtime.stop()

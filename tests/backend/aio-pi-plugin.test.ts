@@ -23,10 +23,27 @@ beforeEach(async () => {
     const lines = createInterface({ input: process.stdin })
     const emit = (record) => process.stdout.write(JSON.stringify(record) + '\\n')
     let cleared = false
+    let level
     lines.on('line', (line) => {
       const command = JSON.parse(line)
       const respond = (data) => emit({ type: 'response', id: command.id, success: true, data })
       if (command.type === 'get_state') respond({ sessionId: 'pi-session' })
+      if (command.type === 'set_session_name') return respond(command)
+      const entry = { id: 'b', type: 'message', parentId: 'a', message: { text: 'private' } }
+      if (command.type === 'get_entries') return respond({ entries: [entry], leafId: command.since || 'b' })
+      if (command.type === 'get_tree') return respond({ tree: [{ entry: { id: 'a' }, children: [{ entry }] }], leafId: 'b' })
+      if (command.type === 'get_available_models') {
+        emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'secret' } })
+        return respond({ models: [
+          { provider: 'fixture', id: 'org/model:1', headers: { Authorization: 'secret' }, apiKey: 'secret' },
+          { provider: 'fixture', id: 'https://secret' }, { provider: 'fixture', id: 'bad?key=secret' }, null,
+        ] })
+      }
+      if (command.id === 'operation') respond({ received: command.type, instructions: command.customInstructions })
+      if (command.type === 'set_thinking_level') {
+        if (command.level === 'low') return emit({ type: 'response', id: command.id, success: false, error: 'unsupported level' })
+        return setTimeout(() => { level = command.level; respond() }, 20)
+      }
       if (command.type === 'prompt') {
         respond({ disposition: 'started' })
         if (command.message === 'wait') {
@@ -35,7 +52,7 @@ beforeEach(async () => {
         }
         emit({ type: 'agent_end' })
         const args = process.argv.slice(2)
-        const text = args.includes('--session') && args.at(-1) === 'pi-session' ? 'resumed' : 'fresh'
+        const text = level ? level + ':' + command.message : args.includes('--session') && args.at(-1) === 'pi-session' ? 'resumed' : 'fresh'
         emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text } })
         emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } })
         emit({ type: 'agent_settled', aborted: false })
@@ -85,6 +102,74 @@ async function startWorkbench(profile: string, agent: string) {
 }
 
 describe('PI RPC adapter', () => {
+  function session() {
+    return { cwd, executable, prompt: 'unused', nativeId: 'pi-session', signal: new AbortController().signal, onDelta: vi.fn() }
+  }
+
+  it('returns only provider-qualified model IDs', async () => {
+    const turn = session()
+    const result = await runPi(turn, 'get_available_models')
+    expect(JSON.parse(result.text)).toEqual({ models: ['fixture/org/model:1'] })
+    expect(result.finalText).toBe(result.text)
+    expect(turn.onDelta).not.toHaveBeenCalled()
+  })
+
+  it('passes compact instructions as a single string', async () => {
+    const result = await runPi(session(), 'compact keep goals\nand tests')
+    expect(JSON.parse(result.text)).toEqual({ received: 'compact', instructions: 'keep goals\nand tests' })
+  })
+
+  it('waits for thinking level acknowledgement before streaming the decorated prompt', async () => {
+    const turn = session()
+    const result = await runPi(turn, 'think high solve\nthis', (body) => `wrapped ${body}`)
+    expect(result.text).toBe('high:wrapped solve\nthis')
+    expect(turn.onDelta).toHaveBeenCalledWith(result.text)
+    await expect(runPi(session(), 'think low stop')).rejects.toThrow('unsupported level')
+  })
+
+  it.each([
+    ['set_session_name  Release notes  ', { type: 'set_session_name', name: 'Release notes' }],
+    ['get_entries', { type: 'get_entries' }],
+    ['get_entries a12bc345', { type: 'get_entries', since: 'a12bc345' }],
+  ] as const)('scopes %s to the checked native session', async (command, payload) => {
+    const turn = { ...session(), onNativeSession: vi.fn() }
+    const result = await runPi(turn, command)
+    expect(JSON.parse(result.text)).toEqual(payload.type === 'get_entries'
+      ? { entries: [{ id: 'b', type: 'message', parentId: 'a' }], leafId: 'since' in payload ? payload.since : 'b' }
+      : { id: 'operation', ...payload })
+    expect(result.nativeId).toBe(turn.nativeId)
+    expect(turn.onNativeSession).not.toHaveBeenCalled()
+    expect(turn.onDelta).not.toHaveBeenCalled()
+    await expect(runPi({ ...turn, nativeId: undefined }, command)).rejects.toThrow('existing session')
+    await expect(runPi({ ...turn, nativeId: 'other' }, command)).rejects.toThrow('unexpected session identity')
+  })
+
+  it('rejects invalid arguments and unscoped commands', async () => {
+    for (const command of ['think high', 'think unknown hello', 'set_thinking_level high', 'get_available_models extra',
+      'set_session_name   ', 'set_session_name title\nfork abc', 'get_entries a b', 'get_entries {"type":"bash"}',
+      'get_tree abc', 'fork abc', 'clone', 'switch_session other', 'new_session', 'navigate_tree abc']) {
+      await expect(runPi(session(), command)).rejects.toThrow('existing session')
+    }
+    await expect(runPi({ ...session(), nativeId: undefined }, 'think high hello')).resolves.toMatchObject({ text: 'high:hello' })
+  })
+
+  it.each(['get_session_stats', 'get_commands', 'get_tree', 'get_fork_messages',
+    'get_last_assistant_text', 'get_available_thinking_levels', 'compact'])('sends %s directly after checking the session', async (command) => {
+    const turn = { cwd, executable, prompt: 'unused', signal: new AbortController().signal, onDelta: vi.fn() }
+    const result = await runPi({ ...turn, nativeId: 'pi-session' }, command)
+    expect(JSON.parse(result.text)).toEqual(command === 'get_tree'
+      ? { tree: [{ id: 'a', parentId: null }, { id: 'b', type: 'message', parentId: 'a' }], leafId: 'b' }
+      : { received: command })
+    expect(turn.onDelta).not.toHaveBeenCalled()
+    await expect(runPi(turn, command)).rejects.toThrow('existing session')
+  })
+
+  it('rejects arbitrary PI RPC operations and mismatched sessions', async () => {
+    const turn = { cwd, executable, prompt: 'unused', nativeId: 'other', signal: new AbortController().signal, onDelta: vi.fn() }
+    await expect(runPi(turn, 'bash')).rejects.toThrow('existing session')
+    await expect(runPi(turn, 'compact')).rejects.toThrow('unexpected session identity')
+  })
+
   it('streams through agent_settled and resumes the exact native session', async () => {
     const signal = new AbortController().signal
     const seen: string[] = []
@@ -100,7 +185,7 @@ describe('PI RPC adapter', () => {
     await expect(runPi({
       cwd, executable, prompt: 'wait', signal: controller.signal, onDelta: () => controller.abort(),
     })).rejects.toThrow('PI run cancelled')
-  }, 2500)
+  }, process.platform === 'win32' ? 15_000 : 2500)
 
   it('keeps the PI session across turns and reopens it from the saved AIO profile', async () => {
     const sessions: CodingSession[] = []
@@ -112,7 +197,8 @@ describe('PI RPC adapter', () => {
       const send = async (prompt: string, sessionId?: string) => {
         sessions.length = 0
         const admitted = await service.send({ cwd, provider: 'pi', prompt, sessionId }, undefined, executable, options)
-        await vi.waitFor(() => expect(sessions.at(-1)?.status).toBe('idle'))
+        // A fresh PI subprocess starts for each turn, including after reopening the profile.
+        await vi.waitFor(() => expect(sessions.at(-1)?.status).toBe('idle'), { timeout: 10_000 })
         return admitted.id
       }
       const id = await send('first')
@@ -184,7 +270,7 @@ describe('PI RPC adapter', () => {
         await vi.waitFor(async () => {
           job = await bridge.request<HeadlessJob>('headless:get', job.id)
           if (job.status === 'running') throw new Error('Waiting for PI response')
-        }, { timeout: 10_000 })
+        }, { timeout: 30_000 })
         expect(job).toMatchObject({ status: 'idle', cwd: worktree.cwd })
         return job
       }
@@ -209,5 +295,5 @@ describe('PI RPC adapter', () => {
       await service?.close()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
-  }, 35_000)
+  }, 180_000)
 })

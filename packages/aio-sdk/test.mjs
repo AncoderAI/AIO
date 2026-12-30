@@ -182,13 +182,14 @@ test('desktop pairing, scoped commands, Bot isolation and remote revocation', as
   await invoke(['task', 'start', '--json-stdin'], JSON.stringify({ ...input, timeoutMs: 42 }))
   assert.deepEqual(calls.at(-2).body, input)
   assert.equal(calls.at(-1).url, '/v1/tasks/review?generation=7&waitMs=42')
-  await invoke(['task', 'continue', 'review', '--stdin'], '{"raw":true}\n')
-  assert.deepEqual(calls.at(-2).body, { prompt: '{"raw":true}\n' })
+  await invoke(['task', 'continue', 'review', '--stdin', '--request-id', 'review-2'], '{"raw":true}\n')
+  assert.deepEqual(calls.at(-2).body, { prompt: '{"raw":true}\n', requestId: 'review-2' })
   assert.equal(calls.at(-2).url, '/v1/tasks/review/input')
   await invoke(['task-start', 'review', 'pi', 'one', 'two', '--model', 'demo'])
   assert.equal(calls.at(-2).body.prompt, 'one two')
   await invoke(['task-continue', 'review', 'three', 'four'])
-  assert.deepEqual(calls.at(-2).body, { prompt: 'three four' })
+  assert.equal(calls.at(-2).body.prompt, 'three four')
+  assert.match(calls.at(-2).body.requestId, /^[a-f0-9-]{36}$/)
   await invoke(['task', 'wait', 'review'])
   assert.equal(calls.at(-2).url, '/v1/tasks/review')
   assert.equal(calls.at(-1).url, '/v1/tasks/review?generation=7&waitMs=0')
@@ -216,6 +217,30 @@ test('desktop pairing, scoped commands, Bot isolation and remote revocation', as
   assert.ok(calls.slice(1).every(({ auth }) => auth === 'Bearer private-token'))
   await assert.rejects(stat(credentials), { code: 'ENOENT' })
   assert.equal((await invoke(['status'])).connected, false)
+})
+
+test('retry a lost continuation receipt only with the same ID on a supporting desktop', async (t) => {
+  const { invoke } = await desktop(t)
+  const submissions = []
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      res.setHeader('AIO-Continuation-Idempotency', '1')
+      return res.end(JSON.stringify({ task: 'x', generation: 2, status: 'idle' }))
+    }
+    let body = ''
+    for await (const chunk of req) body += chunk
+    submissions.push(JSON.parse(body))
+    if (submissions.length === 1) return req.socket.destroy()
+    res.end(JSON.stringify({ task: 'x', generation: 2, status: 'idle', replayed: true }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const bot = { AIO_BOT_API_URL: 'http://127.0.0.1:' + server.address().port, AIO_BOT_CAPABILITY: 'test' }
+  const result = await invoke(['task-continue', 'x', 'check'], undefined, bot)
+  assert.equal(result.generation, 2)
+  assert.equal(submissions.length, 2)
+  assert.match(submissions[0].requestId, /^[a-f0-9-]{36}$/)
+  assert.deepEqual(submissions[1], submissions[0])
 })
 
 test('reject unsafe endpoints, redirects and stale generations without replay or fallback', async (t) => {
@@ -255,7 +280,7 @@ test('reject unsafe endpoints, redirects and stale generations without replay or
     invoke(['task-start', 'x', 'pi', 'prompt', '--timeout-ms', '86400001'], undefined, bot),
     /timeout/,
   )
-  assert.equal(requests, 5)
+  assert.equal(requests, 6) // One capability probe, no second POST to an older desktop.
 })
 
 test('SDK and aio use direct Bot HTTP with bundled fallback for plans', async (t) => {
@@ -272,7 +297,10 @@ test('SDK and aio use direct Bot HTTP with bundled fallback for plans', async (t
     })
     res.setHeader('Content-Type', 'application/json')
     if (req.url === '/v1/agents') return res.end('{"agents":[]}')
-    if (req.url === '/v1/task-plans') return res.end('{"id":"p1","status":"started","tasks":[]}')
+    if (req.url === '/v1/task-plans')
+      return res.end(JSON.stringify({ id: 'p1', status: 'started', tasks: [task] }))
+    if (req.url === '/v1/tasks/example?generation=1&waitMs=0')
+      return res.end(JSON.stringify({ ...task, inputPending: true }))
     if (req.url.startsWith('/v1/tasks')) return res.end(JSON.stringify(task))
     res.writeHead(403)
     res.end('{"error":"denied"}')
@@ -310,12 +338,25 @@ test('SDK and aio use direct Bot HTTP with bundled fallback for plans', async (t
   assert.deepEqual(calls.at(-2).body, input)
   assert.equal(calls.at(-1).url, '/v1/tasks/example?generation=1&waitMs=50')
   await client.continueTask({ task: 'example', prompt, timeoutMs: 50 })
-  assert.deepEqual(calls.at(-2).body, { prompt })
+  assert.equal(calls.at(-2).body.prompt, prompt)
+  assert.match(calls.at(-2).body.requestId, /^[a-f0-9-]{36}$/)
   assert.equal(calls.at(-2).url, '/v1/tasks/example/input')
   assert.equal((await client.waitTask('example', 50)).timedOut, true)
   const tasks = [{ ...input, reason: 'test' }]
-  await client.planTasks(tasks)
+  const plan = await client.planTasks(tasks)
   assert.deepEqual(calls.at(-1).body, { tasks })
+  const team = {
+    ...plan,
+    dispatchStatus: 'started',
+    status: 'running',
+    tasks: [{ ...task, inputPending: true }],
+    inputPending: true,
+  }
+  assert.deepEqual(await client.runTeam(tasks), team)
+  assert.deepEqual(calls.at(-2).body, { tasks })
+  const command = run(process.execPath, [cli, 'task-team', '--stdin', '--json'])
+  command.child.stdin.end(JSON.stringify({ tasks }))
+  assert.deepEqual(JSON.parse((await command).stdout), team)
   await assert.rejects(client.listModels('codex'), /denied/)
   assert.ok(calls.every((call) => call.auth === 'Bearer test-only'))
 })

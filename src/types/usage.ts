@@ -12,6 +12,7 @@ export interface UsageMeasurement extends Omit<UsageTokens, 'totalTokens'> {
   costUsd?: number | null
 }
 export interface UsageQuery {
+  snapshot?: string
   refresh?: boolean
   range?: '24h' | '7d' | '30d' | 'all'
   app?: UsageApp
@@ -51,6 +52,13 @@ export interface UsageSummary extends UsageTokens {
 }
 
 export interface UsageResult {
+  snapshot?: string
+  project?: {
+    coverage: string
+    partialRequests: number
+    tasks: Record<string, UsageSummary>
+    agents: Record<string, UsageSummary>
+  }
   /** End of the statistics window, in Unix milliseconds. */
   asOf?: number
   options: { apps: UsageApp[]; providers: string[]; models: string[] }

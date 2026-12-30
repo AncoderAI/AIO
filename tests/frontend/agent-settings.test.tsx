@@ -48,7 +48,7 @@ describe.each([false, true])('Runtime predictions with showOmpSettings=%s', (sho
       const toggle = row?.querySelector<HTMLInputElement>('input[type="checkbox"]')
       if (!toggle) throw new Error(`Missing prediction toggle for ${locale}`)
       expect(toggle.checked).toBe(true)
-      for (const text of ['token', 'Tab', 'Esc']) expect(row?.textContent).toContain(text)
+      for (const text of ['token', 'Esc', locale === 'en' ? 'editable' : '可直接编辑']) expect(row?.textContent).toContain(text)
       const inputRow = findRow(inputLabel)
       const inputToggle = inputRow?.querySelector<HTMLInputElement>('input[type="checkbox"]')
       if (!inputToggle) throw new Error(`Missing input prediction toggle for ${locale}`)

@@ -1,17 +1,20 @@
-import { ArrowLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowLeft, ArrowRightLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { PROVIDER_NAMES } from '@/lib/headless-provider-names'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { errorMessage, isWorktreeBaseUnavailable } from '@/lib/errors'
+import { agentHandoffRequest, botHandoffRequest } from '@/lib/bot-handoff'
 import { useI18n } from '@/lib/i18n'
 import { isProjectBot, projectBotConversationId } from '@/lib/project-bot'
 import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
-import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, SkillRecord, TerminalAgent, TranscriptMessage } from '@/types/api'
+import { isHeadlessProvider } from '@/types/api'
+import type { AgentWorktreeRecord, AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, SkillRecord, TerminalAgent, TranscriptMessage } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 function latestExchange(messages?: readonly ({ role: string; text: string } | TranscriptMessage)[]) {
@@ -22,6 +25,7 @@ function latestExchange(messages?: readonly ({ role: string; text: string } | Tr
   const texts = messages.slice(start)
     .filter((message) => ['user', 'assistant', 'agent'].includes(message.role))
     .map((message) => ('text' in message ? message.text : message.parts.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')).trim())
+  texts[0] = agentHandoffRequest(texts[0]) ?? botHandoffRequest(texts[0]) ?? texts[0]
   return { input: texts[0], preview: texts.filter(Boolean).join('\n\n') }
 }
 
@@ -32,6 +36,7 @@ interface HeadlessWorkspaceTab {
   ownerProjectId: string
   sourceCwd: string
   sourceBranch?: string
+  createdFrom?: string
   provider: HeadlessProvider
   companionProvider?: HeadlessProvider
   role?: 'bot'
@@ -46,11 +51,16 @@ interface HeadlessWorkspaceTab {
   readOnly?: boolean
   archiveOnly?: boolean
   needsValidation?: boolean
+  // Keep the same workspace mounted across recovery so its draft and paged history survive.
+  recoverySessionId?: string
   lastUserInput?: string
   resume?: string
+  detachedHistory?: boolean
   handoffPendingResume?: boolean
   branch?: string
   preparing?: boolean
+  // Keep the ability to request isolation across restarts until the tab has a grant.
+  lazyWorktree?: boolean
   preparationError?: string
   worktreeId?: string
   hydrationError?: string
@@ -64,6 +74,8 @@ interface TabScope {
   tabs: HeadlessWorkspaceTab[]
   activeId: string
   detailActive?: boolean
+  ordinaryProvider?: HeadlessProvider
+  ordinaryResume?: string
   codexModel?: string
   codexReasoningEffort?: string
 }
@@ -72,10 +84,6 @@ const TABS_STORAGE_KEY = 'aio.headless-workspace-tabs.v1'
 
 function storedText(value: unknown, max = 4096): string | undefined {
   return typeof value === 'string' && value.length > 0 && value.length <= max ? value : undefined
-}
-
-function isHeadlessProvider(value: unknown): value is HeadlessProvider {
-  return value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi' || value === 'grok-build'
 }
 
 function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab | undefined {
@@ -104,9 +112,11 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
     ...(storedText(tab.codexReasoningEffort, 64) ? { codexReasoningEffort: storedText(tab.codexReasoningEffort, 64) } : {}),
     ...(storedText(tab.grokBuildModel, 256) ? { grokBuildModel: storedText(tab.grokBuildModel, 256) } : {}),
     ...(tab.handoffPendingResume !== true && (!projectBot || tab.submitted === true) && storedText(tab.resume) ? { resume: storedText(tab.resume) } : {}),
+    ...(tab.detachedHistory === true ? { detachedHistory: true } : {}),
     ...(role === 'bot' && tab.handoffPendingResume === true ? { handoffPendingResume: true } : {}),
     ...(!projectBot && storedText(tab.branch, 255) ? { branch: storedText(tab.branch, 255) } : {}),
     ...(!projectBot && storedText(tab.worktreeId, 256) ? { worktreeId: storedText(tab.worktreeId, 256) } : {}),
+    ...(!projectBot && role === 'bot' && tab.lazyWorktree === true && !tab.worktreeId ? { lazyWorktree: true } : {}),
     ...(!projectBot && tab.needsValidation === true ? { needsValidation: true } : {}),
     ...(typeof tab.submitted === 'boolean' ? { submitted: tab.submitted } : {}),
     ...(tab.closed === true && projectBot ? { closed: true } : {}),
@@ -129,25 +139,31 @@ function matchesWorktree(tab: HeadlessWorkspaceTab, target: { projectId: string;
 }
 
 function historyId(tab: HeadlessWorkspaceTab): string | undefined {
-  return tab.initialSession?.id ?? (tab.id.startsWith('history-') ? tab.id.slice('history-'.length) : undefined)
+  return tab.initialSession?.id ?? (!tab.detachedHistory && tab.id.startsWith('history-') ? tab.id.slice('history-'.length) : undefined)
+}
+
+function matchesHistoryScope(item: HeadlessSessionSummary, tab: HeadlessWorkspaceTab) {
+  return item.projectId === tab.ownerProjectId && item.cwd === tab.cwd && item.role === tab.role
+    && (!tab.botConversationId || !item.botConversationId || item.botConversationId === tab.botConversationId)
 }
 
 function findHistorySession(summaries: HeadlessSessionSummary[], tab: HeadlessWorkspaceTab): HeadlessSessionSummary | undefined {
   if (isProjectBot(tab, tab.ownerProjectId)) {
     return summaries.reduce<HeadlessSessionSummary | undefined>((latest, item) =>
       item.projectId === tab.ownerProjectId && isProjectBot(item, tab.ownerProjectId)
+        && (!tab.submitted || tab.handoffPendingResume || item.pluginId === tab.provider)
         && (!latest || item.updatedAt > latest.updatedAt) ? item : latest, undefined)
   }
   if (tab.role === 'bot' && tab.handoffPendingResume) {
-    return summaries.find((item) => item.role === 'bot' && item.cwd === tab.cwd
+    return summaries.find((item) => matchesHistoryScope(item, tab)
       && tab.botConversationId && item.botConversationId === tab.botConversationId)
   }
   // Interrupted first turns may have persisted output before the provider assigned a resume token.
   const id = historyId(tab)
-  const matchingSession = summaries.find((item) => item.pluginId === tab.provider && item.role === tab.role
+  const matchingSession = summaries.find((item) => item.pluginId === tab.provider && matchesHistoryScope(item, tab)
     && (id ? item.id === id : Boolean(tab.resume) && item.resume === tab.resume))
   if (matchingSession || tab.role !== 'bot' || tab.resume || !tab.botConversationId) return matchingSession
-  const conversation = summaries.filter((item) => item.role === 'bot' && item.botConversationId === tab.botConversationId)
+  const conversation = summaries.filter((item) => matchesHistoryScope(item, tab) && item.botConversationId === tab.botConversationId)
   return conversation.find((item) => item.pluginId === tab.provider) ?? conversation[0]
 }
 
@@ -158,7 +174,8 @@ function snapshotTab(tab: HeadlessWorkspaceTab) {
     companionProvider: tab.companionProvider, role: tab.role, botConversationId: tab.botConversationId,
     ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
     grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
-    handoffPendingResume: tab.handoffPendingResume,
+    detachedHistory: tab.detachedHistory, handoffPendingResume: tab.handoffPendingResume,
+    lazyWorktree: tab.lazyWorktree,
     needsValidation: tab.needsValidation, worktreeId: tab.worktreeId, submitted: tab.submitted, lastActivityAt: tabActivityTime(tab),
   }
 }
@@ -189,13 +206,16 @@ function loadScopes(): Record<string, TabScope> {
           seen.add(tab.id)
           return true
         })
-      if (!tabs.length) continue
+      const ordinaryProvider = !botScope && isHeadlessProvider(entry.ordinaryProvider) ? entry.ordinaryProvider : undefined
+      if (!tabs.length && !ordinaryProvider) continue
       const activeId = storedText(entry.activeId, 256)
       const codexModel = storedText(entry.codexModel, 256)
       const codexReasoningEffort = storedText(entry.codexReasoningEffort, 64)
       scopes[key] = {
         tabs,
-        activeId: activeId && (activeId === LEGACY_ID || tabs.some((tab) => tab.id === activeId)) ? activeId : tabs[0].id,
+        activeId: activeId && (activeId === LEGACY_ID || tabs.some((tab) => tab.id === activeId)) ? activeId : tabs[0]?.id ?? LEGACY_ID,
+        ordinaryProvider,
+        ordinaryResume: ordinaryProvider ? storedText(entry.ordinaryResume) : undefined,
         ...(entry.detailActive === true ? { detailActive: true } : {}),
         ...(codexModel ? { codexModel } : {}),
         ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
@@ -213,8 +233,10 @@ function persistScopes(scopes: Record<string, TabScope>): void {
       // A tab that is still creating its worktree cannot be restored safely:
       // reopening it would create a second worktree.
       const tabs = scope.tabs.filter((tab) => !tab.preparing && !tab.preparationError && !tab.readOnly)
-      if (!tabs.length) return []
+      if (!tabs.length && !scope.ordinaryProvider) return []
       return [[key, {
+        ordinaryProvider: scope.ordinaryProvider,
+        ordinaryResume: scope.ordinaryResume,
         activeId: scope.tabs.some((tab) => tab.id === scope.activeId && tab.readOnly) ? tabs[0].id : scope.activeId,
         ...(scope.detailActive ? { detailActive: true } : {}),
         tabs: tabs.map((tab) => ({ ...snapshotTab(tab), ...(tab.closed ? { closed: true } : {}) })),
@@ -238,10 +260,15 @@ interface TabPreparation {
   scope: string
   root: string
   provider: HeadlessProvider
-  role?: 'bot'
   generation: number
-  target?: { id: string; projectId: string; cwd: string; branch: string }
+  target?: { id: string; projectId: string; cwd: string; branch: string; createdFrom?: string }
   pending?: Promise<void>
+}
+
+function canRequestWorktree(tab: HeadlessWorkspaceTab) {
+  return tab.lazyWorktree && tab.role === 'bot' && !isProjectBot(tab, tab.ownerProjectId)
+    && !tab.readOnly && !tab.needsValidation && !tab.closed && !tab.worktreeId
+    && tab.projectId === tab.ownerProjectId && tab.cwd === tab.sourceCwd
 }
 
 export interface HeadlessWorkspaceTabsHandle {
@@ -251,111 +278,13 @@ export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   openProjectBot(ownerProjectId: string, primaryFolder: string): void
   showConversation(projectId?: string, cwd?: string): void
-  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean): boolean
+  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean, recoverable?: boolean): boolean
   restoreWorktreeTab(tab: AgentWorktreeTrashTab, projectCwd: string): void
 }
 
 const LEGACY_ID = 'conversation'
 const LAYOUT_SWITCH_STARTUP_MS = 30_000
-const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
-const BOT_HANDOFF_PROVIDERS: HeadlessProvider[] = ['claude', 'omp', 'pi', 'codex', 'grok-build']
-const AUTO_TARGETS = BOT_HANDOFF_PROVIDERS.filter((id) => id !== 'codex' && id !== 'grok-build')
-const AUTO_TARGETS_KEY = 'aio.bot.auto-handoff.v1'
-
-function loadAutoTargets() {
-  const projects = new Map<string, HeadlessProvider[]>()
-  try {
-    const stored = JSON.parse(window.localStorage.getItem(AUTO_TARGETS_KEY) ?? '{}')
-    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
-      for (const [id, targets] of Object.entries(stored)) {
-        if (Array.isArray(targets)) projects.set(id, AUTO_TARGETS.filter((target) => targets.includes(target)))
-      }
-    }
-  } catch {
-    // Missing or unreadable preferences grant no permissions.
-  }
-  return projects
-}
-
-function AutoHandoffSettings({ chinese, allowed, ready, onChange }: {
-  chinese: boolean
-  allowed: HeadlessProvider[]
-  ready: HeadlessProvider[]
-  onChange: (targets: HeadlessProvider[]) => void
-}) {
-  const id = useId()
-  const title = chinese ? '自动交接' : 'Auto handoff'
-  return <>
-    <button type="button" className="button button--compact" popoverTarget={id}>
-      {title} · {allowed.length || (chinese ? '关' : 'Off')}
-    </button>
-    <div id={id} popover="auto" className="headless-auto-handoff" aria-label={title} role="group">
-      <strong>{chinese ? '本项目的自动交接目标' : 'Auto handoff targets for this project'}</strong>
-      <p>{chinese
-        ? 'Codex 额度不足时，会将对话历史和当前附件发送给下方首个已勾选且就绪的 CLI。取消勾选即可撤销授权。手动交接不受影响。'
-        : 'When Codex quota runs low, conversation history and current attachments go to the first checked CLI that is ready. Uncheck to revoke access. Manual handoffs are unaffected.'}</p>
-      {AUTO_TARGETS.map((target) => <label key={target}>
-        <input type="checkbox" value={target} checked={allowed.includes(target)}
-          onChange={(event) => onChange(event.target.checked ? [...allowed, target] : allowed.filter((id) => id !== target))} />
-        {PROVIDER_NAMES[target]}
-        {!ready.includes(target) && <small>{chinese ? '未就绪' : 'Not ready'}</small>}
-      </label>)}
-      <button type="button" className="button button--compact" popoverTarget={id} popoverTargetAction="hide">
-        {chinese ? '完成' : 'Done'}
-      </button>
-    </div>
-  </>
-}
-const CODEX_USAGE_REFRESH_MS = 60_000
-
-function useCodexQuotaLow(enabled: boolean): boolean {
-  const [low, setLow] = useState(false)
-
-  useEffect(() => {
-    const subscriptions = window.prime?.subscriptions
-    if (!enabled || !subscriptions) {
-      setLow(false)
-      return
-    }
-    let disposed = false
-    let refreshTimer: number | undefined
-    let expiryTimer: number | undefined
-    const refresh = async () => {
-      const usage = await subscriptions.list().catch(() => [])
-      if (disposed) return
-      const now = Date.now()
-      // Account indices are display positions. We cannot identify the CLI's active account.
-      const accounts = usage.filter(({ provider }) => provider.toLowerCase() === 'codex')
-      let lowUntil = accounts.length ? Infinity : now
-      for (const { limits } of accounts) {
-        let accountLowUntil = now
-        for (const { remainingPercent, resetsAt } of limits) {
-          if (remainingPercent !== undefined && Number.isFinite(remainingPercent)
-            && remainingPercent >= 0 && remainingPercent <= 5
-            && resetsAt !== undefined && Number.isFinite(resetsAt)) {
-            accountLowUntil = Math.max(accountLowUntil, resetsAt)
-          }
-        }
-        lowUntil = Math.min(lowUntil, accountLowUntil)
-      }
-      const remaining = lowUntil - now
-      window.clearTimeout(expiryTimer)
-      setLow(remaining > 0)
-      if (remaining > 0 && remaining <= 2_147_483_647) {
-        expiryTimer = window.setTimeout(() => setLow(false), remaining)
-      }
-      refreshTimer = window.setTimeout(refresh, CODEX_USAGE_REFRESH_MS)
-    }
-    void refresh()
-    return () => {
-      disposed = true
-      window.clearTimeout(refreshTimer)
-      window.clearTimeout(expiryTimer)
-    }
-  }, [enabled])
-
-  return enabled && low
-}
+const HANDOFF_PROVIDERS: HeadlessProvider[] = ['claude', 'omp', 'pi', 'codex', 'grok-build']
 const EFFORT_LABELS: Record<string, [string, string]> = {
   none: ['关闭', 'None'], minimal: ['极低', 'Minimal'], low: ['低', 'Low'], medium: ['中', 'Medium'],
   high: ['高', 'High'], xhigh: ['超高', 'Extra high'], max: ['最高', 'Max'], ultra: ['极限', 'Ultra'],
@@ -380,7 +309,16 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   skills?: SkillRecord[]
   onEnableSkill?(path: string): Promise<string | undefined>
   cliPlugins?: CodingCliPluginStatus[]
-  legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
+  legacyAgent?: boolean
+  legacy(visible: boolean, controls: ReactNode, codexModel: string | undefined, codexReasoningEffort: string | undefined, agent: {
+    ref: (value: HeadlessBotWorkspaceHandle | null) => void
+    choice: HeadlessProvider | 'none'
+    initialResume?: string
+    onResumeChange(resume: string): void
+    available: boolean
+    handoffProviders: HeadlessProvider[]
+    onBotHandoff(target: HeadlessProvider): void
+  }): ReactNode
   legacyTitle?: string
   legacyUpdatedAt?: string
   legacyMessages?: TranscriptMessage[]
@@ -396,26 +334,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onTrashChange?(): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ previewSession, projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ previewSession, projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyAgent, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
-  const [autoTargets, setAutoTargets] = useState(loadAutoTargets)
-  const changeAutoTargets = (owner: string, targets: HeadlessProvider[]) => {
-    const next = new Map(autoTargets)
-    if (targets.length) next.set(owner, targets)
-    else next.delete(owner)
-    try {
-      window.localStorage.setItem(AUTO_TARGETS_KEY, JSON.stringify(Object.fromEntries(next)))
-    } catch (error) {
-      onError?.(error)
-      // Keep revocations effective for this session even if persistence failed.
-      next.set(owner, targets.filter((target) => autoTargets.get(owner)?.includes(target)))
-    }
-    setAutoTargets(next)
-  }
   const [scopes, setScopes] = useState<Record<string, TabScope>>(loadScopes)
   useLayoutEffect(() => {
     if (!projects) return
@@ -435,6 +359,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const scopesRef = useRef(scopes)
   useLayoutEffect(() => { scopesRef.current = scopes }, [scopes])
   const closingTabs = useRef(new Set<string>())
+  const replacingTabs = useRef(new Set<string>())
   // A ledger read started before trash can resolve even after the tab disappears.
   const unavailableWorktrees = useRef(new Map<string, { ownerProjectId: string; cwd: string }>())
   const [reconciledTrash, setReconciledTrash] = useState(() => !window.prime?.projects?.listTrashedAgentWorktrees)
@@ -452,6 +377,27 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const currentScope = scopeKey(projectId, cwd)
+  useEffect(() => window.prime?.headless?.onEvent?.(job => {
+    const owner = job.ownerProjectId ?? job.projectId
+    const source = owner === projectId ? cwd : projects?.find(project => project.id === owner)?.primaryFolder
+    const { projectId: grant, cwd: directory, botConversationId, resume, worktreeId } = job
+    if (!job.projectBotCreated || job.role !== 'bot' || !owner || !source || !grant || !directory
+      || !botConversationId || !resume || (owner !== grant && !worktreeId)) return
+    const key = scopeKey(owner, source)!
+    const id = crypto.randomUUID()
+    setScopes(current => {
+      const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
+      if (scope.tabs.some(tab => tab.botConversationId === botConversationId)) return current
+      const tab: HeadlessWorkspaceTab = {
+        id, projectId: grant, cwd: directory, sourceCwd: source, ownerProjectId: owner,
+        provider: job.pluginId, companionProvider: defaultProvider, role: 'bot', botConversationId,
+        worktreeId, resume, submitted: true, running: false, lastUserInput: job.projectBotName,
+        lazyWorktree: !worktreeId && !sessionWorktreeUnavailable,
+        ordinal: 1 + Math.max(0, ...scope.tabs.filter(item => item.provider === job.pluginId && item.role === 'bot').map(item => item.ordinal)),
+      }
+      return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab] } }
+    })
+  }), [cwd, defaultProvider, projectId, projects, sessionWorktreeUnavailable])
   const projectBotScope = projectId ? projectBotConversationId(projectId) : undefined
   const projectBot = projectBotScope ? scopes[projectBotScope]?.tabs[0] : undefined
   const projectBotFocused = Boolean(reconciledTrash && projectBot && !projectBot.closed && scopes[projectBot.id]?.detailActive)
@@ -510,14 +456,16 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     try {
       const create = window.prime?.projects.createAgentWorktree
       if (!create) throw new Error('Session worktree creation is unavailable')
-      const target = await create(entry.root, { kind: 'headless', agent: entry.provider, role: entry.role })
+      const target = await create(entry.root, { kind: 'headless', agent: entry.provider })
       if (!current()) {
         discardWorktree(entry.root, target.id)
         return
       }
       entry.target = target
       if (!closingTabs.current.has(runtimeKey)) {
-        updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+        updateTab(entry.scope, id, {
+          preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        })
       }
     } catch (error) {
       if (!current()) return
@@ -531,6 +479,84 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }
   }, [discardWorktree, onError, updateTab])
 
+  const requestWorktree = async (scope: string, tab: HeadlessWorkspaceTab, baseBranch?: string): Promise<AgentWorktreeRecord> => {
+    const key = runtimeTabKey(scope, tab.id)
+    const current = () => {
+      const latest = scopesRef.current[scope]?.tabs.find((item) => item.id === tab.id)
+      return workspaceRefs.current.has(key) && latest?.provider === tab.provider && canRequestWorktree(latest)
+    }
+    const create = window.prime?.projects.createAgentWorktree
+    if (!create || !current() || closingTabs.current.has(key) || preparations.current.has(key)) {
+      throw new Error('Session worktree creation is unavailable')
+    }
+    const entry: TabPreparation = { scope, root: tab.sourceCwd, provider: tab.provider, generation: 0 }
+    preparations.current.set(key, entry)
+    try {
+      const pending = create(entry.root, { kind: 'headless', agent: tab.provider, role: 'bot', ...(baseBranch ? { baseBranch } : {}) })
+      // Close waits for the grant and recycles it even if replay was cancelled.
+      entry.pending = pending.then(() => {}, () => {})
+      const target = await pending
+      if (!current() || preparations.current.get(key) !== entry) {
+        discardWorktree(entry.root, target.id)
+        throw new Error('The Bot workspace changed during worktree creation')
+      }
+      entry.target = target
+      if (closingTabs.current.has(key)) throw new Error('The Bot workspace is closing')
+      updateTab(scope, tab.id, {
+        lazyWorktree: undefined, resume: undefined, initialSession: undefined,
+        projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        sourceBranch: target.createdFrom, createdFrom: target.createdFrom,
+      })
+      return target
+    } finally {
+      if (!entry.target && preparations.current.get(key) === entry) preparations.current.delete(key)
+    }
+  }
+
+  const replaceWorktree = async (scope: string, tab: HeadlessWorkspaceTab, baseBranch: string) => {
+    const key = runtimeTabKey(scope, tab.id)
+    const projects = window.prime?.projects
+    const oldId = tab.worktreeId
+    if (!oldId || !projects?.createAgentWorktree || !projects.trashAgentWorktree || !projects.listAgentWorktrees
+      || closingTabs.current.has(key) || replacingTabs.current.has(key)) throw new Error('Worktree replacement unavailable')
+    const check = async () => {
+      const records = await projects.listAgentWorktrees?.(tab.sourceCwd, true)
+      const old = records?.find(item => item.id === oldId && item.projectId === tab.projectId && item.cwd === tab.cwd)
+      const current = scopesRef.current[scope]?.tabs.find(item => item.id === tab.id)
+      if (!old || old.status !== 'ready' || old.dirty || old.changeCount || current?.worktreeId !== oldId
+        || current.provider !== tab.provider || !workspaceRefs.current.has(key)
+        || Object.values(scopesRef.current).some(group => group.tabs.some(other => other !== current && !other.closed
+          && !other.readOnly && (other.worktreeId === oldId || other.cwd === tab.cwd)))) {
+        throw new Error(locale === 'zh-CN' ? '原工作树有改动、被共享或不可用，已保留。' : 'Original worktree is dirty, shared or unavailable. It was preserved.')
+      }
+      return current
+    }
+    replacingTabs.current.add(key)
+    try {
+      await check()
+      const target = await projects.createAgentWorktree(tab.sourceCwd, { kind: 'headless', agent: tab.provider, role: 'bot', baseBranch })
+      try {
+        const current = await check()
+        if (!await projects.trashAgentWorktree(tab.sourceCwd, oldId, {
+          ...snapshotTab(current), id: crypto.randomUUID(), worktreeId: oldId,
+        })) throw new Error(locale === 'zh-CN' ? '无法回收原工作树，已取消切换。' : 'Cannot recycle original worktree. Switch cancelled.')
+      } catch (error) {
+        discardWorktree(tab.sourceCwd, target.id)
+        throw error
+      }
+      preparations.current.delete(key)
+      updateTab(scope, tab.id, {
+        projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        sourceBranch: target.createdFrom, createdFrom: target.createdFrom, resume: undefined, initialSession: undefined,
+        botConversationId: crypto.randomUUID(),
+      })
+      onTrashChange?.()
+      return target
+    } finally {
+      replacingTabs.current.delete(key)
+    }
+  }
+
   const openTab = useCallback((provider: HeadlessProvider, role?: 'bot') => {
     onNavigate?.()
     if (!projectId || !cwd) return
@@ -539,7 +565,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     // Tab ids also scope persisted pending input. A random id prevents a new
     // tab from inheriting a stale queue left by an earlier AIO run.
     const id = crypto.randomUUID()
-    const preparing = !sessionWorktreeUnavailable
+    const preparing = role !== 'bot' && !sessionWorktreeUnavailable
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const activeTab = scope.tabs.find((candidate) => candidate.id === scope.activeId)
@@ -552,6 +578,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         sourceCwd: cwd,
         sourceBranch: branch,
         preparing,
+        lazyWorktree: role === 'bot' && !sessionWorktreeUnavailable,
         provider,
         ...(role === 'bot' ? { companionProvider: activeTab && !activeTab.role ? activeTab.provider : defaultProvider } : {}),
         role,
@@ -564,7 +591,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
     showDetail(projectId, key)
     if (preparing) {
-      const entry: TabPreparation = { scope: key, root: cwd, provider, role, generation: 0 }
+      const entry: TabPreparation = { scope: key, root: cwd, provider, generation: 0 }
       preparations.current.set(runtimeTabKey(key, id), entry)
       entry.pending = prepareTab(id, entry)
     }
@@ -578,20 +605,24 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(targetProjectId, targetScope)
   }, [cwd, onNavigate, projectId, showDetail])
 
-  const openProjectBot = useCallback((ownerProjectId: string, primaryFolder: string, session?: HeadlessSession) => {
+  const openProjectBot = useCallback(async (ownerProjectId: string, primaryFolder: string, session?: HeadlessSession) => {
     const id = projectBotConversationId(ownerProjectId)
+    const defaults = session || scopesRef.current[id]?.tabs.length ? undefined
+      : await window.prime?.headless?.projectBotDefaults?.(ownerProjectId)
     setScopes((current) => {
       const existing = current[id]?.tabs[0]
-      // A history selection can still point to the source of an in-progress handoff.
-      const restored = existing?.handoffPendingResume ? undefined : session
+      // A history selection can point to a different Agent even after the target has bound.
+      const restored = existing?.handoffPendingResume
+        || (existing && (existing.submitted || existing.running) && existing.provider !== session?.pluginId)
+        ? undefined : session
       const previousScope = current[scopeKey(ownerProjectId, projectId === ownerProjectId ? cwd ?? primaryFolder : primaryFolder)!]
       const previousTab = previousScope?.tabs.find((tab) => tab.id === previousScope.activeId)
-      const provider = restored?.pluginId ?? existing?.provider ?? previousTab?.provider ?? defaultProvider ?? 'omp'
+      const provider = restored?.pluginId ?? existing?.provider ?? defaults?.agent ?? previousTab?.provider ?? defaultProvider ?? 'omp'
       const tab: HeadlessWorkspaceTab = {
         companionProvider: previousTab?.companionProvider ?? defaultProvider,
-        codexModel: previousTab?.codexModel ?? previousScope?.codexModel,
-        codexReasoningEffort: previousTab?.codexReasoningEffort ?? previousScope?.codexReasoningEffort,
-        grokBuildModel: previousTab?.grokBuildModel,
+        codexModel: defaults?.agent === 'codex' ? defaults.model : previousTab?.codexModel ?? previousScope?.codexModel,
+        codexReasoningEffort: defaults?.agent === 'codex' ? defaults.reasoningEffort : previousTab?.codexReasoningEffort ?? previousScope?.codexReasoningEffort,
+        grokBuildModel: defaults?.agent === 'grok-build' ? defaults.model : previousTab?.grokBuildModel,
         ...(existing ?? { ordinal: 0, running: false, submitted: false }),
         id, provider, role: 'bot', botConversationId: id, ownerProjectId, projectId: ownerProjectId,
         cwd: primaryFolder, sourceCwd: primaryFolder, closed: false, hydrationError: undefined,
@@ -632,8 +663,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     return true
   }, [loadedTab, showDetail])
 
-  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false) => {
+  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false, recoverable = false) => {
     if (isProjectBot(session, ownerProjectId)) {
+      if (session.projectId !== ownerProjectId) return false
       openProjectBot(ownerProjectId, projectCwd, session)
       return true
     }
@@ -652,6 +684,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         const archived = readOnly || !matchesWorktree(existing, session, worktreeId)
         const updated = {
           ...existing, initialSession: session, hydrationError: undefined, readOnly: archived,
+          recoverySessionId: archived && recoverable && session.role === 'bot' ? session.id : undefined,
           needsValidation: undefined, resume: archived ? undefined : session.resume,
         }
         return { ...current, [key]: { ...scope, activeId: existing.id,
@@ -678,7 +711,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         } }
       }
       const tab: HeadlessWorkspaceTab = {
-        id: `history-${session.id}`,
+        id: scope.tabs.some((item) => item.id === `history-${session.id}`) ? crypto.randomUUID() : `history-${session.id}`,
         projectId: session.projectId,
         cwd: session.cwd,
         ownerProjectId,
@@ -693,7 +726,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         running: false,
         initialSession: session,
         submitted: true,
-        ...(readOnly ? { readOnly: true, archiveOnly: true } : { resume: session.resume, worktreeId }),
+        ...(readOnly ? { readOnly: true, archiveOnly: true, recoverySessionId: recoverable && session.role === 'bot' ? session.id : undefined }
+          : { resume: session.resume, worktreeId }),
       }
       const tabs = [...scope.tabs, tab]
       return { ...current, [key]: { ...scope, tabs, activeId: tab.id } }
@@ -704,6 +738,23 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(ownerProjectId, key)
     return true
   }, [defaultProvider, openProjectBot, showDetail])
+
+  const recoverWorktree = async (scope: string, tab: HeadlessWorkspaceTab) => {
+    const recover = window.prime?.projects?.recoverSessionAgentWorktree
+    if (!recover) throw new Error(t('headlessBot.recoveryUnavailable'))
+    const record = await recover(tab.ownerProjectId, tab.cwd)
+    unavailableWorktrees.current.delete(record.id)
+    onTrashChange?.()
+    const current = scopesRef.current[scope]?.tabs.find((item) => item.id === tab.id)
+    if (closingTabs.current.has(runtimeTabKey(scope, tab.id)) || !current?.readOnly
+      || current.recoverySessionId !== tab.recoverySessionId || current.cwd !== tab.cwd) return false
+    updateTab(scope, tab.id, {
+      projectId: record.projectId, cwd: record.cwd, branch: record.branch, worktreeId: record.id,
+      createdFrom: undefined, sourceBranch: record.targetBranch ?? record.baseCommit?.slice(0, 8),
+      readOnly: false, archiveOnly: false, needsValidation: undefined, recoverySessionId: undefined, resume: undefined,
+    })
+    return { mergeHistory: record.mergeHistory, recoveryWarning: record.recoveryWarning }
+  }
 
   const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {
     const tab = parseStoredTab(snapshot, snapshot.ordinal)
@@ -815,8 +866,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
       const session = await readSession(tab.ownerProjectId, summary.id)
       if (!projectBot && pendingHandoff && (session?.role !== 'bot' || session.cwd !== tab.cwd || session.botConversationId !== pendingHandoff)) return
-      if (!session || (projectBot && (session.id !== summary.id || session.projectId !== tab.ownerProjectId
-        || !isProjectBot(session, tab.ownerProjectId)))) {
+      if (!session || session.id !== summary.id || session.pluginId !== summary.pluginId
+        || (projectBot ? session.projectId !== tab.ownerProjectId || !isProjectBot(session, tab.ownerProjectId)
+          : !matchesHistoryScope(session, tab) || (tab.resume && session.resume && tab.resume !== session.resume))) {
         if (request.foreground) apply({ hydrationError: locale === 'zh-CN' ? '这次会话的记录不可用' : 'This conversation is unavailable' })
         return
       }
@@ -865,14 +917,24 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         const next = { ...current }
         for (const [key, scope] of Object.entries(current)) {
           const tabs = scope.tabs.filter((tab) => tab.readOnly || isProjectBot(tab, tab.ownerProjectId)
-            || !entries.some((entry) => entry.id === tab.worktreeId || entry.tab.projectId === tab.projectId))
+            || !entries.some((entry) => entry.id === tab.worktreeId || entry.tab?.projectId === tab.projectId
+              || (entry.ownerProjectId === tab.ownerProjectId && entry.cwd === tab.cwd)))
           if (tabs.length !== scope.tabs.length) next[key] = {
             ...scope, tabs, activeId: tabs.some((tab) => tab.id === scope.activeId) ? scope.activeId : LEGACY_ID,
           }
         }
         return next
       })
-    }).catch((error: unknown) => { if (!disposed) onError?.(error) })
+    }).catch((error: unknown) => {
+      if (disposed) return
+      // A failed restart check must not grant writes or claim a potentially trashed tree.
+      setScopes((current) => Object.fromEntries(Object.entries(current).map(([key, scope]) => [key, {
+        ...scope,
+        tabs: scope.tabs.map((tab) => !tab.readOnly && !isProjectBot(tab, tab.ownerProjectId)
+          && (tab.worktreeId || tab.cwd !== tab.sourceCwd) ? { ...tab, needsValidation: true } : tab),
+      }])))
+      onError?.(error)
+    })
       .finally(() => { if (!disposed) setReconciledTrash(true) })
     return () => { disposed = true }
   }, [onError])
@@ -966,7 +1028,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const close = async (scopeKeyValue: string, id: string) => {
     const runtimeKey = runtimeTabKey(scopeKeyValue, id)
-    if (closingTabs.current.has(runtimeKey)) return
+    if (closingTabs.current.has(runtimeKey) || replacingTabs.current.has(runtimeKey)) return
     const closing = scopesRef.current[scopeKeyValue]?.tabs.find((tab) => tab.id === id)
     if (!closing) return
     closingTabs.current.add(runtimeKey)
@@ -981,7 +1043,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
     try {
       const entry = preparations.current.get(runtimeKey)
-      await workspaceRefs.current.get(runtimeKey)?.cancel()
+      // Closing the project overview must leave its host turn running.
+      if (!isProjectBot(closing, closing.ownerProjectId)) await workspaceRefs.current.get(runtimeKey)?.cancel()
       await entry?.pending
       const tab = scopesRef.current[scopeKeyValue]?.tabs.find((candidate) => candidate.id === id)
       if (!tab) return
@@ -989,7 +1052,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         setScopes((current) => {
           const latest = current[scopeKeyValue].tabs[0]
           return { ...current, [scopeKeyValue]: { activeId: LEGACY_ID, tabs: [{
-            ...latest, closed: true, initialSession: undefined, historyChecked: undefined, hydrationError: undefined,
+            ...latest, closed: true, running: false, runningModelRoute: undefined, initialSession: undefined, historyChecked: undefined, hydrationError: undefined,
           }] } }
         })
         return
@@ -1007,6 +1070,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             : other.projectId === (target?.projectId ?? tab.projectId) || other.cwd === (target?.cwd ?? tab.cwd))))) {
         const snapshot: AgentWorktreeTrashTab = { ...snapshotTab(tab), worktreeId,
           ...(target ? { projectId: target.projectId, cwd: target.cwd, branch: target.branch } : {}),
+          ...(entry?.target?.createdFrom ? { sourceBranch: entry.target.createdFrom } : {}),
         }
         if (projects?.trashAgentWorktree) {
           unavailableWorktrees.current.set(worktreeId, { ownerProjectId: tab.ownerProjectId, cwd: snapshot.cwd })
@@ -1036,7 +1100,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       setScopes(next)
     } catch (error) {
       const target = preparations.current.get(runtimeKey)?.target
-      if (target) updateTab(scopeKeyValue, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+      if (target) updateTab(scopeKeyValue, id, {
+        preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        ...(target.createdFrom ? { sourceBranch: target.createdFrom, createdFrom: target.createdFrom } : {}),
+      })
       onError?.(error)
     } finally {
       closingTabs.current.delete(runtimeKey)
@@ -1052,24 +1119,26 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const plugin = status(provider)
     return !plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready
   }
-  const handoffProviders = BOT_HANDOFF_PROVIDERS.filter((provider) => (
+  const handoffProviders = HANDOFF_PROVIDERS.filter((provider) => (
     (provider === 'grok-build' || status(provider)?.available) && !optionDisabled(provider)
   ))
-  const handoffBotTab = (scope: string, id: string, provider: HeadlessProvider) => {
+  const handoffTab = (scope: string, id: string, provider: HeadlessProvider) => {
     if (!handoffProviders.includes(provider)) return
     setScopes((current) => {
       const stored = current[scope]
       const tab = stored?.tabs.find((item) => item.id === id)
-      if (tab?.role !== 'bot' || tab.provider === provider) return current
-      const ordinals = stored.tabs.filter((item) => item.provider === provider && item.role === 'bot').map((item) => item.ordinal)
+      if (!tab || tab.readOnly || tab.needsValidation || tab.provider === provider) return current
+      const ordinals = stored.tabs.filter((item) => item.provider === provider && item.role === tab.role).map((item) => item.ordinal)
       const ordinal = tab.ordinal > 0 && ordinals.includes(tab.ordinal) ? Math.max(...ordinals) + 1 : tab.ordinal
       const next: HeadlessWorkspaceTab = {
         ...tab,
         provider,
         ordinal,
         resume: undefined,
-        handoffPendingResume: true,
-        initialSession: tab.initialSession && { ...tab.initialSession, resume: undefined },
+        // Both roles start fresh native sessions. The tab ID still identifies the source.
+        detachedHistory: tab.id.startsWith('history-') || undefined,
+        handoffPendingResume: tab.role === 'bot' || undefined,
+        initialSession: tab.role && tab.initialSession ? { ...tab.initialSession, resume: undefined } : undefined,
         hydrationError: undefined,
         runningModelRoute: undefined,
         codexModel: undefined,
@@ -1120,7 +1189,6 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [allTabs, preview, selectedTab, updateTab])
   const showOverviewPage = overviewVisible && !preview
   const bottomTabs = allTabs.filter(({ scope }) => scope === currentScope || scope === projectBotScope)
-  const codexQuotaLow = useCodexQuotaLow(allTabs.some(({ tab }) => tab.role === 'bot' && tab.provider === 'codex'))
 
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
@@ -1156,10 +1224,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       hint: optionDisabled(provider) ? provider === 'grok-build' ? t('settings.grokBuild.loginHint') : copy.unavailable : undefined,
     }))
   }
+  const ordinaryScope = currentScope ? scopes[currentScope] : undefined
+  const ordinaryProvider = ordinaryScope?.ordinaryProvider ?? defaultProvider
+  const ordinaryRef = useRef<HeadlessBotWorkspaceHandle | null>(null)
   const creationMenus = (tab?: HeadlessWorkspaceTab, tabScope?: string) => {
-    const provider = tab?.role === 'bot' ? tab.companionProvider ?? defaultProvider : tab?.provider ?? defaultProvider
+    const provider = tab?.role === 'bot' ? tab.companionProvider ?? defaultProvider : tab?.provider ?? ordinaryProvider
     const bot = tab?.role === 'bot' ? tab.provider : undefined
     const projectBot = tab && isProjectBot(tab, tab.ownerProjectId)
+    const targets = handoffProviders.filter((target) => target !== (bot ?? provider))
     const grokPicker = (tab: HeadlessWorkspaceTab) => {
       const key = tabScope
       const value = tab.grokBuildModel ?? ''
@@ -1265,9 +1337,19 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         }} /></div>
       {bot === 'grok-build' && tab ? grokPicker(tab)
         : bot === 'codex' ? codexPicker('bot') : renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
-      {tab?.role === 'bot' && <AutoHandoffSettings chinese={locale === 'zh-CN'}
-        allowed={autoTargets.get(tab.ownerProjectId) ?? []} ready={handoffProviders}
-        onChange={(targets) => changeAutoTargets(tab.ownerProjectId, targets)} />}
+      {(tab || (legacyAgent && provider && currentScope)) && <div data-testid={bot ? 'headless-bot-handoff' : 'headless-agent-handoff'}>
+        <MenuSelect compact align="end" icon={<ArrowRightLeft size={13} />}
+          label={locale === 'zh-CN' ? '交接给其他 Agent' : 'Hand off to another Agent'}
+          value="" valueLabel={locale === 'zh-CN' ? '交接' : 'Hand off'}
+          disabled={tab?.readOnly || tab?.needsValidation || tab?.preparing || Boolean(tab?.preparationError || tab?.hydrationError) || !targets.length}
+          groups={[{ key: 'handoff', options: targets.map((value) => ({ value, label: PROVIDER_NAMES[value] })) }]}
+          onChange={(value) => {
+            if (isHeadlessProvider(value) && targets.includes(value)) {
+              const workspace = tab && tabScope ? workspaceRefs.current.get(runtimeTabKey(tabScope, tab.id)) : ordinaryRef.current
+              workspace?.requestHandoff(value)
+            }
+          }} />
+      </div>}
     </div>
   }
 
@@ -1360,12 +1442,32 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             {tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}
             {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}
           </button>
-          <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(scope, tab.id)}><X size={11} /></button>
+          <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running && !isProjectBot(tab, tab.ownerProjectId) ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(scope, tab.id)}><X size={11} /></button>
         </div>)}
       </div>
     </header> : null}
     <div className="headless-workspace-tabs__pages">
-      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={!!preview || !legacyVisible}>{legacy(legacyVisible, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort)}</div>
+      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={!!preview || !legacyVisible}>{legacy(legacyVisible, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort, {
+        ref: (value) => { ordinaryRef.current = value },
+        choice: ordinaryProvider ?? 'none',
+        initialResume: ordinaryScope?.ordinaryResume,
+        onResumeChange: (resume) => {
+          if (!currentScope || !ordinaryScope?.ordinaryProvider) return
+          setScopes((current) => {
+            const scope = current[currentScope]
+            if (scope?.ordinaryProvider !== ordinaryProvider || scope.ordinaryResume === resume) return current
+            return { ...current, [currentScope]: { ...scope, ordinaryResume: resume } }
+          })
+        },
+        available: Boolean(ordinaryProvider && !optionDisabled(ordinaryProvider)),
+        handoffProviders: handoffProviders.filter((target) => target !== ordinaryProvider),
+        onBotHandoff: (target) => {
+          if (!currentScope || !handoffProviders.includes(target)) return
+          setScopes((current) => ({ ...current, [currentScope]: {
+            ...(current[currentScope] ?? { tabs: [], activeId: LEGACY_ID }), ordinaryProvider: target, ordinaryResume: undefined,
+          } }))
+        },
+      })}</div>
       {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} key={runtimeTabKey(scope, tab.id)}
         hidden={preview ? preview !== tab : scope !== panelScope || panelId !== tab.id}
         inert={preview === tab || undefined} aria-busy={preview === tab || undefined}>
@@ -1386,6 +1488,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           : <HeadlessBotWorkspace
           readOnly={tab.readOnly}
           needsValidation={tab.needsValidation}
+          onRecoverWorktree={tab.readOnly && tab.recoverySessionId ? () => recoverWorktree(scope, tab) : undefined}
+          onRequestWorktree={canRequestWorktree(tab) ? (baseBranch) => requestWorktree(scope, tab, baseBranch) : undefined}
+          onReplaceWorktree={tab.role === 'bot' && tab.worktreeId && !tab.readOnly && !tab.needsValidation && !isProjectBot(tab, tab.ownerProjectId)
+            ? (baseBranch) => replaceWorktree(scope, tab, baseBranch) : undefined}
           key={isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
           skills={skills} onEnableSkill={onEnableSkill}
           ref={(value) => {
@@ -1403,6 +1509,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           sourceCwd={tab.sourceCwd}
           worktreeId={tab.worktreeId}
           sourceBranch={tab.sourceBranch}
+          createdFrom={tab.readOnly ? undefined : tab.createdFrom}
           choice={tab.provider}
           model={tab.provider === 'grok-build' ? tab.grokBuildModel
             : tab.provider === 'codex' ? tab.codexModel : getModelRoute?.(tab.provider)}
@@ -1413,11 +1520,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           initialSession={tab.initialSession}
           initialResume={tab.resume}
           botConversationId={tab.botConversationId}
-          onBotHandoff={tab.role === 'bot' ? (target) => handoffBotTab(scope, tab.id, target) : undefined}
-          handoffProviders={tab.role === 'bot' ? handoffProviders.filter((provider) => provider !== tab.provider) : undefined}
-          autoHandoffProviders={tab.role === 'bot' ? handoffProviders.filter((provider) =>
-            autoTargets.get(tab.ownerProjectId)?.includes(provider)) : []}
-          codexQuotaLow={tab.role === 'bot' && tab.provider === 'codex' && codexQuotaLow}
+          onBotHandoff={(target) => handoffTab(scope, tab.id, target)}
+          handoffProviders={handoffProviders.filter((provider) => provider !== tab.provider)}
           onBotConversationIdChange={(botConversationId) => {
             if (!isProjectBot(tab, tab.ownerProjectId) && botConversationId !== tab.botConversationId) updateTab(scope, tab.id, { botConversationId })
           }}
@@ -1436,6 +1540,23 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           visible={preview !== tab && scope === panelScope && panelId === tab.id}
           onRunningChange={(running, route) => setRunning(scope, tab.id, running, route)}
           onOpenFileLink={onOpenFileLink}
+          onOpenOriginalSession={isProjectBot(tab, tab.ownerProjectId) ? async (sessionId, resultCwd) => {
+            for (const [targetScope, value] of Object.entries(scopesRef.current)) {
+              const target = value.tabs.find((candidate) => historyId(candidate) === sessionId
+                || candidate.initialSession?.id === sessionId)
+              if (!target || target.closed || target.readOnly || target.role !== 'bot' || target.ownerProjectId !== tab.ownerProjectId
+                || (resultCwd && resultCwd !== target.cwd) || isProjectBot(target, tab.ownerProjectId)) continue
+              select(target.id, targetScope)
+              void hydrateTab(targetScope, target)
+              return true
+            }
+            const session = await window.prime?.headless?.readSession?.(tab.ownerProjectId, sessionId)
+            if (!session || session.id !== sessionId || session.role !== 'bot' || !session.resume
+              || session.projectId !== tab.ownerProjectId || session.cwd !== tab.sourceCwd
+              || (resultCwd && resultCwd !== session.cwd) || isProjectBot(session, tab.ownerProjectId)
+              || !scopesRef.current[scope]?.tabs.some(candidate => candidate.id === tab.id && !candidate.closed)) return false
+            return restoreSession(session, tab.sourceCwd, tab.ownerProjectId)
+          } : undefined}
         />}
       </div>)}
     </div>

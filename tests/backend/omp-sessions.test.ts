@@ -347,15 +347,15 @@ describe('OMP session path authorization', () => {
     writeOmpSession(join(root, NAME_B), { cwd: project })
     writeOmpSession(join(root, '-bucket', 'nested', NAME_C), { cwd: project })
     writeFileSync(join(root, '-bucket', 'notes.txt'), 'not a session')
-    const outside = join(dirs.at(-1)!, 'outside.jsonl')
+    const outside = join(project, 'outside.jsonl')
     writeOmpSession(outside, { cwd: project })
-    symlinkSync(outside, join(root, '-bucket', 'escape.jsonl'))
+    symlinkSync(project, join(root, '-escape'), 'junction')
 
     await expect(service.requireSessionPath(valid)).resolves.toBe(realpathSync(valid))
     await expect(service.requireSessionPath(join(root, NAME_B))).rejects.toThrow('outside the')
     await expect(service.requireSessionPath(join(root, '-bucket', 'nested', NAME_C))).rejects.toThrow('outside the')
     await expect(service.requireSessionPath(join(root, '-bucket', 'notes.txt'))).rejects.toThrow('outside the')
-    await expect(service.requireSessionPath(join(root, '-bucket', 'escape.jsonl'))).rejects.toThrow('outside the')
+    await expect(service.requireSessionPath(join(root, '-escape', 'outside.jsonl'))).rejects.toThrow('outside the')
   })
 
   it('validates candidate shapes without touching the filesystem', () => {

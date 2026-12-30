@@ -203,8 +203,8 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
     })
     return () => { current = false }
   }, [api, query])
-  const refresh = () => setQuery(previous => ({ ...previous, page: 1, refresh: true }))
-  const change = (patch: UsageQuery) => setQuery(previous => ({ ...previous, refresh: false, page: 1, ...patch }))
+  const refresh = () => setQuery(previous => ({ ...previous, snapshot: undefined, page: 1, refresh: true }))
+  const change = (patch: UsageQuery) => setQuery(previous => ({ ...previous, snapshot: undefined, refresh: false, page: 1, ...patch }))
   const matchingResult = api && result && result.query.range === query.range && result.query.app === query.app
     && result.query.provider === query.provider && result.query.model === query.model ? result : undefined
   const data = matchingResult?.data
@@ -254,7 +254,7 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
         </div>
         {summary.requests === 0 ? <div className="usage-message" role="status">{t('usage.empty')}</div> : <>
           <Trend data={data} now={matchingResult.now} range={query.range ?? '24h'} metric={metric} setMetric={setMetric} />
-          <UsageTable data={data} onPage={page => change({ page })} tab={tab} setTab={setTab} />
+          <UsageTable data={data} onPage={page => change({ page, snapshot: data.snapshot })} tab={tab} setTab={setTab} />
         </>}
     </>}
   </div>

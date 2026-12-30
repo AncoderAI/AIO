@@ -9,7 +9,7 @@ import type { UsageQuery, UsageResult } from './usage'
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
+export type WorkspaceView = 'memory' | 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
@@ -474,12 +474,15 @@ export interface AgentWorktreeAutomationStatus {
 }
 
 export interface AgentWorktreeCreateOptions {
+  baseBranch?: string
   kind: AgentWorktreeKind
   agent: HeadlessProvider
   role?: 'bot'
 }
 
 export interface AgentWorktreeRecord {
+  createdFrom?: string
+  recoveryWarning?: string
   id: string
   ownerProjectId: string
   /** Project grant used to authorize processes inside the worktree. */
@@ -526,6 +529,7 @@ export interface AgentWorktreeTrashTab {
 }
 
 export interface AgentWorktreeTrashEntry {
+  released?: boolean
   id: string
   ownerProjectId: string
   branch: string
@@ -574,9 +578,15 @@ export interface GitCommitDetails { hash: string; subject: string; body: string;
 export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
-export type TerminalAgent = 'omp' | 'claude' | 'codex' | 'pi'
+const TERMINAL_AGENTS = ['omp', 'claude', 'codex', 'pi'] as const
+export type TerminalAgent = (typeof TERMINAL_AGENTS)[number]
 export type CodingCliPluginId = TerminalAgent
-export type HeadlessProvider = CodingCliPluginId | 'grok-build'
+export const HEADLESS_PROVIDERS = [...TERMINAL_AGENTS, 'grok-build'] as const
+export type HeadlessProvider = (typeof HEADLESS_PROVIDERS)[number]
+
+export function isHeadlessProvider(value: unknown): value is HeadlessProvider {
+  return HEADLESS_PROVIDERS.some(id => id === value)
+}
 
 export interface GrokBuildModel {
   id: string
@@ -995,6 +1005,8 @@ export interface BotDispatchTask {
 }
 
 export interface BotDispatchAssignment {
+  continued?: boolean
+  features?: string[]
   task: string
   agent: HeadlessProvider
   model?: string
@@ -1010,12 +1022,15 @@ export interface BotDispatchSummary {
 }
 
 export interface HeadlessStartOptions {
+  worktreeMode?: 'optional' | 'managed'
   predictionId?: string
   pluginId: HeadlessProvider
   projectId: string
   cwd: string
   prompt: string
   images?: PromptImage[]
+  /** Project Bot only. Raw base64 without a data URL prefix. */
+  projectFiles?: Array<{ name: string; data: string }>
   model?: string
   codexReasoningEffort?: string
   resume?: string
@@ -1036,17 +1051,38 @@ export interface HeadlessToolProgress {
   pattern?: string
 }
 
+export interface ProjectDependencyTask {
+  id: string
+  task: string
+  dependsOn: readonly string[]
+  status: 'pending' | 'running' | 'review' | 'accepted' | 'failed' | 'cancelled'
+}
+
 export interface BotRecoveryResult {
   id: string
   task: string
   agent: HeadlessProvider
+  source?: 'bot' | 'agent'
+  cwd?: string
   model?: string
   generation: number
-  status: 'completed' | 'interrupted' | 'failed'
+  status: 'running' | 'idle' | 'completed' | 'interrupted' | 'failed'
   result?: string
   error?: string
   canContinue: boolean
   updatedAt: string
+  dispatchId?: string
+  replaces?: string
+  unconfirmed?: true
+  /** Native session that owns this work item and its approvals. */
+  sessionId?: string
+  /** Host-provided explanation for choosing this executor or route. */
+  decisionReason?: string
+  /** Explicit coordinator acceptance. Completion alone still requires review. */
+  accepted?: true
+  /** Native approval request when the executor exposes one. */
+  approvalId?: string
+  approval?: { projectId: string; action: string; resource: string; risk: string }
 }
 
 export interface FeishuState {
@@ -1062,6 +1098,12 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  /** Present on the notification that opens an ordinary Bot created by the coordinator. */
+  projectBotCreated?: boolean
+  projectBotName?: string
+  worktreeId?: string
+  worktreeRequest?: string
+  recoveryWarning?: string
   prediction?: import('../lib/prediction-protocol').Prediction
   predictionId?: string
   inputPredictionAvailable?: boolean
@@ -1317,6 +1359,10 @@ export interface SubscriptionUsage {
 }
 
 export interface PrimeWorkApi {
+  workflows?: import('./workflow').WorkflowsApi
+  projectTools?: {
+    request(projectId: string, cwd: string, tool: 'acp' | 'remote', action: string, payload: unknown): Promise<unknown>
+  }
   subscriptions?: { list(): Promise<SubscriptionUsage[]> }
   feishu?: {
     status(): Promise<FeishuState>
@@ -1358,6 +1404,9 @@ export interface PrimeWorkApi {
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>
+    projectDependencies?(projectId: string, cwd: string, conversationId: string): Promise<ProjectDependencyTask[]>
+    decideProjectApproval?(projectId: string, id: string, decision: 'approve' | 'reject'): Promise<unknown>
+    projectBotDefaults?(projectId: string): Promise<{ agent?: HeadlessProvider; model?: string; reasoningEffort?: string }>
     onBotResultsChanged?(listener: () => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
@@ -1388,7 +1437,9 @@ export interface PrimeWorkApi {
     trashAgentWorktree?(ownerCwd: string, id: string, tab: AgentWorktreeTrashTab): Promise<boolean>
     listTrashedAgentWorktrees?(): Promise<AgentWorktreeTrashEntry[]>
     restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
+    recoverSessionAgentWorktree?(ownerProjectId: string, cwd: string): Promise<AgentWorktreeRecord & { mergeHistory?: string }>
     clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
+    onTrashProgress?(callback: (progress: { current: number; total: number; branch: string }) => void): () => void
     listUnassignedIntegrations?(): Promise<UnassignedIntegration[]>
     releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean | UnassignedIntegrationReleaseResult>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>

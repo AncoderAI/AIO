@@ -6,7 +6,7 @@ import { noopLogger, type Logger } from '../logging'
 import { resolveExecutable, type ExecutableSource } from '../process-utils'
 import { canonicalSessionPath } from '../session-paths'
 import { isPathWithin, isRecord, rejectUnknownKeys, requireId, requireRecord, requireString } from '../validation'
-import { isThinkingLevel, validateRpcCommand } from './command-schema'
+import { isThinkingLevel, parseOmpOperation, validateRpcCommand } from './command-schema'
 import { isSubagentTool } from './events'
 import { OMP_RPC_ADAPTER, type HarnessRpcAdapter } from './harness-adapter'
 import { RpcRuntime } from './runtime'
@@ -232,10 +232,10 @@ export class AgentRpcManager {
     if (options.fast !== undefined && typeof options.fast !== 'boolean') throw new TypeError('fast must be a boolean')
     this.requireOpen()
     const runtimeEnvironmentRevision = this.runtimeEnvironmentRevision
-    const runtimeEnvironment = {
-      ...this.runtimeEnvironmentProvider({ cwd, sessionPath, interactive }),
-      ...extras?.environment,
-    }
+    const providedEnvironment = this.runtimeEnvironmentProvider({ cwd, sessionPath, interactive })
+    const runtimeEnvironment = extras?.environment
+      ? { ...providedEnvironment, ...extras.environment }
+      : providedEnvironment
     let runtime: RpcRuntime | undefined
     let environmentEnded = false
     const notifyRuntimeEnd = (info?: RuntimeInfo): void => {
@@ -332,6 +332,19 @@ export class AgentRpcManager {
   async requestRuntimeEnvironmentRefresh(): Promise<void> {
     this.runtimeEnvironmentRevision += 1
     await Promise.all([...this.runtimes.values()].map((runtime) => this.retireWhenIdle(runtime)))
+  }
+
+  async ompOperation(runtimeId: string, sessionPath: string, input: string): Promise<RpcObject> {
+    this.requireOpen()
+    const runtime = this.requireRuntime(runtimeId)
+    if (this.adapter.id !== 'omp' || !this.unattendedRuntimeIds.has(runtimeId)
+      || runtime.snapshot().sessionFile !== canonicalSessionPath(sessionPath)) {
+      throw new Error('Expected an unattended OMP runtime for the requested session')
+    }
+    const command = parseOmpOperation(input)
+    if (command.type === 'compact' && !this.isIdle(runtime)) throw new Error('Compaction requires an idle OMP session')
+    if (typeof command.message === 'string') assertNoMcpAuthenticationCommand(command.message, this.adapter.id)
+    return runtime.command(command)
   }
 
   async command(runtimeId: unknown, rawCommand: unknown): Promise<RpcObject> {

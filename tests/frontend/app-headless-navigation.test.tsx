@@ -5,14 +5,14 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import App from '../../src/App'
 import { DEFAULT_SETTINGS, SAMPLE_PROJECTS } from '../../src/lib/data'
-import type { HeadlessSessionSummary } from '../../src/types/api'
+import type { AgentWorktreeRecord, AgentWorktreeTrashEntry, HeadlessSessionSummary } from '../../src/types/api'
 
 let openHistory: (summary: HeadlessSessionSummary) => Promise<void>
 vi.mock('../../src/components/Sidebar', async (original) => ({
   ...await original<typeof import('../../src/components/Sidebar')>(),
-  Sidebar: ({ onOpenHeadlessSession, activeHeadlessSessionId }: { onOpenHeadlessSession: typeof openHistory; activeHeadlessSessionId?: string }) => {
+  Sidebar: ({ onOpenHeadlessSession, pendingHeadlessSession, activeHeadlessSessionId, activeProjectId }: { activeHeadlessSessionId?: string; activeProjectId?: string; onOpenHeadlessSession: typeof openHistory; pendingHeadlessSession?: HeadlessSessionSummary }) => {
     openHistory = onOpenHeadlessSession
-    return <span data-highlight={activeHeadlessSessionId} />
+    return <span data-highlight={pendingHeadlessSession?.id ?? activeHeadlessSessionId} data-project={activeProjectId} data-pending={pendingHeadlessSession?.id} />
   },
 }))
 vi.mock('../../src/components/HeadlessBotWorkspace', async (original) => ({
@@ -31,12 +31,19 @@ const summary = {
   title: 'Previous', updatedAt: '2026-12-10T13:00:00Z',
 }
 
+function toolsButton(container: HTMLElement) {
+  const button = container.querySelector<HTMLButtonElement>('#workbench-project-tools-button')
+  if (!button) throw new Error('Missing project tools button')
+  return button
+}
+
 async function withTabs(check: (container: HTMLElement, resolve: () => void) => Promise<void>) {
   let resolve!: () => void
   const pending = new Promise<void>((done) => { resolve = done })
-  const readSession = vi.fn(async () => {
+  const readSession = vi.fn(async (_owner: string, id: string) => {
     await pending
-    return { ...summary, messages: [] }
+    if (id === 'failed') throw new Error('Read failed')
+    return { ...summary, id, cwd: id === summary.id ? summary.cwd : '/tree', messages: [] }
   })
   const project = {
     ...SAMPLE_PROJECTS[0],
@@ -79,10 +86,12 @@ async function withTabs(check: (container: HTMLElement, resolve: () => void) => 
       }),
     },
     projects: {
-      list: async () => [project],
+      list: async () => [project, { ...project, id: 'other', path: '/second', primaryFolder: '/second', folders: ['/second'] }],
       listWorktrees: empty,
-      listAgentWorktrees: async () => [{ id: 'existing', projectId: project.id, cwd: project.primaryFolder }],
+      listAgentWorktrees: vi.fn(async () => [{ id: 'existing', projectId: project.id, cwd: project.primaryFolder }]),
+      listTrashedAgentWorktrees: vi.fn(empty),
     },
+    projectTools: { request: vi.fn() },
     headless: { run: vi.fn(), readSession, listSessions: empty, onEvent: subscribe },
     sessions: { list: empty, onChanged: subscribe },
     agent: { list: empty, onEvent: subscribe },
@@ -223,11 +232,20 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab [role="tab"]')!.click())
     const pending = deferred<{ ownerProjectId: string; cwd: string }[]>()
     trash.mockReturnValueOnce(pending.promise)
+    const toolsToggle = toolsButton(container)
+    await act(async () => toolsToggle.click())
+    expect(container.querySelector('.project-tools')).not.toBeNull()
     list.mockClear()
     read.mockClear()
     let opening!: Promise<void>
     act(() => { opening = openHistory(entry) })
     expect(highlighted(container)).toBe(entry.id)
+    expect(container.querySelector('.headless-history-loading, .headless-history-content[inert]')).toBeNull()
+    expect(container.querySelector('#workbench-project-tools-button')).toBe(toolsToggle)
+    expect(toolsToggle.disabled).toBe(false)
+    expect(toolsToggle.getAttribute('aria-expanded')).toBe('true')
+    await act(async () => toolsToggle.click())
+    expect(container.querySelector('.project-tools')).toBeNull()
     const preview = visibleTab(container)
     expect(preview?.getAttribute('data-headless-tab')).toBe('history-tree-session')
     expect(preview?.hasAttribute('inert')).toBe(true)
@@ -245,6 +263,8 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
       else pending.resolve(archived ? [{ ownerProjectId: 'owner', cwd: entry.cwd }] : [])
       await opening
     })
+    expect(container.querySelector('.project-tools')).toBeNull()
+    expect(toolsToggle.disabled).toBe(false)
     expect(container.querySelector('[data-headless-tab][inert], [data-headless-tab][aria-busy]')).toBeNull()
     if (outcome === 'navigate' || outcome === 'failure') {
       expect(visibleTab(container)?.getAttribute('data-headless-tab')).toBe(outcome === 'navigate' ? 'second' : 'first')
@@ -259,5 +279,140 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
     expect(visibleTab(container)?.querySelector('textarea')).toBe(archived ? null : editor)
     expect(Boolean(visibleTab(container)?.querySelector('[data-archive]'))).toBe(archived)
     expect(read).not.toHaveBeenCalled()
+  })
+})
+
+const tree = { ...summary, id: 'tree', cwd: '/tree', title: 'Tree conversation' }
+
+it('keeps the rail in place and allows project tools during same-project history switches', async () => {
+  await withTabs(async (container, resolve) => {
+    const toolsToggle = toolsButton(container)
+    const clock = toolsToggle.previousElementSibling
+    const ide = clock?.previousElementSibling
+    expect(ide?.matches('.desktop-ide-menu')).toBe(true)
+    expect(clock?.matches('.long-run-panel--rail')).toBe(true)
+    await act(async () => toolsToggle.click())
+    const panel = container.querySelector('#workbench-project-tools')
+    expect(panel).not.toBeNull()
+    const openings: Promise<void>[] = []
+    for (const target of [tree, summary]) {
+      act(() => { openings.push(openHistory(target)) })
+      expect(container.querySelector('#workbench-project-tools-button')).toBe(toolsToggle)
+      expect(toolsToggle.previousElementSibling).toBe(clock)
+      expect(clock?.previousElementSibling).toBe(ide)
+      expect(toolsToggle.disabled).toBe(false)
+      expect(container.querySelector('#workbench-project-tools')).toBe(panel)
+    }
+    await act(async () => { resolve(); await Promise.all(openings) })
+    expect(highlighted(container)).toBe(summary.id)
+    expect(toolsToggle.disabled).toBe(false)
+    expect(container.querySelector('#workbench-project-tools')).toBe(panel)
+    await act(async () => toolsToggle.click())
+    expect(container.querySelector('.project-tools')).toBeNull()
+  })
+})
+
+it('shows only the latest target while sharing pending checks and blocking old input', async () => {
+  await withTabs(async (container, resolve) => {
+    const projects = window.prime!.projects
+    vi.mocked(projects.listAgentWorktrees!).mockClear()
+    vi.mocked(projects.listTrashedAgentWorktrees!).mockClear()
+    let openings!: Promise<void>[]
+    await act(async () => {
+      openings = [openHistory(tree), openHistory({ ...tree, id: 'latest', title: 'Latest' })]
+    })
+    expect(container.querySelector('[data-pending="latest"]')).not.toBeNull()
+    expect(container.querySelectorAll('.headless-history-loading')).toHaveLength(1)
+    expect(container.querySelector('.headless-history-loading')?.textContent).toContain('Latest')
+    expect(container.querySelector('.headless-history-content[hidden][inert] textarea')).not.toBeNull()
+    expect(projects.listAgentWorktrees).toHaveBeenCalledTimes(1)
+    expect(projects.listTrashedAgentWorktrees).toHaveBeenCalledTimes(1)
+    await act(async () => { resolve(); await Promise.all(openings) })
+    expect(container.querySelector('.headless-history-loading, [data-pending], [data-headless-tab="history-tree"]')).toBeNull()
+    expect(container.querySelector('[data-headless-tab="history-latest"]:not([hidden])')).not.toBeNull()
+  })
+})
+
+it.each(['cancel', 'navigate', 'failed'])('clears pending worktree history on %s', async (action) => {
+  await withTabs(async (container, resolve) => {
+    let opening!: Promise<void>
+    await act(async () => { opening = openHistory({ ...tree, id: action }) })
+    const toolsToggle = toolsButton(container)
+    expect(toolsToggle.disabled).toBe(false)
+    expect(container.querySelector('.headless-history-loading')).not.toBeNull()
+    if (action !== 'failed') {
+      await act(async () => container.querySelector<HTMLButtonElement>(action === 'cancel'
+        ? '.headless-history-loading button' : '#workbench-worktree-trash-button')!.click())
+      expect(container.querySelector('.headless-history-loading')).toBeNull()
+    }
+    await act(async () => { resolve(); await opening })
+    expect(toolsToggle.disabled).toBe(false)
+    expect(container.querySelector('#workbench-project-tools')).toBeNull()
+    expect(window.prime?.projectTools?.request).not.toHaveBeenCalled()
+    expect(container.querySelector('.headless-history-loading, [data-pending], .headless-history-content[inert]')).toBeNull()
+    expect(container.querySelector('[data-headless-tab="first"]:not([hidden])')).not.toBeNull()
+  })
+})
+
+it.each(['trash', 'released'])('keeps %s history read-only', async (reason) => {
+  await withTabs(async (container, resolve) => {
+    const projects = window.prime!.projects
+    vi.mocked(projects.listAgentWorktrees!).mockResolvedValueOnce([
+      { id: 'isolated', projectId: 'isolated', cwd: tree.cwd, released: reason === 'released' } as AgentWorktreeRecord,
+    ])
+    if (reason === 'trash') vi.mocked(projects.listTrashedAgentWorktrees!).mockResolvedValueOnce([
+      { ownerProjectId: tree.projectId, cwd: tree.cwd } as AgentWorktreeTrashEntry,
+    ])
+    await act(async () => { resolve(); await openHistory(tree) })
+    expect(container.querySelector('[data-headless-tab="history-tree"]:not([hidden]) [data-archive]')).not.toBeNull()
+  })
+})
+
+it('blocks input for uncached primary history and reuses the loaded session', async () => {
+  await withTabs(async (container, resolve) => {
+    let opening!: Promise<void>
+    await act(async () => { opening = openHistory(summary) })
+    expect(container.querySelector('.headless-history-loading')?.textContent).toContain(summary.title)
+    expect(container.querySelector('.headless-history-content[hidden][inert] textarea')).not.toBeNull()
+    await act(async () => { resolve(); await opening })
+    const read = vi.mocked(window.prime!.headless!.readSession!)
+    read.mockClear()
+    await act(async () => openHistory(summary))
+    expect(read).not.toHaveBeenCalled()
+    expect(container.querySelector('.headless-history-loading, .headless-history-content[inert]')).toBeNull()
+  })
+})
+
+it('cancels a cross-project history open when Bot collapses', async () => {
+  await withTabs(async (container, resolve) => {
+    let opening!: Promise<void>
+    await act(async () => { opening = openHistory({ ...tree, projectId: 'other' }) })
+    expect(container.querySelector('[data-pending="tree"]')).not.toBeNull()
+    expect(toolsButton(container).disabled).toBe(true)
+    const toggle = container.querySelector<HTMLButtonElement>('[data-testid="toggle-headless-workspace"]')!
+    await act(async () => toggle.click())
+    expect(container.querySelector('[data-pending]')).toBeNull()
+    await act(async () => { resolve(); await opening })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(container.querySelector('[data-project="owner"]')).not.toBeNull()
+  })
+})
+
+it.each(['trash', 'released'])('rechecks %s protection after a delayed session read', async (reason) => {
+  await withTabs(async (container, resolve) => {
+    const projects = window.prime!.projects
+    const record = { id: 'isolated', projectId: 'isolated', cwd: tree.cwd } as AgentWorktreeRecord
+    vi.mocked(projects.listAgentWorktrees!).mockResolvedValue([record])
+    let opening!: Promise<void>
+    await act(async () => { opening = openHistory(tree) })
+    if (reason === 'trash') {
+      vi.mocked(projects.listTrashedAgentWorktrees!).mockResolvedValue([
+        { ownerProjectId: tree.projectId, cwd: tree.cwd } as AgentWorktreeTrashEntry,
+      ])
+    } else {
+      vi.mocked(projects.listAgentWorktrees!).mockResolvedValue([{ ...record, released: true }])
+    }
+    await act(async () => { resolve(); await opening })
+    expect(container.querySelector('[data-headless-tab="history-tree"]:not([hidden]) [data-archive]')).not.toBeNull()
   })
 })

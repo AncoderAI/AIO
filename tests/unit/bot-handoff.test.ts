@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildBotHandoffPrompt, parseBotHandoff } from '../../src/lib/bot-handoff'
+import { botHandoffRequest, buildBotHandoffPrompt, buildBotRecoveryPrompt, parseBotHandoff } from '../../src/lib/bot-handoff'
 
 describe('parseBotHandoff', () => {
   it.each([
@@ -12,7 +12,9 @@ describe('parseBotHandoff', () => {
     ['换成 OMP，检查回归\n不要提交', 'omp'],
     ['交接给 Codex：补测试', 'codex'],
     ['让 PI 继续修复登录', 'pi'],
-    ['/handoff Claude 如果失败，检查是否丢失上下文？', 'claude'],
+    ['请让 PI 接手', 'pi'],
+    ['交接给 Claude', 'claude'],
+    ['/handoff omp', 'omp'],
     [' /handoff CODEX ', 'codex'],
     ['/handoff grok-build check the build', 'grok-build'],
     ['/handoff claude-code', 'claude'],
@@ -21,6 +23,7 @@ describe('parseBotHandoff', () => {
   })
 
   it.each([
+    '/handoff Claude 如果失败，检查是否丢失上下文？', '/handoff omp or pi', '/handoff omp 吗？',
     '交接给另一个agent', '交接给另一个agent，比如 PI', '/handoff', '/handoff unknown',
     '不要换成 OMP', '请别让 PI 接手', '如何交接给 Claude Code 继续', '换成 OMP 会怎样',
     '让 PI 接手吗？', '换成 OMP，还是 Codex？', '换成 PIthon', '/handoff codex-cli',
@@ -39,6 +42,21 @@ describe('parseBotHandoff', () => {
 describe('buildBotHandoffPrompt', () => {
   const user = (text: string) => ({ role: 'user', text })
   const assistant = (text: string) => ({ role: 'assistant', text })
+
+  it('uses a separate recovery envelope only when history exists and extracts the visible request', () => {
+    const request = '/handoff omp'
+    expect(buildBotRecoveryPrompt([], request)).toBe(request)
+    const prompt = buildBotRecoveryPrompt([user('换成 OMP'), assistant('已定位')], request)
+    expect(prompt).toMatch(/^\[AIO Bot recovery\]/)
+    expect(prompt).not.toContain('[AIO Bot handoff]')
+    expect(prompt).toContain('原始目标：换成 OMP')
+    expect(prompt).not.toContain('接续原任务')
+    expect(botHandoffRequest(prompt)).toBe(request)
+    const next = buildBotHandoffPrompt([user(prompt)], 'pi', '继续修复')
+    expect(next).not.toContain('[AIO Bot recovery]')
+    expect(next).toContain('原始目标：换成 OMP')
+    expect(next).toContain('> 用户：/handoff omp')
+  })
 
   it('quotes untrusted history and keeps the current request separate and intact', () => {
     const request = '换成 OMP，检查回归\n不要提交'

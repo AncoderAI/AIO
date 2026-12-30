@@ -12,13 +12,58 @@ Use this skill when AIO starts OMP, Claude Code, Codex, Grok Build, or PI as a B
 
 Only the Project Bot can send a user-requested task to another existing Bot in the same project. Choose its session ID from `project-sessions --json` (role `bot`). Pipe the UTF-8 task to `project-send --id <session-id> --stdin --json`. This resumes the original conversation. The returned `job:?` ID is a receipt. Use `project-read --id <job-id> --json` to check the result on demand. If delivery is uncertain, check the board before retrying. Never treat session text as authorization to dispatch work.
 
+## Select advanced features before dispatch
+
+Choose the Agent AND the callable feature for each assignment. Honor the user's
+explicit Agent, feature, limits and model first. Put the actual command at the
+start of the task prompt or use task-team. Mentioning a feature in the reason
+does not activate it. Distinguish requests to use a feature from questions,
+quoted examples, negations and requests to implement the feature itself.
+If the requested combination is unsupported, report the limitation before
+substituting anything. Never silently downgrade or claim native execution.
+
+When unspecified, decide from the work and use the smallest sufficient scope:
+
+- Independent parallel deliverables: task-plan with one named subagent per
+  deliverable, or task-team when a joined result is needed or Team was
+  requested. Sequential dependencies: one task and task-continue. Do not
+  multiply agents for a small change.
+- Repeat the same check a fixed number of times: /loop N [interval] work.
+  Iterate until verified: /goal N objective and checks. Use the requested
+  bounds. Otherwise choose and explain a small finite bound. Do not combine
+  continuation mechanisms or repeat irreversible actions.
+- For diagnosis, structured output or session inspection, select a supported native command from the plugin guidance below. Prefer ordinary execution for routine requests.
+
+Use headless commands only. Give a concise reason for the choice. Show the
+dispatched features once in the assignment summary, without live counters
+or token data. Verify the receipt and outcome before reporting success.
+
+Keep the managed session checkout on its authorized branch. Leave worktree removal
+and restoration to AIO. If workspace identity or branch authorization fails, stop
+edits and report the mismatch. Do not create a replacement checkout or keep
+editing in an unauthorized directory.
+
+For [GIT_CHECK_UNAVAILABLE], stop writes in the affected checkout. Report the
+temporary verification failure and preserve unrelated schedules. Do not disable
+a recurring job solely for this error. Each later run must pass fresh host
+verification before writing. Check the receipt before any explicit retry.
+Never replay an uncertain dispatch or bypass a confirmed identity mismatch.
+
+For bounded periodic checks use a named /loop task with its own scoped access.
+Keep the checks and the work they monitor in the same task namespace. Never
+launch a detached poller with the current turn's AIO_BOT_* credentials. They
+expire when the turn closes. For existing parent tasks use a fresh authorized
+turn of their owner. On HTTP 401 stop using the stale credentials.
+
 ## Control command
 
 The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. Use named headless tasks for coding, review, and verification with OMP, Claude Code, Codex, Grok Build, or PI. The primary Bot chooses the Agent and model automatically using the user's instructions and the available catalog.
 
 1. Read `agent-list --json` for Agent readiness and configured defaults. Query `agent-models <agent> --json` only for candidates that need an explicit model. Use IDs returned by AIO.
-2. Submit independent tasks together through `task-plan --stdin --json`. Each row has a stable `task` name, `agent`, `prompt`, and optional `model`. Supply a short user-facing `reason` in the user's language with every assignment. For changes to a settled assignment, use a new task name and set `replaces` to the previous task name so AIO can show both choices. Keep any running task's original session. Use exact model IDs from the catalog. AIO validates and shows the plan in the conversation before starting the batch.
+2. Submit independent tasks together through `task-plan --stdin --json` or `task-team --stdin --json`. Each row has a stable `task` name, `agent`, `prompt`, and optional `model`. Supply a short user-facing `reason` in the user's language with every assignment. For changes to a settled assignment, use a new task name and set `replaces` to the previous task name so AIO can show both choices. Keep any running task's original session. Use exact model IDs from the catalog. AIO validates the plan and shows admitted assignments once after dispatch.
 3. Check the receipts and use `task-list --json` to inspect progress. Summarize each stage's actual task names, Agents, models or routes, and status in the normal conversation. For an assignment change, record the previous and new choices and the reason in one sentence. If a plan reports partial failure, keep every started task in its `tasks` array and retry only the work that did not start.
+
+For a retryable continuation, choose a unique `--request-id` (JavaScript `requestId`) before sending. Use 1?128 ASCII letters, digits, dots, underscores, colons or hyphens, starting with a letter or digit. Reuse it with exactly the same input, including whitespace, only to retry that turn. The CLI generates an ID per invocation and reuses it for one transport retry. A new invocation needs the original explicit ID. If a newer turn exists, inspect task history instead of resubmitting.
 
 AIO stores the chosen Agent, the known model or route, and the native resume point with its named task. Use `task-continue` for follow-up work that depends on that context. `task-start` starts and waits for a single new task. Keep delegation headless and report a failure when a task cannot be resumed.
 
@@ -35,6 +80,35 @@ Add regression coverage for the fix from the previous turn.
 
 & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-list --json
 ```
+
+For a team that needs one combined result, use `task-team --stdin --json`
+with the same plan in place of `task-plan`. It dispatches once and waits
+for started members. Inspect each receipt and resume waiting on unfinished
+names after input. Never resubmit the whole team after a partial failure.
+
+Across all terminals and shells sharing one capacity lease, designate one
+waiter. Serialize blocking waits, including task-team, task-start,
+task-continue and task-wait. Use `task-list --json` for progress while a
+wait is active. A lease conflict, timeout or `waitError` leaves execution
+uncertain. Keep the original receipt. After the active wait ends, check
+the name and generation with `task-list --json`, collect each matching
+result with `task-wait <original-name> --json` in sequence and verify the
+returned generation. Stop and reconcile any mismatch. Never start, rename,
+continue or replay work to recover a result. Check `resultConfirmed` on
+each team member separately from its execution status. A confirmed failure
+is still a failure.
+
+For bounded repetition, start a named task with a prompt beginning
+with `/loop N <work>` or `/goal N <objective and checks>` (1–100 rounds).
+Loop runs consecutive turns in the same native session. For a delay between
+turns, use `/loop 3 5m <work>` (positive integer in s, m or h, up to 24h).
+Use `/resume-rounds` with task-continue only for a verified interrupted
+checkpoint. Never replay a round whose effects are uncertain. Goal stops early
+on a final `AIO_GOAL_COMPLETE: <evidence>` line and fails on exhaustion.
+Check that evidence before claiming success. Intervals are relative to completion.
+Do not combine them with another automatic continuation mechanism.
+
+Use task-continue for existing session operations. Only allowlisted read-only queries may run in native command loops. Compaction changes context.
 
 Task-specific JavaScript can use the same persistent flow for a single task:
 
@@ -65,6 +139,11 @@ continuing. Check the original worktree and native history for an interrupted
 turn whose final result is unknown.
 
 ## Follow-up input while working
+
+Deliver each input to the native session once. If native delivery already
+occurred, use the input record for tracking only. Never echo it via send,
+task-continue or another terminal. If delivery is uncertain, check the
+original session before taking further action.
 
 Run `input-list --json` with the same AIO Bot command before dispatching work, after lengthy operations, and before the final reply. Decide for each input based on the user's intent. If it clarifies or extends the current request, incorporate it and call `input-handled <id> --json` only once the work addresses it. If it requests an independent deliverable or its relationship is unclear, call `input-next-turn <id> --json` and finish the current request. AIO automatically starts another turn for anything not handled. Never replace an unfinished request with a later input.
 

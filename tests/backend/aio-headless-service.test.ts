@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
 import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
+import { buildAgentHandoffPrompt } from '../../src/lib/bot-handoff'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
 
@@ -11,6 +12,27 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('starts an ordinary handoff in the same directory without granting Bot capabilities', async () => {
+    const startCoding = vi.fn(async () => ({ ...runningSession('target-session'), cwd: '/worktree' }))
+    const prepareBot = vi.fn()
+    const bindBotConversation = vi.fn()
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding, prepareBot, bindBotConversation, cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const prompt = buildAgentHandoffPrompt([{ role: 'user', text: 'Original task' }], 'codex', 'Continue')
+    const job = await service.start({ pluginId: 'claude', projectId: 'isolated', cwd: '/worktree', prompt }, 'owner')
+    expect(job).toMatchObject({ cwd: '/worktree', projectId: 'isolated', resume: 'target-session' })
+    expect(job.role).toBeUndefined()
+    expect(job.botConversationId).toBeUndefined()
+    expect(prepareBot).not.toHaveBeenCalled()
+    expect(bindBotConversation).not.toHaveBeenCalled()
+    expect(startCoding).toHaveBeenCalledWith(
+      'claude', '/worktree', prompt, undefined, undefined, undefined, expect.any(Function),
+      undefined, '/bin/claude', undefined, undefined,
+    )
+  })
+
   it('reserves equivalent OMP paths during startup and releases them on failure', async () => {
     const startOmp = vi.fn(async () => { throw new Error('launch failed') })
     const service = new HeadlessService({
@@ -279,6 +301,31 @@ describe('headless coding CLI service', () => {
     expect(startCoding).not.toHaveBeenCalled()
     expect(capacityController.stats()).toMatchObject({ activeCount: 0, pendingCount: 0 })
     capacityController.close()
+  })
+
+  it.each([
+    ['managed', '请把当前工作树改成基于 release/next 分支重新创建', 'AIO_REPLACE_WORKTREE release/next', true],
+    ['managed', '为什么使用 release 分支？', '这里是原因。', false],
+    ['managed', '不要切换到 release', '我会保留当前工作树。', false],
+    ['managed', '解释下面的示例', '例如 AIO_REPLACE_WORKTREE release', false],
+    ['optional', '修改项目文件', 'AIO_REQUEST_WORKTREE', true],
+    ['optional', '分析项目', '不需要修改文件。', false],
+  ] as const)('forwards only a standalone Bot workspace decision for %s: %s', async (worktreeMode, prompt, answer, accepted) => {
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_plugin, _cwd, input, _images, _model, _resume, _admit, _env, _exe, _effort, _role, final) => {
+        expect(input).toContain(worktreeMode === 'managed' ? 'AIO_REPLACE_WORKTREE' : 'AIO_REQUEST_WORKTREE')
+        expect(input).toContain(prompt)
+        final?.(answer, 'native')
+        return runningSession()
+      },
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      prepareBot: async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', role: 'bot', worktreeMode, prompt })
+    service.onCodingSession({ ...runningSession(), status: 'idle', revision: 2 })
+    expect(service.get(job.id)?.worktreeRequest).toBe(accepted ? answer : undefined)
   })
 
   it('publishes a live dispatch summary and retains it through Bot completion', async () => {
@@ -1116,7 +1163,10 @@ describe('headless coding CLI service', () => {
       expect(job.botConversationId).toBe(botConversationId)
       expect(job).not.toHaveProperty('requestedBotConversationId')
       expect(resolveBotConversationId).toHaveBeenLastCalledWith(source, botConversationId, options.cwd, options.projectId)
-      expect(prepareBot).toHaveBeenLastCalledWith(options.cwd, options.projectId, botConversationId, expect.any(Function), expect.any(Function), expect.any(Function))
+      expect(prepareBot).toHaveBeenLastCalledWith(
+        options.cwd, options.projectId, botConversationId, expect.any(Function), expect.any(Function), expect.any(Function),
+        { pluginId: target, prompt: options.prompt, resume: undefined },
+      )
     }
     expect(starts).toEqual([undefined, undefined, undefined, undefined])
 

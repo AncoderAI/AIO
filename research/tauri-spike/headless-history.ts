@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { BOT_PROMPT_BOUNDARY, isAioBotPrompt, visibleHeadlessPrompt } from '../../src/lib/headlessPrompt'
+import { BOT_PROMPT_BOUNDARY, headlessTaskPrompt, isAioBotPrompt, visibleHeadlessPrompt } from '../../src/lib/headlessPrompt'
 import type { HeadlessSession, HeadlessSessionSummary, SessionRecord, TranscriptMessage } from '../../src/types/api'
 
 export { AIO_FOLLOW_UP_INTRO, isAioBotPrompt, visibleHeadlessPrompt } from '../../src/lib/headlessPrompt'
@@ -147,7 +147,7 @@ export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?
     const message = messages[index]
     if (message.role !== 'user' && message.role !== 'assistant') continue
     const raw = message.parts.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')
-    const text = message.role === 'user' ? visibleHeadlessPrompt(raw) : raw
+    const text = message.role === 'user' ? headlessTaskPrompt(raw) : raw
     const start = messageTime(message.startedAt)
     const end = messageTime(message.completedAt)
     const timestamp = end ?? messageTime(message.timestamp)

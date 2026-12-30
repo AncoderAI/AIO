@@ -1,15 +1,22 @@
+import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
+import * as currentCommands from '../../research/tauri-spike/project-bot/commands'
+import * as legacyCommands from '../../research/tauri-spike/project-bot-commands'
 import { lstat, mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { BotControlService } from '../../research/tauri-spike/bot-control'
 import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
 import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { type ProjectBotCommand, projectBotQuery } from '../../research/tauri-spike/project-bot-commands'
 import {
   checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope,
 } from '../../research/tauri-spike/project-bot-service'
+import { ProjectBotTerminalView as CurrentTerminalView } from '../../research/tauri-spike/project-bot/terminal-view'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'
+import { ProjectActivity } from '../../research/tauri-spike/project-activity'
+import { ProjectResults } from '../../research/tauri-spike/project-bot/results'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 
 const roots: string[] = []
@@ -59,6 +66,67 @@ async function fixture() {
 }
 
 describe('Project Bot scope', () => {
+  it('keeps a failed Bot readable after eviction without duplicating live jobs or bypassing grants', async () => {
+    const { deps, cwd, jobs, project } = await fixture()
+    const projectResults = new ProjectResults(new ProjectActivity(), vi.fn())
+    const job = { id: 'lost', projectId: project.id, cwd, pluginId: 'codex', role: 'bot', status: 'failed',
+      text: 'evidence', error: 'check failed' } as const
+    projectResults.bind(project.id, cwd, 'check', job)
+    const read = (command: ProjectBotCommand, params = '') => readProjectBot({ ...deps, projectResults },
+      { projectId: project.id, cwd }, command, projectBotQuery(command, new URLSearchParams(params)))
+    jobs.push(job)
+    expect(await read('project-board')).toMatchObject({ total: 1 })
+    jobs.pop()
+    expect(await read('project-board')).toMatchObject({ total: 1, rows: [{ id: 'job:lost', status: 'failed' }] })
+    expect(await read('project-read', 'id=job:lost')).toMatchObject({ text: 'evidence', error: 'check failed' })
+    projectResults.bind(project.id, cwd, 'other', { ...job, id: 'foreign', projectId: 'another' })
+    expect(await read('project-read', 'id=job:foreign')).toEqual({ available: false })
+  })
+
+  it('starts only an indexed same-project Bot through the project-send route', async () => {
+    const { deps, cwd, root } = await fixture()
+    const index = new BotConversationIndex(join(root, 'index.json'))
+    const sessions = new Map<string, Awaited<ReturnType<Dependencies['readSession']>>>()
+    for (const [resume, projectId, botConversationId] of [
+      ['self', 'owner', id], ['other', 'foreign', 'other'], ['original', 'owner', 'original'],
+    ] as const) {
+      await index.bind('codex', resume, projectId, cwd, botConversationId)
+      sessions.set(`coding:${resume}`, {
+        id: `coding:${resume}`, projectId, cwd, pluginId: 'codex', role: 'bot', botConversationId,
+        resume, title: '', updatedAt: '', messages: [],
+      })
+    }
+    const start = vi.fn(async (_target: Awaited<ReturnType<typeof projectBotTarget>>) => ({ id: 'job:started' }))
+    const service = new BotControlService(undefined, {
+      projectControl: new ProjectBotControl(join(root, 'pb-control.json')),
+      directory: '', createWorkspace: vi.fn(),
+      sendProjectBot: async (scope, sessionId, prompt) => start(await projectBotTarget({
+        ...deps, readSession: async (_, key) => sessions.get(key),
+      }, index, scope, sessionId, prompt)),
+    })
+    try {
+      const project = await service.prepare(cwd, 'owner', id, undefined, undefined, { projectBot: true })
+      const ordinary = await service.prepare(cwd, 'owner', 'ordinary')
+      const send = (env: Record<string, string>, target: string) => fetch(env.AIO_BOT_API_URL + '/v1/project-send', {
+        method: 'POST', headers: { authorization: `Bearer ${env.AIO_BOT_CAPABILITY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: target, prompt: 'continue' }),
+      })
+      expect((await send(ordinary.env, 'coding:original')).status).toBe(403)
+      for (const target of ['coding:self', 'coding:other']) {
+        const response = await send(project.env, target)
+        expect(response.status).toBe(400)
+        expect(await response.json()).toMatchObject({ error: expect.stringMatching(/another existing Bot/) })
+      }
+      expect(start).not.toHaveBeenCalled()
+      expect((await send(project.env, 'coding:original')).status).toBe(202)
+      expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        projectId: 'owner', cwd, resume: 'original', botConversationId: 'original', prompt: 'continue',
+      }))
+    } finally {
+      await service.stop()
+    }
+  })
+
   it('requires an indexed ordinary Bot in the owner grant and rejects self, spoofed and foreign sessions', async () => {
     const { deps, cwd, root } = await fixture()
     const index = new BotConversationIndex(join(root, 'index.json'))
@@ -120,6 +188,34 @@ describe('Project Bot scope', () => {
     else expect(result).toMatchObject({ rows: [{ status: 'released' }, { status: 'failed', dirty: true, changeCount: 3 }] })
   })
 
+  it('shows unconfirmed task recovery, dispatch correlation and errors on the board and detail views', async () => {
+    const { deps, cwd, project } = await fixture()
+    const task = {
+      ownerId: 'owner', task: 'recovering', agent: 'codex' as const, cwd, projectId: project.id,
+      status: 'failed' as const, generation: 1, createdAt: '2026-12-27T00:00:00Z', updatedAt: '2026-12-27T00:00:00Z',
+      model: 'gpt-project', dispatchId: 'dispatch-1', replaces: 'initial', unconfirmed: true as const,
+      error: 'AIO stopped while this task was running',
+    }
+    const depsWithTasks = {
+      ...deps, namedTasks: { projectTasks: async () => [task] },
+    } satisfies Dependencies
+    const scope = { cwd, projectId: project.id }
+    const board = await readProjectBot(depsWithTasks, scope, 'project-board',
+      projectBotQuery('project-board', new URLSearchParams())) as { rows: Record<string, unknown>[] }
+    const row = board.rows.find(({ task: name }) => name === 'recovering')
+    expect(row).toMatchObject({
+      id: expect.stringMatching(/^task:/), kind: 'task', task: 'recovering', status: 'failed', generation: 1,
+      model: 'gpt-project', dispatchId: 'dispatch-1', replaces: 'initial', unconfirmed: true,
+      error: 'AIO stopped while this task was running',
+    })
+    const detail = await readProjectBot(depsWithTasks, scope, 'project-read',
+      projectBotQuery('project-read', new URLSearchParams({ id: String(row?.id) })))
+    expect(detail).toMatchObject({
+      kind: 'task', task: 'recovering', dispatchId: 'dispatch-1', replaces: 'initial', unconfirmed: true,
+      error: 'AIO stopped while this task was running',
+    })
+  })
+
   it('limits discarded history to the exact owner job, provider, token and missing directory', async () => {
     const { tree, jobs, deps, query } = await fixture()
     const job = { ...tree, pluginId: 'codex' as const, resume: 'mine', status: 'completed' as const }
@@ -137,4 +233,16 @@ describe('Project Bot scope', () => {
     await query('project-sessions')
     expect(await ownsTranscript(deps.listSessions.mock.calls[1][0], tree.cwd, 'codex', 'mine')).toBe(false)
   })
+})
+
+it('keeps the Project Bot command compatibility entry on the same implementation', () => {
+  expect(Object.keys(legacyCommands).sort()).toEqual(Object.keys(currentCommands).sort())
+  expect(legacyCommands.projectBotQuery).toBe(currentCommands.projectBotQuery)
+  expect(legacyCommands.isProjectBotCommand).toBe(currentCommands.isProjectBotCommand)
+  expect(legacyCommands.isProjectSessionId).toBe(currentCommands.isProjectSessionId)
+  expect(legacyCommands.PROJECT_BOT_COMMANDS).toBe(currentCommands.PROJECT_BOT_COMMANDS)
+})
+
+it('keeps the terminal view compatibility entry on the same class', () => {
+  expect(ProjectBotTerminalView).toBe(CurrentTerminalView)
 })

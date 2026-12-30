@@ -12,6 +12,9 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim()
 }
 
+// These scenarios perform two integration passes against real Git worktrees.
+const twoDeliveryTimeout = process.platform === 'win32' ? 60_000 : 30_000
+
 describe('automatic session delivery', () => {
   let root: string
   let repo: string
@@ -70,7 +73,7 @@ describe('automatic session delivery', () => {
     } finally {
       await dispose(one, two)
     }
-  }, 30_000)
+  }, twoDeliveryTimeout)
 
   it('queues a newer completion while the previous delivery is still verifying', async () => {
     const record = session('concurrent')
@@ -190,7 +193,7 @@ describe('automatic session delivery', () => {
     } finally {
       await dispose(record)
     }
-  }, 30_000)
+  }, twoDeliveryTimeout)
 
   it('does not replace a newer pinned delivery with an older commit', async () => {
     const record = session('stale-pin')
@@ -466,7 +469,7 @@ describe('automatic session delivery', () => {
     } finally {
       await dispose(record)
     }
-  }, 30_000)
+  }, twoDeliveryTimeout)
 
   it('replaces a clean retained integration when a newer delivery is published', async () => {
     const record = session('newer-delivery')
@@ -491,7 +494,7 @@ describe('automatic session delivery', () => {
     } finally {
       await dispose(record)
     }
-  }, 30_000)
+  }, twoDeliveryTimeout)
 
   it('keeps a retained integration paired with its delivery while a newer delivery is pinned', async () => {
     const record = session('pinned-newer-delivery')

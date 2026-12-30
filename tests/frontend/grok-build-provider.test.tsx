@@ -81,8 +81,23 @@ describe('Grok Build in AIO', () => {
       expect(menuItem()?.disabled).toBe(false)
       await act(async () => { menuItem()!.click() })
       expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('Grok Build Bot')
+      expect(createAgentWorktree).not.toHaveBeenCalled()
+      const botInput = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+      const sendBotInput = async (text: string) => {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(botInput, text)
+          botInput.dispatchEvent(new Event('input', { bubbles: true }))
+        })
+        await act(async () => botInput.form!.requestSubmit())
+      }
+      await sendBotInput('/worktree main')
+      expect(run).not.toHaveBeenCalled()
       await vi.waitFor(() => expect(container.querySelector('[data-role="bot"]')?.getAttribute('data-worktree-id')).toBe('grok-tree-1'))
-      expect(createAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', { kind: 'headless', agent: 'grok-build', role: 'bot' })
+      expect(createAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', { kind: 'headless', agent: 'grok-build', role: 'bot', baseBranch: 'main' })
+      await sendBotInput('Explain /handoff codex')
+      expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        pluginId: 'grok-build', role: 'bot', worktreeId: 'grok-tree-1', prompt: 'Explain /handoff codex',
+      }), expect.any(Function), expect.any(AbortSignal))
       await click('[data-testid="headless-new-runtime"] button')
       expect(menuItem()?.disabled).toBe(false)
       await act(async () => { menuItem()!.click() })
@@ -111,7 +126,7 @@ describe('Grok Build in AIO', () => {
       expect(run).toHaveBeenCalledWith(expect.objectContaining({
         pluginId: 'grok-build', projectId: 'grok-project-2', cwd: 'C:\\repo.worktrees\\grok-build-2',
         worktreeId: 'grok-tree-2', model: 'model-a',
-      }), expect.any(Function))
+      }), expect.any(Function), expect.any(AbortSignal))
       await click('[role="tab"][aria-label^="Grok Build Bot"]')
       expect(container.querySelector(picker)?.textContent).toContain('AIO default model')
       await click(picker)

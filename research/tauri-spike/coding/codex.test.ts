@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { applyCodingActivityUpdate } from '../../../src/lib/coding-activities'
 import type { CodingActivity } from '../../../src/types/coding'
@@ -73,6 +73,12 @@ const fakeServer = [
   "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
   "    } else if (prompt === 'steer') {",
   "      send({ method: 'item/agentMessage/delta', params: { delta: 'before ', itemId: 'active', threadId, turnId: 'turn-1' } })",
+  "    } else if (prompt === 'resolved-first') {",
+  "      send({ method: 'serverRequest/resolved', params: { threadId, requestId: 17 } })",
+  "      send({ id: 17, method: 'item/commandExecution/requestApproval', params: { command: 'old', threadId, turnId: 'turn-1' } })",
+  "      send({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { command: 'fresh', threadId, turnId: 'turn-1' } })",
+  "    } else if (prompt === 'decline-replay') {",
+  "      send({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { command: 'restricted', additionalPermissions: {}, threadId, turnId: 'turn-1' } })",
   "    } else if (prompt === 'cancel') {",
   "      const worker = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 5000)'], { stdio: 'ignore', windowsHide: true })",
   "      send({ method: 'item/agentMessage/delta', params: { delta: String(worker.pid), itemId: 'i', threadId: frame.params.threadId, turnId: 'turn-1' } })",
@@ -81,6 +87,13 @@ const fakeServer = [
   "    }",
   "  } else if (frame.id === 'approval-1') {",
   "    if (frame.result?.decision !== 'decline') process.exit(13)",
+  "    if (prompt === 'decline-replay') {",
+  "      send({ id: frame.id, method: 'item/commandExecution/requestApproval', params: { command: 'old', threadId, turnId: 'turn-1' } })",
+  "    }",
+  "    if (prompt === 'approve' || prompt === 'reject') {",
+  "      send({ method: 'serverRequest/resolved', params: { threadId, requestId: frame.id } })",
+  "      send({ id: frame.id, method: 'item/commandExecution/requestApproval', params: { command: 'echo test', threadId, turnId: 'turn-1' } })",
+  "    }",
   "    send({ method: 'error', params: { threadId, turnId: 'turn-1', willRetry: true, error: { message: 'Reconnecting... 2/5' } } })",
   "    send({ method: 'item/agentMessage/delta', params: { delta: 'hello ', itemId: 'i', threadId, turnId: 'turn-1' } })",
   "    send({ method: 'item/agentMessage/delta', params: { delta: 'world', itemId: 'i', threadId, turnId: 'turn-1' } })",
@@ -106,7 +119,13 @@ const fakeServer = [
 
 const fixtureDirectories: string[] = []
 
+beforeEach(() => {
+  // Only tests that explicitly supply a Bot capability should observe one.
+  vi.stubEnv('AIO_BOT_CAPABILITY', undefined)
+})
+
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const cwd of fixtureDirectories.splice(0)) {
     await rm(join(cwd, 'app-server'), { force: true })
     await rm(join(cwd, 'events.log'), { force: true })
@@ -116,7 +135,7 @@ afterEach(async () => {
   }
 })
 
-async function fixture(): Promise<{ cwd: string; executable: string }> {
+async function fixture(projectApproval = false): Promise<{ cwd: string; executable: string }> {
   const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-adapter-'))
   fixtureDirectories.push(cwd)
   const script = fakeServer
@@ -126,7 +145,13 @@ async function fixture(): Promise<{ cwd: string; executable: string }> {
     .replaceAll("'model:' + frame.params.model + '" + String.fromCharCode(10) + "'", "'model:' + frame.params.model + String.fromCharCode(10)")
     .replaceAll("'thread/resume" + String.fromCharCode(10) + "'", "'thread/resume' + String.fromCharCode(10)")
     .replaceAll("'turn/start" + String.fromCharCode(10) + "'", "'turn/start' + String.fromCharCode(10)")
-  await writeFile(join(cwd, 'app-server'), script, 'utf8')
+  const server = projectApproval ? script
+    .replaceAll("approvalPolicy !== 'never'", "approvalPolicy !== 'on-request'")
+    .replaceAll("sandbox !== 'danger-full-access'", "sandbox !== 'workspace-write'")
+    .replace("policy.type !== 'dangerFullAccess'", "policy.type !== 'workspaceWrite'")
+    .replace("itemId: 'tool', startedAtMs", "command: 'echo test', itemId: 'tool', startedAtMs")
+    .replace("decision !== 'decline'", "decision !== (prompt === 'approve' ? 'accept' : 'decline')") : script
+  await writeFile(join(cwd, 'app-server'), server, 'utf8')
   return { cwd, executable: process.execPath }
 }
 
@@ -174,6 +199,34 @@ describe('Codex app-server adapter', () => {
     expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world', finalText: 'hello world' })
     expect(deltas).toEqual(['hello ', 'world'])
     expect(progress).toEqual(['connecting', 'waiting', 'reconnecting'])
+  })
+
+  it.each(['approve', 'reject'])('routes a project command only once even after native replay (%s)', async (prompt) => {
+    const { cwd, executable } = await fixture(true)
+    const resources: string[] = []
+    await expect(runCodex({
+      cwd, executable, prompt, signal: new AbortController().signal, onDelta: () => undefined,
+      onApproval: request => {
+        resources.push(request.resource)
+        queueMicrotask(() => request.respond(prompt === 'approve'))
+        return () => {}
+      },
+    })).resolves.toMatchObject({ text: 'hello world' })
+    expect(resources).toEqual([JSON.stringify([cwd, 'echo test'])])
+  })
+
+  it.each(['resolved-first', 'decline-replay'])('keeps terminal requests closed during %s', async prompt => {
+    const { cwd, executable } = await fixture(true)
+    const resources: string[] = []
+    await expect(runCodex({
+      cwd, executable, prompt, signal: new AbortController().signal, onDelta: () => undefined,
+      onApproval: request => {
+        resources.push(request.resource)
+        if (request.resource === JSON.stringify([cwd, 'fresh'])) queueMicrotask(() => request.respond(false))
+        return () => {}
+      },
+    })).resolves.toMatchObject({ text: 'hello world' })
+    expect(resources).toEqual(prompt === 'resolved-first' ? [JSON.stringify([cwd, 'fresh'])] : [])
   })
 
   it('sends image inputs through the native app-server protocol', async () => {
@@ -282,25 +335,28 @@ describe('Codex app-server adapter', () => {
     const { cwd, executable } = await fixture()
     const launches: unknown[] = []
     const runner = createCodexRunner({ idleMs: 60_000, onLaunch: (launch) => { launches.push(launch) } })
-    const first = await runner.run({
-      executable, cwd, prompt: 'normal', model: 'route-a', codexReasoningEffort: 'low',
-      signal: new AbortController().signal, onDelta: () => undefined,
-    })
-    const deltas: string[] = []
-    const second = await runner.run({
-      executable, cwd, prompt: 'completed-only', nativeId: first.nativeId, model: 'route-b', codexReasoningEffort: 'high',
-      signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
-    })
-    expect(second).toEqual({ nativeId: first.nativeId, text: 'only final', finalText: 'only final' })
-    expect(deltas).toEqual(['only final'])
-    expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
-      'initialize', 'thread/start', 'model:route-a', 'turn/start', 'turn/start',
-    ])
-    expect(launches).toEqual([{ agent: 'codex', cwd }])
-    expect((await readFile(join(cwd, 'turn-models.log'), 'utf8')).trim().split('\n')).toEqual([
-      `${first.nativeId}:route-a:low`, `${first.nativeId}:route-b:high`,
-    ])
-    await runner.close()
+    try {
+      const first = await runner.run({
+        executable, cwd, prompt: 'normal', model: 'route-a', codexReasoningEffort: 'low',
+        signal: new AbortController().signal, onDelta: () => undefined,
+      })
+      const deltas: string[] = []
+      const second = await runner.run({
+        executable, cwd, prompt: 'completed-only', nativeId: first.nativeId, model: 'route-b', codexReasoningEffort: 'high',
+        signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
+      })
+      expect(second).toEqual({ nativeId: first.nativeId, actualModel: 'route-b', text: 'only final', finalText: 'only final' })
+      expect(deltas).toEqual(['only final'])
+      expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
+        'initialize', 'thread/start', 'model:route-a', 'turn/start', 'turn/start',
+      ])
+      expect(launches).toEqual([{ agent: 'codex', cwd }])
+      expect((await readFile(join(cwd, 'turn-models.log'), 'utf8')).trim().split('\n')).toEqual([
+        `${first.nativeId}:route-a:low`, `${first.nativeId}:route-b:high`,
+      ])
+    } finally {
+      await runner.close()
+    }
   })
 
   it('lists visible Codex models over all catalog pages without opening a thread', async () => {

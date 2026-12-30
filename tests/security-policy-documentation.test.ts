@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest'
 
 const policyPath = resolve('.github/SECURITY.md')
 const readmePath = resolve('README.md')
-const securityModelPath = resolve('docs/security.md')
+const securityModelPath = resolve('.github/security-model.md')
 const policy = readFileSync(policyPath, 'utf8')
 const readme = readFileSync(readmePath, 'utf8')
 const securityModel = readFileSync(securityModelPath, 'utf8')
@@ -22,7 +22,7 @@ describe('repository security policy', () => {
   test('uses GitHub-recognized placement and identifies supported versions', () => {
     expect(existsSync(policyPath)).toBe(true)
     expect(policy).toContain('# Security Policy')
-    expect(policy).toMatch(/latest (?:AncoderWork )?release/i)
+    expect(policy).toContain('Security fixes are provided for the latest GooeyPi release published on GitHub Releases.')
     expect(policy).toContain('| Earlier releases | No |')
   })
 
@@ -52,8 +52,8 @@ describe('repository security policy', () => {
   })
 
   test('is linked from the README and technical security model without broken local links', () => {
-    expect(readme).toContain('[security policy](.github/SECURITY.md)')
-    expect(securityModel).toContain('[vulnerability reporting policy](../.github/SECURITY.md)')
+    expect(readme).toContain('[安全政策](.github/SECURITY.md)')
+    expect(securityModel).toContain('[vulnerability reporting policy](SECURITY.md)')
 
     for (const [sourcePath, source] of [
       [policyPath, policy],

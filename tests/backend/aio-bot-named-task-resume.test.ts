@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -502,6 +502,38 @@ describe('named Bot task continuation', () => {
     expect(createCount).toBe(5)
   })
 
+  it('deduplicates continuation receipts across a restart and rejects stale generations', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-replay-'))
+    directories.push(directory)
+    const statePath = join(directory, 'tasks.json')
+    const run = vi.fn(async (turn: NamedBotTaskRun) => ({ resume: 'session', text: turn.prompt }))
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
+    const tasks = namedTasks(statePath, runners)
+    const first = control(tasks)
+    const bot = await first.prepare(directory, 'project', 'owner')
+    const post = (env: Record<string, string>, requestId: string, prompt = 'check') =>
+      request(env, '/v1/tasks/demo/input', { method: 'POST', body: JSON.stringify({ prompt, requestId }) })
+    await tasks.start('owner', directory, 'project', { task: 'demo', agent: 'codex', prompt: 'init', environment: {} })
+    await tasks.wait('owner', 'demo', 1, 2000)
+    expect((await post(bot.env, 'bad id')).status).toBe(400)
+    expect((await post(bot.env, 'turn-2')).status).toBe(202)
+    await tasks.wait('owner', 'demo', 2, 2000)
+    await first.stop()
+    const restored = namedTasks(statePath, runners)
+    const { env } = await control(restored).prepare(directory, 'project', 'owner')
+    expect(await (await post(env, 'turn-2')).json()).toMatchObject({
+      generation: 2, status: 'idle', lastResult: 'check', replayed: true,
+    })
+    expect((await post(env, 'turn-2', 'check ')).status).toBe(409)
+    expect((await post(env, 'turn-3')).status).toBe(202)
+    await restored.wait('owner', 'demo', 3, 2000)
+    expect((await post(env, 'turn-2')).status).toBe(409)
+    expect(run).toHaveBeenCalledTimes(3)
+    await restored.start('other', directory, 'project', { task: 'demo', agent: 'codex', prompt: 'init', environment: {} })
+    await restored.wait('other', 'demo', 1, 2000)
+    expect(await restored.continue('other', 'demo', 'different', { requestId: 'turn-2' })).toMatchObject({ generation: 2 })
+  })
+
   it('rejects concurrent turns and keeps a continuation point after a provider failure', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-bot-named-conflict-'))
     directories.push(directory)
@@ -525,7 +557,11 @@ describe('named Bot task continuation', () => {
     })
     await vi.waitFor(async () => expect(await tasks.get('owner', 'shared')).toMatchObject({ status: 'idle' }))
 
-    await tasks.continue('owner', 'shared', 'wait', {})
+    await tasks.continue('owner', 'shared', 'wait', { requestId: 'wait-id' })
+    const releaseDuplicate = vi.fn()
+    await expect(tasks.continue('owner', 'shared', 'wait', { requestId: 'wait-id', onSettled: releaseDuplicate }))
+      .resolves.toMatchObject({ generation: 2, status: 'running', replayed: true })
+    expect(releaseDuplicate).toHaveBeenCalledOnce()
     await vi.waitFor(() => expect(continueTurn).toBe(true))
     await expect(tasks.continue('owner', 'shared', 'overlap', {})).rejects.toThrow('already running')
     release?.()
@@ -545,6 +581,125 @@ describe('named Bot task continuation', () => {
     await vi.waitFor(async () => expect(await tasks.get('owner', 'shared')).toMatchObject({
       status: 'failed', error: 'The Agent returned a different continuation point for this named Bot task',
     }))
+  })
+
+  it('keeps an interrupted dispatch visible and unconfirmed across restart without resending it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-dispatch-restart-'))
+    directories.push(directory)
+    const statePath = join(directory, 'state.json')
+    const { dev, ino, birthtimeMs } = await lstat(directory, { bigint: true })
+    const identity = {
+      version: 1 as const, kind: 'directory' as const, realPath: directory,
+      device: String(dev), inode: String(ino), birthtimeMs: Number(birthtimeMs),
+    }
+    const resolveWorkspace: NamedBotWorkspaceResolver = async () => identity
+    const firstRun = vi.fn(async (turn: NamedBotTaskRun) => {
+      if (turn.prompt === 'initial') {
+        turn.onResume('native-previous')
+        return { resume: 'native-previous', text: 'ready' }
+      }
+      turn.onResume('native-dispatch-crash')
+      return new Promise<{ resume: string; text: string }>((_resolve, reject) => {
+        turn.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    })
+    const first = namedTasks(statePath, {
+      omp: firstRun, claude: firstRun, codex: firstRun, pi: firstRun, 'grok-build': firstRun,
+    }, resolveWorkspace)
+    const catalog = {
+      listAgents: async () => [{ id: 'codex' as const, label: 'Codex', ready: true, defaultModel: 'gpt-project' }],
+      listModels: async () => [{ id: 'gpt-project', label: 'Project fixture' }],
+    }
+    const firstControl = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(), namedTasks: first, catalog,
+    })
+    controls.push(firstControl)
+    const firstBot = await firstControl.prepare(directory, 'project', 'owner')
+    expect((await request(firstBot.env, '/v1/tasks', {
+      method: 'POST', body: JSON.stringify({ task: 'previous', agent: 'codex', prompt: 'initial' }),
+    })).status).toBe(202)
+    await first.wait('owner', 'previous', 1, 5000)
+    const planBody = {
+      requestId: 'dispatch-restart',
+      tasks: [{ task: 'recovering', agent: 'codex', prompt: 'work', replaces: 'previous' }],
+    }
+    const started = await request(firstBot.env, '/v1/task-plans', {
+      method: 'POST', body: JSON.stringify(planBody),
+    })
+    expect(started.status).toBe(202)
+    expect(await started.json()).toMatchObject({
+      id: 'dispatch-restart', status: 'started',
+      tasks: [{ task: 'recovering', status: 'running', dispatchId: 'dispatch-restart', replaces: 'previous' }],
+    })
+    await vi.waitFor(async () => {
+      expect(await readFile(statePath, 'utf8')).toContain('"resume": "native-dispatch-crash"')
+    })
+    const snapshot = await readFile(statePath, 'utf8')
+    await firstControl.stop()
+    controls.splice(controls.indexOf(firstControl), 1)
+    await first.close()
+    await writeFile(statePath, snapshot)
+
+    const secondRun = vi.fn(async (turn: NamedBotTaskRun) => ({ resume: turn.resume ?? 'native', text: 'resent' }))
+    const reconcile = vi.fn(async () => ({}))
+    const restored = new NamedBotTaskService(statePath, {
+      omp: secondRun, claude: secondRun, codex: secondRun, pi: secondRun, 'grok-build': secondRun,
+    }, resolveWorkspace, { reconcile })
+    taskServices.push(restored)
+    const prior = await restored.findDispatch('owner', 'dispatch-restart')
+    expect(prior?.hash).toMatch(/^[a-f0-9]{64}$/)
+    expect(prior?.tasks).toMatchObject([{
+      task: 'recovering', status: 'failed', generation: 1, dispatchId: 'dispatch-restart',
+      replaces: 'previous', unconfirmed: true, error: 'AIO stopped while this task was running',
+    }])
+    expect(await restored.list('owner')).toEqual(expect.arrayContaining([expect.objectContaining({
+      task: 'recovering', status: 'failed', unconfirmed: true, dispatchId: 'dispatch-restart',
+    })]))
+    expect(await restored.listResults('owner')).toEqual(expect.arrayContaining([expect.objectContaining({
+      task: 'recovering', generation: 1, unconfirmed: true,
+      dispatchId: 'dispatch-restart', replaces: 'previous',
+    })]))
+
+    const restartedControl = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(), namedTasks: restored, catalog,
+    })
+    controls.push(restartedControl)
+    const restoredBot = await restartedControl.prepare(directory, 'project', 'owner')
+    const replay = await request(restoredBot.env, '/v1/task-plans', {
+      method: 'POST', body: JSON.stringify(planBody),
+    })
+    expect(replay.status).toBe(202)
+    expect(await replay.json()).toMatchObject({
+      id: 'dispatch-restart', status: 'started', replayed: true,
+      tasks: [{
+        task: 'recovering', status: 'failed', dispatchId: 'dispatch-restart', replaces: 'previous', unconfirmed: true,
+      }],
+    })
+    expect(secondRun).not.toHaveBeenCalled()
+    await restored.recoverInterrupted()
+    expect(reconcile).toHaveBeenCalledOnce()
+    expect(secondRun).not.toHaveBeenCalled()
+    expect(await restored.get('owner', 'recovering')).toMatchObject({
+      status: 'failed', unconfirmed: true, dispatchId: 'dispatch-restart', replaces: 'previous',
+    })
+  })
+
+  it('does not reserve a continuation ID when its admission cannot be saved', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-receipt-'))
+    directories.push(directory)
+    const statePath = join(directory, 'state.json')
+    const run = vi.fn(async () => ({ resume: 'native', text: 'done' }))
+    const tasks = namedTasks(statePath, { omp: run, claude: run, codex: run, pi: run, 'grok-build': run })
+    await tasks.start('owner', directory, 'project', { task: 'demo', agent: 'codex', prompt: 'first', environment: {} })
+    await tasks.waitForProject('project')
+    const persist = vi.spyOn(tasks as unknown as { persist(): Promise<void> }, 'persist')
+    persist.mockRejectedValueOnce(new Error('disk full'))
+    const retry = () => tasks.continue('owner', 'demo', 'check', { requestId: 'retry' })
+    await expect(retry()).rejects.toThrow('disk full')
+    expect(run).toHaveBeenCalledTimes(1)
+    await expect(retry()).resolves.toMatchObject({ generation: 2, status: 'running' })
+    await tasks.waitForProject('project')
+    expect(run).toHaveBeenCalledTimes(2)
   })
 
   it('rolls back failed admission and retries persistence after a temporary write failure', async () => {
@@ -697,6 +852,72 @@ describe('named Bot task continuation', () => {
     expect(resumed.tasks).toHaveLength(3)
     expect(resumed.tasks.every((task: { status: string; generation: number }) =>
       task.status === 'idle' && task.generation === 2)).toBe(true)
+  })
+
+  it('excludes disputed usage even when the second owner only saved a checkpoint', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-usage-claims-'))
+    directories.push(cwd)
+    const file = join(cwd, 'tasks.json')
+    const run: NamedBotTaskRunner = async ({ onResume, prompt }) => {
+      onResume('shared')
+      if (prompt === 'fail') throw new Error('failed after checkpoint')
+      return { resume: 'shared', text: 'done' }
+    }
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
+    const service = namedTasks(file, runners)
+    const start = async (project: string, agent: 'codex' | 'pi', prompt: string) => {
+      await service.start('project:' + project, cwd, project, { task: agent, agent, prompt, environment: {} })
+      await service.waitForProject(project)
+    }
+    await start('alpha', 'codex', 'first')
+    expect(await service.usageSessions('project:alpha')).toHaveLength(1)
+    await start('beta', 'codex', 'fail')
+    await start('alpha', 'pi', 'independent')
+    const check = async (tasks: NamedBotTaskService) => {
+      expect(await tasks.usageSessions('project:alpha')).toEqual([
+        { task: 'pi', agent: 'pi', session: 'shared', generation: 1 },
+      ])
+      expect(await tasks.usageSessions('project:beta')).toEqual([])
+    }
+    await check(service)
+    await service.close()
+    await check(namedTasks(file, runners))
+  })
+
+  it('includes redacted OMP claims in usage revalidation even when session paths differ', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-usage-omp-'))
+    directories.push(cwd)
+    const file = join(cwd, 'tasks.json')
+    const id = randomUUID()
+    const session = join(cwd, 'local_' + id + '.jsonl')
+    const alias = join(cwd, 'copy_' + id + '.jsonl')
+    const run: NamedBotTaskRunner = async ({ prompt, onResume }) => {
+      onResume(prompt === 'private-copy' ? alias : session)
+      if (prompt === 'private-copy') throw new Error('failed after checkpoint')
+      return { resume: session, text: 'done' }
+    }
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
+    const service = namedTasks(file, runners)
+    const start = async (project: string, task: string) => {
+      await service.start('project:' + project, cwd, project, { task, agent: 'omp', prompt: task, environment: {} })
+      await service.waitForProject(project)
+    }
+    await start('alpha', 'local')
+    const local = { task: 'local', agent: 'omp', session, generation: 1, cwd }
+    expect(await service.usageSessions('project:alpha')).toEqual([local])
+    expect(await service.usageSessions('project:beta')).toEqual([])
+    await start('beta', 'private-copy')
+    const claim = { task: '', generation: 0, agent: 'omp', session: alias, cwd, foreign: true }
+    expect(await service.usageSessions('project:alpha')).toEqual(expect.arrayContaining([local, claim]))
+    await start('beta', 'private-same')
+    const check = async (tasks: NamedBotTaskService) => {
+      const scope = await tasks.usageSessions('project:alpha')
+      expect(scope).toHaveLength(3)
+      expect(scope).toEqual(expect.arrayContaining([local, claim, { ...claim, session }]))
+    }
+    await check(service)
+    await service.close()
+    await check(namedTasks(file, runners))
   })
 
   it('aborts active work and persists its terminal state before close resolves', async () => {

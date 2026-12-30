@@ -110,6 +110,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - run: npm run toolchain:bootstrap
       - run: npm ci
+      - run: npm run release:preflight:toolchain
       - name: Build Tauri workbench sidecar
         run: node research/tauri-spike/prepare-workbench.mjs
       - name: Verify independent CLI plugin lifecycles

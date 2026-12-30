@@ -1,3 +1,4 @@
+import { parseClaudeCommand } from './command'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFile, stat, unlink, writeFile } from 'node:fs/promises'
@@ -27,6 +28,7 @@ interface ClaudeMessage {
   parent_tool_use_id?: unknown
   is_error?: unknown
   result?: unknown
+  structured_output?: unknown
   errors?: unknown
   session_id?: unknown
   uuid?: unknown
@@ -109,15 +111,21 @@ interface ClaudeCommand {
   settingsFile?: string
 }
 
-async function commandArgs(turn: CodingTurn): Promise<ClaudeCommand> {
+interface ClaudeOptions {
+  flags: string[]
+  nativeCommand: boolean
+}
+
+async function commandArgs(turn: CodingTurn, options?: ClaudeOptions): Promise<ClaudeCommand> {
   const { nativeId, model } = turn
   const bot = turn.role === 'bot'
-  const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
+  if (turn.diffReview && (bot || nativeId || options)) throw new Error('Review requires a fresh isolated turn')
+  const tools = turn.diffReview ? '' : bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
-    '--permission-mode', 'bypassPermissions', '--permission-prompts', 'none',
-    '--tools', tools, '--allowedTools', tools,
+    '--permission-mode', turn.diffReview ? 'dontAsk' : 'bypassPermissions', '--permission-prompts', 'none',
+    '--tools', tools, ...(turn.diffReview ? ['--no-session-persistence'] : ['--allowedTools', tools]),
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   ]
   let settingsFile: string | undefined
@@ -127,8 +135,10 @@ async function commandArgs(turn: CodingTurn): Promise<ClaudeCommand> {
     if (settingsFile) args.push('--settings', settingsFile)
     else args.push('--settings', '{"hooks":{}}')
   } else {
-    args.push('--safe-mode', '--disable-slash-commands')
-    const settings = claudeSettingsPath()
+    args.push('--safe-mode')
+    if (!options?.nativeCommand) args.push('--disable-slash-commands')
+    if (turn.diffReview) args.push('--setting-sources', '', '--settings', '{"hooks":{}}')
+    const settings = turn.diffReview ? undefined : claudeSettingsPath()
     if (settings) {
       try {
         if ((await stat(settings)).isFile()) args.push('--settings', settings)
@@ -139,6 +149,7 @@ async function commandArgs(turn: CodingTurn): Promise<ClaudeCommand> {
   }
   if (model) args.push('--model', model)
   if (nativeId) args.push('--resume', nativeId)
+  if (options) args.push(...options.flags)
   return { args, ...(settingsFile ? { settingsFile } : {}) }
 }
 
@@ -281,8 +292,8 @@ class ClaudeConnection {
     })
   }
 
-  static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
-    const command = await commandArgs(turn)
+  static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver, options?: ClaudeOptions): Promise<ClaudeConnection> {
+    const command = await commandArgs(turn, options)
     if (turn.signal.aborted) {
       if (command.settingsFile) await unlink(command.settingsFile).catch(() => undefined)
       throw abortError()
@@ -456,7 +467,9 @@ class ClaudeConnection {
     }
     if (message.type !== 'result') return
     active.resultFailed = message.is_error === true || message.subtype !== 'success'
-    active.resultText = typeof message.result === 'string' ? message.result : ''
+    active.resultText = !active.resultFailed && message.structured_output != null
+      ? JSON.stringify(message.structured_output)
+      : typeof message.result === 'string' ? message.result : ''
     if (Array.isArray(message.errors)) {
       active.resultError = boundedError(message.errors.find((value): value is string => typeof value === 'string') ?? '')
     }
@@ -655,8 +668,26 @@ export function createClaudeRunner(options: {
   }
 }
 
-export async function runClaude(turn: CodingTurn): Promise<CodingReceipt> {
+async function runOnce(turn: CodingTurn, options?: ClaudeOptions): Promise<CodingReceipt> {
   validateTurn(turn)
-  const connection = await ClaudeConnection.start(turn)
+  const connection = await ClaudeConnection.start(turn, undefined, options)
   try { return await connection.run(turn) } finally { await connection.close() }
+}
+
+export async function runClaude(turn: CodingTurn): Promise<CodingReceipt> {
+  return runOnce(turn)
+}
+
+// Consume one inline object, ignoring braces inside JSON strings.
+export async function runClaudeCommand(turn: CodingTurn, command: string, decorate?: (prompt: string) => string): Promise<CodingReceipt> {
+  const { flags, prompt, nativeCommand } = parseClaudeCommand(command)
+  // A native command temporarily enables slash parsing for this process only.
+  const input = nativeCommand ? { ...turn, prompt: prompt.trim(), onSteerReady: undefined } : { ...turn, prompt: decorate?.(prompt) ?? prompt }
+  const receipt = await runOnce(input, { flags, nativeCommand })
+  if (flags.includes('--json-schema')) {
+    if (!receipt.finalText) throw new Error('Claude Code returned no structured output')
+    JSON.parse(receipt.finalText)
+    return { ...receipt, text: receipt.finalText }
+  }
+  return receipt
 }

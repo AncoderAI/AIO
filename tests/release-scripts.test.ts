@@ -63,6 +63,14 @@ import { assertValidAuthenticode, expectedArtifactExtensions, expectedAuthentico
 // js-yaml ships no type declarations, so it is required rather than imported.
 const load = createRequire(import.meta.url)('js-yaml').load as (source: string) => unknown
 
+// Windows environment keys are case-insensitive. Avoid duplicate spellings
+// when passing the fixture CLI or an isolated global prefix to a child.
+function npmEnvironment(cli = process.env.npm_execpath) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(npm_execpath|npm_config_(prefix|cache))$/i.test(key)))
+  if (cli) env.npm_execpath = cli
+  return env
+}
+
 const baseEnvironment = {
   RELEASE_SIGNING_TEAM_ID: 'TEAM123',
   CSC_LINK: 'base64-certificate',
@@ -359,7 +367,7 @@ describe('release preflight', () => {
     const directory = mkdtempSync(join(tmpdir(), 'ancoderwork-npm-version-'))
     const npmCli = join(directory, 'npm-cli.mjs')
     writeFileSync(npmCli, "process.stdout.write('12.0.1\\n')\n")
-    const env = { ...process.env, npm_execpath: npmCli }
+    const env = npmEnvironment(npmCli)
     try {
       expect(readNpmVersion({ env })).toBe('12.0.1')
       const preflight = spawnSync(process.execPath, ['scripts/release/preflight.mjs', '--toolchain-only'], { encoding: 'utf8', env })
@@ -467,20 +475,23 @@ describe('release preflight', () => {
     }
   })
 
-  test('executes the installed npm CLI and selects its shim for the next workflow step', () => {
-    const fixture = createPinnedNpmArtifactFixture()
-    const directory = mkdtempSync(join(tmpdir(), 'ancoderwork stale npm & bootstrap-'))
-    const prefix = join(directory, 'configured global')
-    const root = process.platform === 'win32' ? join(prefix, 'node_modules') : join(prefix, 'lib', 'node_modules')
-    const layout = resolveNpmGlobalLayout(prefix, root)
-    const staleCli = join(directory, 'stale npm-cli.mjs')
-    const githubPath = join(directory, 'github-path')
-    const expectedInstallArgs = ['install', '--global', '--prefix', prefix, '--offline', '--ignore-scripts', '--no-audit', '--no-fund', fixture.artifactPath]
-    mkdirSync(dirname(staleCli), { recursive: true })
-    writeFileSync(githubPath, '')
-    writeFileSync(
-      staleCli,
-      `import { mkdirSync, writeFileSync } from 'node:fs'
+  const npmInstallTimeout = process.platform === 'win32' ? 120_000 : 30_000
+  test(
+    'executes the installed npm CLI and selects its shim for the next workflow step',
+    () => {
+      const fixture = createPinnedNpmArtifactFixture()
+      const directory = mkdtempSync(join(tmpdir(), 'ancoderwork stale npm & bootstrap-'))
+      const prefix = join(directory, 'configured global')
+      const root = process.platform === 'win32' ? join(prefix, 'node_modules') : join(prefix, 'lib', 'node_modules')
+      const layout = resolveNpmGlobalLayout(prefix, root)
+      const staleCli = join(directory, 'stale npm-cli.mjs')
+      const githubPath = join(directory, 'github-path')
+      const expectedInstallArgs = ['install', '--global', '--prefix', prefix, '--offline', '--ignore-scripts', '--no-audit', '--no-fund', fixture.artifactPath]
+      mkdirSync(dirname(staleCli), { recursive: true })
+      writeFileSync(githubPath, '')
+      writeFileSync(
+        staleCli,
+        `import { mkdirSync, writeFileSync } from 'node:fs'
 const args = process.argv.slice(2)
 if (args[0] === '--version') process.stdout.write('11.12.1\\n')
 else if (args[0] === 'prefix') process.stdout.write(${JSON.stringify(`${prefix}\n`)})
@@ -495,54 +506,61 @@ else if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(expectedInstal
   process.exitCode = 2
 }
 `,
-    )
+      )
 
-    try {
-      const result = bootstrapNpm({ artifact: fixture.artifact, env: { ...process.env, GITHUB_PATH: githubPath, npm_execpath: staleCli } })
-      expect(result).toMatchObject({ current: '11.12.1', installed: '12.0.2', ...layout, githubPathUpdated: true })
-      expect(readFileSync(githubPath, 'utf8')).toBe(`${layout.shimDirectory}\n`)
-    } finally {
-      rmSync(directory, { recursive: true, force: true })
-      rmSync(fixture.temporaryDirectory, { recursive: true, force: true })
-    }
-  })
+      try {
+        const result = bootstrapNpm({ artifact: fixture.artifact, env: { ...process.env, GITHUB_PATH: githubPath, npm_execpath: staleCli } })
+        expect(result).toMatchObject({ current: '11.12.1', installed: '12.0.2', ...layout, githubPathUpdated: true })
+        expect(readFileSync(githubPath, 'utf8')).toBe(`${layout.shimDirectory}\n`)
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+        rmSync(fixture.temporaryDirectory, { recursive: true, force: true })
+      }
+    },
+    npmInstallTimeout,
+  )
 
-  test('installs the checked-in npm archive into a fresh prefix without network access', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'ancoderwork real npm bootstrap & '))
-    const prefix = join(directory, 'fresh global prefix')
-    const githubPath = join(directory, 'github-path')
-    const cache = join(directory, 'npm cache')
-    writeFileSync(githubPath, '')
-    try {
-      const result = bootstrapNpm({
-        env: {
-          ...process.env,
-          GITHUB_PATH: githubPath,
-          npm_config_cache: cache,
-          npm_config_prefix: prefix,
-        },
-      })
-      expect(result).toMatchObject({ installed: '12.0.2', prefix, githubPathUpdated: true })
-      expect(readFileSync(githubPath, 'utf8')).toBe(`${result.shimDirectory}\n`)
-      expect(readNpmOutput(['--version'], { npmCliPath: result.cliPath })).toBe('12.0.2')
-    } finally {
-      rmSync(directory, { recursive: true, force: true })
-    }
-  }, 30_000)
+  test(
+    'installs the checked-in npm archive into a fresh prefix without network access',
+    () => {
+      const directory = mkdtempSync(join(tmpdir(), 'ancoderwork real npm bootstrap & '))
+      const prefix = join(directory, 'fresh global prefix')
+      const githubPath = join(directory, 'github-path')
+      const cache = join(directory, 'npm cache')
+      writeFileSync(githubPath, '')
+      try {
+        const result = bootstrapNpm({
+          env: {
+            ...npmEnvironment(),
+            GITHUB_PATH: githubPath,
+            npm_config_cache: cache,
+            npm_config_prefix: prefix,
+          },
+        })
+        expect(result).toMatchObject({ installed: '12.0.2', prefix, githubPathUpdated: true })
+        expect(readFileSync(githubPath, 'utf8')).toBe(`${result.shimDirectory}\n`)
+        expect(readNpmOutput(['--version'], { npmCliPath: result.cliPath })).toBe('12.0.2')
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+    npmInstallTimeout,
+  )
 
   test('persists only a validated npm shim directory for the next GitHub Actions step', () => {
     const directory = mkdtempSync(join(tmpdir(), 'ancoderwork-github-path-'))
     const githubPath = join(directory, 'github-path')
+    const shim = join(directory, 'npm', 'bin')
     writeFileSync(githubPath, '/existing/tool\n')
     try {
-      expect(persistNpmShimDirectory('/opt/repository-npm/bin', githubPath, 'linux')).toBe(true)
+      expect(persistNpmShimDirectory(shim, githubPath, process.platform)).toBe(true)
       const entries = readFileSync(githubPath, 'utf8').trimEnd().split('\n')
-      expect(entries).toEqual(['/existing/tool', '/opt/repository-npm/bin'])
+      expect(entries).toEqual(['/existing/tool', shim])
       // GitHub prepends GITHUB_PATH entries to PATH for subsequent steps, so
       // the persisted entry becomes the npm selected by the next npm command.
-      expect(entries.at(-1)).toBe('/opt/repository-npm/bin')
-      expect(() => persistNpmShimDirectory('/opt/npm\n/injected', githubPath, 'linux')).toThrow(/absolute single-line path/)
-      expect(() => persistNpmShimDirectory('/opt/npm/bin', 'relative/github-path', 'linux')).toThrow(/absolute single-line path/)
+      expect(entries.at(-1)).toBe(shim)
+      expect(() => persistNpmShimDirectory(shim + '\ninjected', githubPath, process.platform)).toThrow(/absolute single-line path/)
+      expect(() => persistNpmShimDirectory(shim, 'relative/github-path', process.platform)).toThrow(/absolute single-line path/)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -765,7 +783,8 @@ else if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(expectedInstal
 
   test('publishes one verified GitHub Release from an existing version tag', () => {
     const workflow = readFileSync('.github/workflows/release.yml', 'utf8')
-    expect(workflow).toMatch(/push:\n {4}tags:\n {6}- 'v\*\.\*\.\*'/)
+    expect(workflow).toMatch(/push:\n {4}tags:\n {6}- 'v1\.\*\.\*'/)
+    expect(readFileSync('.github/workflows/release-aio-tauri.yml', 'utf8')).toContain("- 'v2.*.*'")
     expect(workflow).toContain('node scripts/release/validate-release-tag.mjs --tag "$RELEASE_TAG"')
     expect(workflow).toContain('git merge-base --is-ancestor HEAD refs/remotes/origin/main')
     expect(workflow).toContain('node scripts/release/prepare-github-release.mjs')
@@ -819,7 +838,7 @@ else if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(expectedInstal
     const workflow = readFileSync('.github/workflows/release.yml', 'utf8')
     expect(workflow).toContain('ANCODERWORK_WINDOWS_CERT_SUBJECT: ${{ vars.ANCODERWORK_WINDOWS_CERT_SUBJECT }}')
     expect(workflow).toContain('ANCODERWORK_WINDOWS_CERT_THUMBPRINT: ${{ vars.ANCODERWORK_WINDOWS_CERT_THUMBPRINT }}')
-    const security = readFileSync('docs/security.md', 'utf8')
+    const security = readFileSync('.github/security-model.md', 'utf8')
     expect(security).toContain('`ANCODERWORK_WINDOWS_CERT_SUBJECT`')
     expect(security).toContain('`ANCODERWORK_WINDOWS_CERT_THUMBPRINT`')
     expect(security).toContain('when neither is configured, public Windows packaging fails closed')
@@ -1779,7 +1798,7 @@ describe('cross-platform packaging repair', () => {
 
   test('every asarUnpack glob matches at least one real file for platforms present in node_modules', () => {
     const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    const root = new URL('..', import.meta.url).pathname
+    const root = fileURLToPath(new URL('..', import.meta.url))
     const localArchitecture = process.arch === 'arm64' ? 'arm64' : 'x64'
     const localTarget = process.platform === 'darwin' ? 'mac' : process.platform
     const architecturesFor = (glob: string) => (glob.includes('node-pty/build/Release') ? [localArchitecture] : ['arm64', 'x64'])
@@ -1991,7 +2010,7 @@ describe('vendored supply-chain pins', () => {
     expect(provenance).toContain('unmodified')
     expect(provenance).toMatch(/before\s+invoking npm's installer/)
 
-    const security = readFileSync('docs/security.md', 'utf8')
+    const security = readFileSync('.github/security-model.md', 'utf8')
     expect(security).toContain("Before invoking npm's installer")
     expect(security).not.toContain('Before invoking npm,')
     expect(security).not.toContain('lifecycle scripts, extensions')
@@ -2077,7 +2096,7 @@ describe('production dependency audit', () => {
   test('the checked-in exception list is valid and every entry still expires in the future', () => {
     const exceptions = readAuditExceptions()
 
-    expect(exceptions.length).toBeGreaterThan(0)
+    expect(exceptions).not.toContainEqual(expect.objectContaining({ package: 'extract-zip' }))
     for (const entry of exceptions) {
       expect(entry.expiresAt, `audit exception for ${entry.advisory} has expired; re-check for a fix`).toBeGreaterThan(Date.now())
     }

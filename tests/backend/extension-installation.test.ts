@@ -1,8 +1,13 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { installOmpExtension, validateExtensionInstallInput } from '../../electron/main/plugins/extension-installation'
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, writeFileSync: vi.fn(fs.writeFileSync) }
+})
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -22,9 +27,13 @@ function writeExtension(root: string, name = 'clock.ts'): string {
 describe('validateExtensionInstallInput', () => {
   it('resolves the source through its real path for both scopes', () => {
     const root = makeRoot()
-    const source = writeExtension(root)
-    const link = join(root, 'linked.ts')
-    symlinkSync(source, link)
+    const directory = join(root, 'source')
+    mkdirSync(directory)
+    const source = writeExtension(directory)
+    const alias = join(root, 'alias')
+    const link = process.platform === 'win32' ? join(alias, 'clock.ts') : join(root, 'linked.ts')
+    if (process.platform === 'win32') symlinkSync(directory, alias, 'junction')
+    else symlinkSync(source, link)
     expect(validateExtensionInstallInput({ source: ` ${link} `, scope: 'user' })).toEqual({ source, scope: 'user', projectPath: undefined })
     expect(validateExtensionInstallInput({ source, scope: 'project', projectPath: root })).toEqual({ source, scope: 'project', projectPath: root })
   })
@@ -73,7 +82,8 @@ describe('installOmpExtension', () => {
     expect(outcome).toEqual({ ok: true, output: 'Installed OMP extension “clock.ts”. Start a new OMP session to load it.' })
     const installed = join(agentDir, 'extensions', 'clock.ts')
     expect(readFileSync(installed, 'utf8')).toContain('export default')
-    expect(statSync(installed).mode & 0o777).toBe(0o600)
+    expect(writeFileSync).toHaveBeenCalledWith(installed, expect.any(String), expect.objectContaining({ mode: 0o600, flag: 'wx' }))
+    if (process.platform !== 'win32') expect(statSync(installed).mode & 0o777).toBe(0o600)
   })
 
   it('installs into the project .omp/extensions directory', async () => {
@@ -103,7 +113,7 @@ describe('installOmpExtension', () => {
     const elsewhere = join(root, 'elsewhere')
     mkdirSync(agentDir)
     mkdirSync(elsewhere)
-    symlinkSync(elsewhere, join(agentDir, 'extensions'))
+    symlinkSync(elsewhere, join(agentDir, 'extensions'), process.platform === 'win32' ? 'junction' : 'dir')
     await expect(installOmpExtension({ source: writeExtension(root), scope: 'user' }, agentDir)).rejects.toThrow('must be a real directory')
   })
 

@@ -61,7 +61,7 @@ describe('bundled omp-headless skill package', () => {
   it('keeps the skill directory non-recursive (SKILL.md is one level under skills/, per OMP discovery)', () => {
     const skillsRootEntries = readdirSync(join(packageRoot, 'skills'), { withFileTypes: true })
     expect(skillsRootEntries.every((entry) => entry.isDirectory())).toBe(true)
-    expect(readFileSync(skillPath, 'utf8').startsWith('---\n')).toBe(true)
+    expect(readFileSync(skillPath, 'utf8').replace(/\r\n/g, '\n').startsWith('---\n')).toBe(true)
   })
 })
 
@@ -168,7 +168,7 @@ describe('bundled skill pack', () => {
     expect(agents.sort()).toEqual(['comment-sicko.md', 'night-audit-reviewer.md', 'poteto-agent.md'])
     for (const agent of agents) {
       const body = readFileSync(join(packageRoot, 'agents', agent), 'utf8')
-      expect(body.startsWith('---\n'), agent).toBe(true)
+      expect(body.replace(/\r\n/g, '\n').startsWith('---\n'), agent).toBe(true)
       // OMP fails parsing for an agent file missing either field.
       expect(body, agent).toMatch(/^name: .+$/m)
       expect(body, agent).toMatch(/^description: .+$/m)

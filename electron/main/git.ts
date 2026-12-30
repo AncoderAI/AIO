@@ -1,6 +1,6 @@
 import { realpathSync } from 'node:fs'
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
-import { basename, dirname, resolve } from 'node:path'
+import { appendFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { GIT_HISTORY_MAX_LIMIT } from '../../src/types/api'
 import type { GitCommitDetails, GitCommitFile, GitDiff, GitFileChange, GitHistory, GitHistoryBranch, GitHistoryCommit, GitStatus, GitWorktree, ProcessOutcome } from '../../src/types/api'
 import { restrictedGitEnvironment, runProcess, userGitPushEnvironment, type ProcessResult } from './process-utils'
@@ -470,7 +470,12 @@ interface RepositoryContext {
   config: Map<string, string>
 }
 
-function parseWorktreeList(output: string, repositoryRoot: string): GitWorktree[] {
+interface WorktreeRegistration extends GitWorktree {
+  locked?: boolean
+  prunable?: boolean
+}
+
+function parseWorktreeList(output: string, repositoryRoot: string): WorktreeRegistration[] {
   const records = output.split('\0\0').filter(Boolean)
   if (records.length > GIT_WORKTREE_LIMIT) throw new Error('Git worktree list exceeded the safety limit')
   return records.map((record, index) => {
@@ -496,6 +501,8 @@ function parseWorktreeList(output: string, repositoryRoot: string): GitWorktree[
       head: head.toLowerCase(),
       current: path === resolve(repositoryRoot),
       detached: fields.includes('detached') || branch === undefined,
+      ...(fields.some(field => /^locked(?: |$)/.test(field)) ? { locked: true } : {}),
+      ...(fields.some(field => /^prunable(?: |$)/.test(field)) ? { prunable: true } : {}),
     }
   })
 }
@@ -509,7 +516,7 @@ async function inspectRepositoryRoot(cwd: string): Promise<string> {
 }
 
 /** Caller must authorize cwd before invoking this privileged fixed-argv helper. */
-export async function listGitWorktrees(cwd: string): Promise<GitWorktree[]> {
+export async function listGitWorktrees(cwd: string): Promise<WorktreeRegistration[]> {
   const repositoryRoot = await inspectRepositoryRoot(cwd)
   const result = await runGit(repositoryRoot, ['worktree', 'list', '--porcelain', '-z'], { timeoutMs: 10_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT })
   requireProcessSuccess('Git worktree list', result)
@@ -537,10 +544,60 @@ export async function createGitWorktree(cwd: string, targetPath: string, branchV
   requireProcessSuccess('Git worktree creation', result)
 }
 
+// A missing linked checkout may still own staged files. Reuse its index and Git
+// registration instead of pruning it or forcing a second checkout of the branch.
+async function restoreRegisteredSession(repository: string, target: string, branch: string): Promise<boolean> {
+  const name = basename(target)
+  if (branch !== `aio/session/${name}` || relative(dirname(target), `${repository}.worktrees`) !== '') return false
+  const trees = await listGitWorktrees(repository)
+  const tree = trees.find(item => relative(item.path, target) === '')
+  if (!tree) return false
+  if (tree.locked) throw new Error('The missing session worktree is locked')
+  if (!tree.prunable || tree === trees[0] || tree.current || tree.branch !== branch
+    || trees.some(item => item !== tree && item.branch === branch)) throw new Error('The session worktree registration changed')
+  const parent = dirname(target)
+  if (relative(await realpath(parent), parent) !== '') throw new Error('The session worktree directory is redirected')
+  const options = { timeoutMs: 10_000, maxBytes: 64 * 1024 }
+  const common = await runGit(repository, ['rev-parse', '--path-format=absolute', '--git-common-dir'], options)
+  requireProcessSuccess('Git worktree metadata inspection', common)
+  const commonDir = common.stdout.trimEnd()
+  const gitDir = join(commonDir, 'worktrees', name)
+  if (relative(await realpath(gitDir), gitDir) !== ''
+    || relative(resolve(gitDir, (await readFile(join(gitDir, 'commondir'), 'utf8')).trimEnd()), commonDir) !== ''
+    || relative(resolve(gitDir, (await readFile(join(gitDir, 'gitdir'), 'utf8')).trimEnd()), join(target, '.git')) !== ''
+    || (await readFile(join(gitDir, 'HEAD'), 'utf8')).trimEnd() !== `ref: refs/heads/${branch}`
+    || !(await lstat(join(gitDir, 'index'))).isFile()) throw new Error('The missing session worktree has invalid Git metadata')
+
+  const temporary = await mkdtemp(join(parent, '.aio-restore-'))
+  try {
+    const pointer = process.platform === 'win32' ? gitDir.replaceAll('\\', '/') : gitDir
+    await writeFile(join(temporary, '.git'), `gitdir: ${pointer}\n`, { flag: 'wx' })
+    if (relative(await inspectRepositoryRoot(temporary), temporary) !== '') throw new Error('The session checkout is redirected')
+    const checkout = await runWorktreeGit(temporary, ['checkout-index', '--all', '--prefix=./'], {
+      timeoutMs: 120_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT,
+    })
+    requireProcessSuccess('Git session index restoration', checkout)
+    const registrations = await listGitWorktrees(repository)
+    const current = registrations.find(item => relative(item.path, target) === '')
+    if (!current?.prunable || current.locked || current.branch !== branch || current.head !== tree.head
+      || registrations.some(item => item !== current && item.branch === branch)
+      || relative(await realpath(parent), parent) !== ''
+      || await lstat(target).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) {
+      throw new Error('The session worktree changed during restoration')
+    }
+    await rename(temporary, target)
+  } catch (error) {
+    await rm(temporary, { recursive: true, force: true, maxRetries: 3 })
+    throw error
+  }
+  return true
+}
+
 /** Reattaches an existing branch to a released session worktree. */
 export async function attachGitWorktree(cwd: string, targetPath: string, branchValue: unknown): Promise<void> {
   const repositoryRoot = await inspectRepositoryRoot(cwd)
   const branch = await validateGitBranch(repositoryRoot, branchValue)
+  if (await restoreRegisteredSession(repositoryRoot, resolve(targetPath), branch)) return
   const result = await runGit(repositoryRoot, ['worktree', 'add', '--', resolve(targetPath), branch], {
     timeoutMs: 2 * 60_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT,
   })

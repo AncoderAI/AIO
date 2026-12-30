@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, readdir, realpath, rename, rmdir, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, readdir, realpath, rename, rmdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import type {
@@ -15,9 +15,10 @@ import type {
 import { attachGitWorktree, createGitWorktree, listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
 import { WORKTREE_NO_COMMITS_MESSAGE } from '../../src/lib/errors'
 import { errorMessage, isRecord } from '../../electron/main/validation'
-import { runProcess } from '../../electron/main/process-utils'
+import { runProcess, userGitPushEnvironment } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
-import { hasGitOperation, hasProtectedIndexEntries } from './worktree-removal-safety'
+import { assertGitAncestor } from './git-ancestry'
+import { hasGitOperation, hasProtectedIndexEntries, hasRemovalBlocker } from './worktree-removal-safety'
 
 interface AgentWorktreeState {
   version: 1
@@ -25,9 +26,25 @@ interface AgentWorktreeState {
 }
 
 interface StoredAgentWorktreeRecord extends AgentWorktreeRecord {
+  coordinatorCreated?: boolean
+  restoringHead?: string
+  lastSessionCommit?: string
+  residueToken?: string
   trash?: { trashedAt: string; tab: AgentWorktreeTrashTab }
   /** Commit verified as safe to discard before a potentially partial Git removal. */
   disposeCommit?: string
+}
+
+export interface AgentWorktreeCreateIntent {
+  version: 1
+  id: string
+  ownerProjectId: string
+  repositoryPath: string
+  cwd: string
+  branch: string
+  baseCommit: string
+  agent: AgentWorktreeCreateOptions['agent']
+  role?: 'bot'
 }
 
 async function rollbackCreatedWorktree(
@@ -51,7 +68,8 @@ async function rollbackCreatedWorktree(
   const removed = await runWorktreeGit(repositoryPath, ['worktree', 'remove', '--', cwd], options)
   if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
   if (removeBranch) {
-    await runWorktreeGit(repositoryPath, ['update-ref', '-d', `refs/heads/${branch}`, expectedHead], options)
+    const removedBranch = await runWorktreeGit(repositoryPath, ['update-ref', '-d', `refs/heads/${branch}`, expectedHead], options)
+    if (removedBranch.code !== 0 || removedBranch.timedOut || removedBranch.outputExceeded) return false
   }
   return true
 }
@@ -66,6 +84,7 @@ interface AgentWorktreeManagerOptions {
 
 
 export interface AgentWorktreeRecoveryInput {
+  lastSessionCommit?: string
   /** Worktree id the restored tab already holds, preserved so close and disposal keep working. */
   id?: string
   projectId: string
@@ -77,7 +96,129 @@ export interface AgentWorktreeRecoveryInput {
   role?: 'bot'
   baseCommit?: string
   targetBranch?: string
+  automation?: AgentWorktreeAutomationStatus
+  disposeCommit?: string
 }
+
+const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
+
+async function botBase(cwd: string, main: { head: string; branch?: string }, requested?: string) {
+  const git = async (...args: string[]) => {
+    const network = args[0] === 'ls-remote' || args[0] === 'fetch'
+    const options = { timeoutMs: network ? 120_000 : 30_000, maxBytes: 1024 * 1024 }
+    const result = network
+      ? await runProcess('git', ['-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`, ...args],
+        { ...options, cwd, env: userGitPushEnvironment() })
+      : await runWorktreeGit(cwd, args, options)
+    if (result.code !== 0 || result.timedOut || result.outputExceeded) {
+      throw new Error(`Cannot resolve Bot base: git ${args[0]} failed${result.timedOut ? ' (timeout)' : ''}`)
+    }
+    return result.stdout.split(/\r?\n/).filter(Boolean)
+  }
+  if (requested !== undefined) {
+    if (!requested || requested.startsWith('-') || requested === 'HEAD') throw new Error('Invalid Bot base branch')
+    await git('check-ref-format', `refs/heads/${requested}`)
+  }
+  const remotes = await git('remote')
+  if (!remotes.length && !requested) return { head: main.head, branch: main.branch, createdFrom: main.branch ?? 'HEAD' }
+  const remote = remotes.includes('origin') ? 'origin' : remotes[0]
+  if (remotes.length > 1 && remote !== 'origin') throw new Error('Cannot select a Bot base from multiple remotes without origin')
+  let branch = requested
+  let head: string | undefined
+  if (remote) {
+    const ref = requested ? `refs/heads/${requested}` : 'HEAD'
+    const lines = await git('ls-remote', requested ? '--heads' : '--symref', '--', remote, ref)
+    for (const line of lines) {
+      const [value, name] = line.split('\t')
+      if (name !== ref) continue
+      if (!requested && value.startsWith('ref: refs/heads/')) branch = value.slice('ref: refs/heads/'.length)
+      else if (commitId.test(value)) head = value
+      else throw new Error('Invalid remote Bot base')
+    }
+    if (!requested && !head) throw new Error(`Cannot resolve ${remote}/HEAD for Bot worktree`)
+    // Fetch the advertised object directly. Concurrent fetches cannot change our start point.
+    if (head) await git('fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=', '--', remote, head)
+  }
+  if (!branch) {
+    if (!head) throw new Error('Missing Bot base commit')
+    return { head, branch: undefined, createdFrom: `${remote}/HEAD` }
+  }
+  const ref = `refs/heads/${branch}`
+  const refs = await git('for-each-ref', '--format=%(refname)%09%(objectname)%09%(symref)', ref)
+  const local = refs.map(line => line.split('\t')).find(([name, , symbolic]) => name === ref && !symbolic)?.[1]
+  if (!head) {
+    if (!local) throw new Error(`Bot base branch not found: ${branch}`)
+    return { head: local, branch, createdFrom: branch }
+  }
+  const common = local && await runWorktreeGit(cwd, ['merge-base', local, head], { timeoutMs: 30_000, maxBytes: 1024 })
+  const related = common && common.code === 0 && !common.timedOut && !common.outputExceeded
+  return { head, branch: related ? branch : undefined, createdFrom: `${remote}/${branch}` }
+}
+
+async function recoveryPoint(input: AgentWorktreeRecoveryInput) {
+  const bot = input.role === 'bot'
+  const git = async (...args: string[]) => {
+    const result = await runWorktreeGit(input.repositoryPath, args, { timeoutMs: 30_000, maxBytes: 1024 * 1024 })
+    if (result.timedOut || result.outputExceeded || (result.code !== 0 && result.code !== 1)) {
+      throw new Error(result.stderr || 'Cannot inspect session Git history')
+    }
+    return result.code === 0 ? result.stdout.trim() : undefined
+  }
+  const tip = (ref: string) => git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`)
+  const recorded = (hash?: string) => hash && commitId.test(hash) ? tip(hash) : undefined
+  const base = await recorded(input.baseCommit)
+  if (!bot && !base) throw new Error('The recorded session worktree base commit is unavailable')
+  let targetBranch = input.targetBranch
+  let target = targetBranch && await tip(`refs/heads/${targetBranch}`)
+  // A recorded Bot base without a branch came from a detached checkout.
+  const detachedBase = bot && input.baseCommit && !input.targetBranch
+  if (!target && !detachedBase) {
+    if (!bot) throw new Error('The recorded session worktree target branch is unavailable')
+    targetBranch = await git('symbolic-ref', '--quiet', '--short', 'HEAD')
+    target = await tip('HEAD')
+  }
+  const existingBranch = await tip(`refs/heads/${input.branch}`)
+  const descends = async (hash: string) => !base || (await git('merge-base', '--is-ancestor', base, hash)) !== undefined
+  if (existingBranch && !(await descends(existingBranch))) {
+    throw new Error('The existing session branch is unrelated to its recorded base commit')
+  }
+  let head = existingBranch
+  if (bot && !head) {
+    const automation = input.automation
+    for (const hash of [input.disposeCommit, input.lastSessionCommit, automation?.pendingDeliveryCommit, automation?.deliveryCommit, automation?.integratedCommit]) {
+      const candidate = await recorded(hash)
+      if (candidate && await descends(candidate)) {
+        head = candidate
+        break
+      }
+    }
+    if (!head && target && (!input.targetBranch || input.targetBranch === targetBranch)) {
+      const merges = await git('log', '--first-parent', '--merges', '-512', '--format=%P%x09%s', target, '--')
+      for (const line of merges?.split('\n') ?? []) {
+        const [parents, title] = line.split('\t')
+        const subject = `Merge branch '${input.branch}'`
+        if (title !== subject && title !== `${subject} into ${targetBranch}`) continue
+        const [, delivery, extra] = parents.split(' ')
+        if (delivery && !extra && await descends(delivery)) {
+          head = delivery
+          break
+        }
+      }
+    }
+  }
+  head ??= base
+  const fallback = !head
+  head ??= target
+  if (!head) throw new Error('No session or target commit is available for recovery')
+  const notices = []
+  if (fallback) notices.push(`无法确认原工作树的历史版本，已从 ${targetBranch ?? 'HEAD'}（${head.slice(0, 12)}）继续。`)
+  if (input.targetBranch && input.targetBranch !== targetBranch) {
+    notices.push(`原目标分支 ${input.targetBranch} 不存在，未改投其他分支。`)
+  }
+  const warning = notices.length ? { recoveryWarning: notices.join(' ') } : {}
+  return { head, existingBranch, baseCommit: base ?? head, targetBranch: input.targetBranch ?? targetBranch, warning }
+}
+
 const emptyState = (): AgentWorktreeState => ({ version: 1, worktrees: [] })
 const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'] => (
   value === 'omp' || value === 'claude' || value === 'codex' || value === 'grok-build' || value === 'pi'
@@ -85,6 +226,7 @@ const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'
 
 export function isAgentWorktreeInput(input: unknown): input is AgentWorktreeCreateOptions {
   return isRecord(input) && (input.kind === 'terminal' || input.kind === 'headless') && validAgent(input.agent)
+    && (input.baseBranch === undefined || typeof input.baseBranch === 'string')
     && (input.role === undefined || input.role === 'bot')
     && (input.kind === 'headless' || (input.agent !== 'pi' && input.agent !== 'grok-build'))
 }
@@ -110,7 +252,7 @@ function parseTrashTab(value: unknown, record: AgentWorktreeRecord): AgentWorktr
 function trashEntry(record: StoredAgentWorktreeRecord): AgentWorktreeTrashEntry | undefined {
   if (!record.trash) return undefined
   return { id: record.id, ownerProjectId: record.ownerProjectId, branch: record.branch, cwd: record.cwd,
-    trashedAt: record.trash.trashedAt, tab: { ...record.trash.tab } }
+      trashedAt: record.trash.trashedAt, tab: { ...record.trash.tab }, released: !!record.released }
 }
 
 function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
@@ -132,6 +274,8 @@ function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
     cwd: resolve(value.cwd),
     branch: value.branch,
     baseCommit: value.baseCommit,
+    createdFrom: typeof value.createdFrom === 'string' ? value.createdFrom : undefined,
+    coordinatorCreated: value.coordinatorCreated === true,
     targetBranch: value.targetBranch,
     kind: value.kind,
     agent: value.agent,
@@ -143,6 +287,9 @@ function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
     changeCount: Number.isSafeInteger(value.changeCount) && Number(value.changeCount) >= 0 ? Number(value.changeCount) : 0,
     error: typeof value.error === 'string' ? value.error.slice(0, 500) : undefined,
     released: value.released === true,
+    restoringHead: typeof value.restoringHead === 'string' && commitId.test(value.restoringHead) ? value.restoringHead : undefined,
+    lastSessionCommit: typeof value.lastSessionCommit === 'string' && commitId.test(value.lastSessionCommit) ? value.lastSessionCommit : undefined,
+    residueToken: typeof value.residueToken === 'string' && /^[a-f0-9-]{36}$/.test(value.residueToken) ? value.residueToken : undefined,
     disposeRequestedAt: typeof value.disposeRequestedAt === 'string' && Number.isFinite(Date.parse(value.disposeRequestedAt))
       ? value.disposeRequestedAt : undefined,
     disposeCommit: typeof value.disposeCommit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.disposeCommit)
@@ -261,37 +408,72 @@ export class AgentWorktreeManager {
     await this.writes
   }
 
-  async create(cwdValue: string, input: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord> {
+  async create(
+    cwdValue: string,
+    input: AgentWorktreeCreateOptions,
+    beforeCreate?: (intent: AgentWorktreeCreateIntent) => void,
+    coordinatorCreated = false,
+  ): Promise<AgentWorktreeRecord> {
     await this.load()
     if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid agent worktree options')
     const owner = await this.options.authorizeOwner(cwdValue)
     const worktrees = await listGitWorktrees(owner.cwd)
     const current = worktrees.filter((item) => contains(item.path, owner.cwd)).sort((left, right) => right.path.length - left.path.length)[0]
     if (!current) throw new Error('The current project is not a linked Git worktree')
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(current.head) || /^0+$/.test(current.head)) {
+    // Git lists the main checkout first. Keep the authorized project's storage and grant.
+    const source = input.kind === 'headless' && input.role === 'bot'
+      ? await botBase(current.path, worktrees[0], input.baseBranch)
+      : { head: current.head, branch: current.branch, createdFrom: undefined }
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(source.head) || /^0+$/.test(source.head)) {
       throw new Error(WORKTREE_NO_COMMITS_MESSAGE)
     }
     const id = randomUUID()
     const descriptor = `${input.agent}${input.role === 'bot' ? '-bot' : ''}-${id.slice(0, 8)}`
     const branch = `aio/session/${descriptor}`
     const target = join(await projectWorktreeDirectory(current.path), descriptor)
-    await createGitWorktree(current.path, target, branch, current.head)
+    if (beforeCreate) {
+      const exists = await lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return false
+      })
+      const ref = await runWorktreeGit(current.path, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
+        timeoutMs: 30_000, maxBytes: 64 * 1024,
+      })
+      if (exists || ref.code !== 1 || ref.timedOut || ref.outputExceeded
+        || worktrees.some((tree) => relative(tree.path, target) === '' || tree.branch === branch)) {
+        throw new Error('Workflow worktree target or branch is not available')
+      }
+    }
+    beforeCreate?.({
+      version: 1,
+      id,
+      ownerProjectId: owner.ownerProjectId,
+      repositoryPath: current.path,
+      cwd: target,
+      branch,
+      baseCommit: source.head,
+      agent: input.agent,
+      role: input.role,
+    })
+    await createGitWorktree(current.path, target, branch, source.head)
     let project: ProjectRecord
     try {
       project = await this.options.registerProject(target)
     } catch (error) {
-      await rollbackCreatedWorktree(current.path, target, branch, current.head, true).catch(() => false)
+      await rollbackCreatedWorktree(current.path, target, branch, source.head, true).catch(() => false)
       throw error
     }
     const now = new Date().toISOString()
-    const created: AgentWorktreeRecord = {
+    const created: StoredAgentWorktreeRecord = {
+      coordinatorCreated,
       id,
       ownerProjectId: owner.ownerProjectId,
       projectId: project.id,
       cwd: project.primaryFolder,
       branch,
-      baseCommit: current.head,
-      targetBranch: current.branch,
+      baseCommit: source.head,
+      targetBranch: source.branch,
+      createdFrom: source.createdFrom,
       kind: input.kind,
       agent: input.agent,
       role: input.role,
@@ -306,23 +488,153 @@ export class AgentWorktreeManager {
     return { ...created }
   }
 
+  /**
+   * Compensates a recorded create intent only while its exact AIO-owned
+   * worktree is still unchanged. Existing, moved, or modified worktrees are
+   * preserved so crash recovery cannot erase user work.
+   */
+  async rollbackCreate(cwdValue: string, intent: AgentWorktreeCreateIntent): Promise<boolean> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(cwdValue)
+    if (intent.version !== 1 || intent.ownerProjectId !== owner.ownerProjectId
+      || resolve(intent.repositoryPath) !== resolve(owner.cwd)
+      || !validAgent(intent.agent) || (intent.role !== undefined && intent.role !== 'bot')
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(intent.id)) return false
+    const descriptor = `${intent.agent}${intent.role === 'bot' ? '-bot' : ''}-${intent.id.slice(0, 8)}`
+    const expectedRoot = await projectWorktreeDirectory(owner.cwd)
+    if (resolve(intent.cwd) !== resolve(join(expectedRoot, descriptor))
+      || intent.branch !== `aio/session/${descriptor}`
+      || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(intent.baseCommit)) return false
+    const stored = this.state.worktrees.find((item) => item.id === intent.id)
+    if (stored && (stored.ownerProjectId !== intent.ownerProjectId || resolve(stored.cwd) !== resolve(intent.cwd)
+      || stored.branch !== intent.branch || stored.baseCommit !== intent.baseCommit || stored.agent !== intent.agent
+      || stored.role !== intent.role || stored.trash || stored.released)) return false
+    const linked = (await listGitWorktrees(owner.cwd)).find((tree) => relative(tree.path, intent.cwd) === '')
+    if (!linked) {
+      const worktrees = await listGitWorktrees(owner.cwd)
+      if (worktrees.some((tree) => tree.branch === intent.branch)) return false
+      const branch = await runWorktreeGit(owner.cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${intent.branch}^{commit}`], {
+        timeoutMs: 30_000, maxBytes: 64 * 1024,
+      })
+      const missingPath = await lstat(intent.cwd).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT')
+      if (!missingPath || (branch.code === 0 && branch.stdout.trim() !== intent.baseCommit)
+        || (branch.code !== 0 && branch.code !== 1 && branch.code !== 128)) return false
+      if (branch.code === 0) {
+        const removed = await runWorktreeGit(owner.cwd, ['update-ref', '-d', `refs/heads/${intent.branch}`, intent.baseCommit], {
+          timeoutMs: 30_000, maxBytes: 64 * 1024,
+        })
+        if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
+      }
+    } else if (!await rollbackCreatedWorktree(owner.cwd, intent.cwd, intent.branch, intent.baseCommit, true)) {
+      return false
+    }
+    if (stored) {
+      this.state.worktrees = this.state.worktrees.filter((item) => item !== stored)
+      await this.persist()
+    }
+    return true
+  }
+
+  private trashQueue: AgentWorktreeTrashEntry[] = []
+
+  /** One disk candidate per tick. Pop oldest first and never retry within a pass. */
+  async releaseExpiredTrash(now: number, idle: (projectId: string, id: string, ownerId: string) => boolean,
+    report: (id: string, error?: unknown) => void): Promise<boolean> {
+    const cutoff = now - 60 * 60_000
+    if (!this.trashQueue.length) {
+      this.trashQueue = (await this.listTrash()).filter(entry => !entry.released && Date.parse(entry.trashedAt) <= cutoff)
+    }
+    const entry = this.trashQueue.pop()
+    if (!entry) return false
+    const available = () => idle(entry.tab.projectId, entry.id, entry.ownerProjectId)
+    if (available() && Date.parse(entry.trashedAt) <= cutoff) {
+      try {
+        const directory = await lstat(entry.cwd)
+        if (directory.isDirectory() && directory.mtimeMs <= cutoff
+          && await this.releaseArchived(entry.tab.sourceCwd, entry.id, entry.trashedAt, available)) report(entry.id)
+      } catch (error) {
+        report(entry.id, error)
+      }
+    }
+    return this.trashQueue.length > 0
+  }
+
+  /** Leave the branch and recycle-bin snapshot intact for restoreTrash. */
+  async releaseArchived(ownerCwd: string, id: string, trashedAt: string, canRelease: () => boolean): Promise<boolean> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    const record = this.state.worktrees.find(item => item.id === id && item.ownerProjectId === owner.ownerProjectId)
+    if (!record || !record.trash || record.trash.trashedAt !== trashedAt || record.released
+      || record.disposeRequestedAt || record.restoringHead || record.residueToken || !canRelease()
+      || record.branch !== `aio/session/${basename(record.cwd)}`
+      || relative(await projectWorktreeDirectory(owner.cwd), dirname(record.cwd)) !== '') return false
+    const canonical = await realpath(record.cwd).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    if (!canonical || relative(canonical, record.cwd) !== '') return false
+    return this.releaseCheckout(record, owner.cwd, () => record.trash?.trashedAt === trashedAt
+      && !record.disposeRequestedAt && canRelease())
+  }
+
+  async releaseDeliveredBot(repository: string, id: string, idle: () => boolean): Promise<boolean> {
+    await this.load()
+    const stored = this.state.worktrees.find(row => row.id === id)
+    if (!stored?.coordinatorCreated || stored.kind !== 'headless' || stored.role !== 'bot') return false
+    const eligible = () => !stored.trash && !stored.disposeRequestedAt && !stored.restoringHead
+      && !stored.residueToken && (!stored.automation || (stored.automation.phase === 'merged'
+        && !stored.automation.pendingDeliveryCommit)) && idle()
+    if (!eligible() || stored.released) return false
+    const owner = await this.options.authorizeOwner(repository)
+    if (owner.ownerProjectId !== stored.ownerProjectId || stored.branch !== `aio/session/${basename(stored.cwd)}`
+      || relative(await projectWorktreeDirectory(owner.cwd), dirname(stored.cwd)) !== ''
+      || relative(await realpath(stored.cwd), stored.cwd) !== '') return false
+    const tree = (await listGitWorktrees(owner.cwd)).find(row => relative(row.path, stored.cwd) === '')
+    if (!tree || tree.branch !== stored.branch || !commitId.test(tree.head)) return false
+    if (tree.head !== stored.baseCommit) {
+      await assertGitAncestor(stored.baseCommit, tree.head, 'Unrelated Bot commit',
+        args => runWorktreeGit(owner.cwd, args, { timeoutMs: 10_000, maxBytes: 64 * 1024 }))
+    }
+    return this.releaseCheckout(stored, owner.cwd, eligible, tree.head)
+  }
+
   /** Releases the directory of a session whose turn left no changes; the branch keeps the session identity. */
   async release(record: AgentWorktreeRecord, repositoryPath: string): Promise<boolean> {
     await this.load()
     const stored = this.state.worktrees.find((item) => item.id === record.id)
-    if (!stored || stored.released || stored.trash || this.discarding.has(stored.projectId)) return false
+    return stored ? this.releaseCheckout(stored, repositoryPath) : false
+  }
+
+  private async releaseCheckout(stored: StoredAgentWorktreeRecord, repositoryPath: string,
+    recheck?: () => boolean, expectedHead?: string): Promise<boolean> {
+    const eligible = () => !stored.released && (recheck ? recheck() : !stored.trash)
+    if (!eligible() || this.discarding.has(stored.projectId)) return false
     const linked = (await listGitWorktrees(repositoryPath)).find((tree) => resolve(tree.path) === resolve(stored.cwd))
-    if (!linked || linked.branch !== stored.branch || linked.head !== stored.baseCommit) return false
+    if (!linked || linked.branch !== stored.branch) return false
+    if (expectedHead && linked.head !== expectedHead) return false
+    if (!expectedHead && linked.head !== stored.baseCommit && (!recheck || !await this.mergedInto(repositoryPath, stored, linked.head))) return false
     const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
     if (await hasGitOperation(stored.cwd) || await hasProtectedIndexEntries(stored.cwd)) return false
     const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: stored.cwd })
-    if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout || stored.trash
+    if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout || !eligible()
       || this.discarding.has(stored.projectId) || !this.state.worktrees.includes(stored)) return false
     this.discarding.add(stored.projectId)
     try {
       if (await hasGitOperation(stored.cwd) || await hasProtectedIndexEntries(stored.cwd)) return false
+      if (recheck) {
+        const trees = await listGitWorktrees(repositoryPath)
+        const current = trees.find(tree => relative(tree.path, stored.cwd) === '')
+        if (!current || current === trees[0] || current.branch !== stored.branch || current.head !== linked.head
+          || relative(await realpath(stored.cwd), stored.cwd) !== '') return false
+        const check = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: stored.cwd })
+        if (check.code !== 0 || check.outputExceeded || check.timedOut || check.stdout || !eligible()) return false
+      }
       const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', stored.cwd], { ...options, cwd: repositoryPath })
       if (removed.code !== 0 || removed.timedOut) return false
+      // A committed but unmerged tip is recoverable through its branch. Never
+      // promote it to the disposable baseline used by permanent trash removal.
+      if (expectedHead) stored.lastSessionCommit = expectedHead
+      else stored.baseCommit = linked.head
       stored.released = true
       stored.status = 'missing'
       stored.dirty = false
@@ -336,21 +648,93 @@ export class AgentWorktreeManager {
     }
   }
 
+  private async restoreResidue(stored: StoredAgentWorktreeRecord, repositoryPath: string) {
+    if (!stored.residueToken) return
+    const cwd = stored.cwd
+    if (relative(await projectWorktreeDirectory(repositoryPath), dirname(cwd)) !== '') {
+      throw new Error('Invalid recovery directory')
+    }
+    const backup = `${cwd}.omx-${stored.residueToken}`
+    const residue = join(cwd, '.omx')
+    const directory = async (path: string) => lstat(path).then(entry => {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error(`Unsafe recovery directory: ${path}`)
+      return true
+    }, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return false
+    })
+    const exists = await directory(cwd)
+    if (await directory(backup)) {
+      if (!exists) await mkdir(cwd)
+      if (await directory(residue)) throw new Error(`Checkout contains .omx. Original state preserved at ${backup}`)
+      await rename(backup, residue)
+    } else if (!exists || !await directory(residue)) {
+      throw new Error(`Cannot locate the saved .omx state at ${backup}`)
+    }
+    delete stored.residueToken
+    await this.persist()
+  }
+
   /** Recreates a released worktree at the same path so resumed sessions keep their identity. */
   async restore(record: AgentWorktreeRecord, repositoryPath: string): Promise<AgentWorktreeRecord> {
     await this.load()
     const stored = this.state.worktrees.find((item) => item.id === record.id)
     if (!stored) throw new Error('Agent worktree was not found')
-    const missing = !(await stat(stored.cwd).then(() => true, () => false))
-    if (!stored.released && !missing) {
-      if (stored.trash && !(await listGitWorktrees(repositoryPath)).some((tree) => relative(tree.path, stored.cwd) === '' && tree.branch === stored.branch)) {
-        throw new Error('The original worktree is no longer linked at its recorded path')
+    const trees = await listGitWorktrees(repositoryPath)
+    const linked = trees.find(tree => relative(tree.path, stored.cwd) === '')
+    if (linked && linked.branch !== stored.branch) throw new Error('The session worktree is linked to a different branch')
+    const missing = await lstat(stored.cwd).then(entry => {
+      if (!entry.isDirectory()) throw new Error('The session worktree path is occupied')
+      return false
+    }, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return true
+    })
+    const attached = linked && !missing && await lstat(join(stored.cwd, '.git')).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return false
+    })
+    if (linked && attached) {
+      const actual = await listGitWorktrees(stored.cwd)
+      if (relative(actual[0].path, trees[0].path) !== '' || !actual.some(tree => tree.current && tree.branch === stored.branch && relative(tree.path, stored.cwd) === '')) {
+        throw new Error('The session worktree no longer matches its repository')
       }
-      return { ...stored, automation: cloneAutomation(stored.automation) }
+      if (!commitId.test(linked.head) || /^0+$/.test(linked.head)) throw new Error('The session branch has no commit')
+      if (stored.restoringHead && stored.restoringHead !== linked.head) throw new Error('The recovering session branch moved')
+      if (stored.role === 'bot' && linked.head !== stored.baseCommit) {
+        await assertGitAncestor(stored.baseCommit, linked.head,
+          'The linked session branch is unrelated to its recorded base commit',
+          args => runWorktreeGit(repositoryPath, args, { timeoutMs: 10_000, maxBytes: 64 * 1024 }))
+      }
+      if (stored.residueToken) await this.restoreResidue(stored, repositoryPath)
+      if (stored.restoringHead) {
+        const project = await this.options.registerProject(stored.cwd, stored.projectId)
+        if (project.id !== stored.projectId) throw new Error('The session worktree project was recreated with a different identity')
+        stored.released = false
+        stored.status = 'ready'
+        stored.error = undefined
+        delete stored.restoringHead
+        await this.persist()
+      }
+      if (!stored.released) {
+        if (stored.status === 'missing') {
+          stored.status = 'ready'
+          stored.error = undefined
+          await this.persist()
+        }
+        return { ...stored, automation: cloneAutomation(stored.automation) }
+      }
+    } else if (stored.kind === 'headless' && stored.role === 'bot' && !stored.trash) {
+      const restored = await this.restoreBotWorktree(stored.ownerProjectId, stored.cwd, repositoryPath)
+      if (!restored) throw new Error('The session worktree is unavailable')
+      return restored
+    } else if (!missing) {
+      throw new Error('The session worktree path is occupied')
     }
     const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
     const branch = await runProcess('git', ['rev-parse', '--verify', `refs/heads/${stored.branch}^{commit}`], { ...options, cwd: repositoryPath })
-    if (branch.code !== 0 || branch.stdout.trim() !== stored.baseCommit) {
+    const restoreTip = stored.released && stored.coordinatorCreated ? stored.lastSessionCommit ?? stored.baseCommit : stored.baseCommit
+    if (branch.code !== 0 || branch.stdout.trim() !== restoreTip) {
       throw new Error('The session worktree branch no longer matches its base commit')
     }
     if (missing) {
@@ -358,7 +742,7 @@ export class AgentWorktreeManager {
       await attachGitWorktree(repositoryPath, stored.cwd, stored.branch)
     } else {
       const linked = (await listGitWorktrees(repositoryPath)).find((tree) => resolve(tree.path) === resolve(stored.cwd))
-      if (!linked || linked.branch !== stored.branch || linked.head !== stored.baseCommit) {
+      if (!linked || linked.branch !== stored.branch || linked.head !== restoreTip) {
         throw new Error('The session worktree path is occupied')
       }
     }
@@ -366,7 +750,7 @@ export class AgentWorktreeManager {
       const project = await this.options.registerProject(stored.cwd, stored.projectId)
       if (project.id !== stored.projectId) throw new Error('The session worktree project was recreated with a different identity')
     } catch (error) {
-      if (missing) await rollbackCreatedWorktree(repositoryPath, stored.cwd, stored.branch, stored.baseCommit, false).catch(() => false)
+      if (missing) await rollbackCreatedWorktree(repositoryPath, stored.cwd, stored.branch, restoreTip, false).catch(() => false)
       throw error
     }
     stored.released = false
@@ -377,6 +761,50 @@ export class AgentWorktreeManager {
     stored.updatedAt = new Date().toISOString()
     await this.persist()
     return { ...stored, automation: cloneAutomation(stored.automation) }
+  }
+
+  /** Restore only a retained bot checkout belonging to the authorized source project. */
+  async restoreBotWorktree(
+    ownerProjectId: string, cwd: string, ownerCwd: string, options: { includeTrash?: boolean } = {},
+  ): Promise<AgentWorktreeRecord | undefined> {
+    await this.load()
+    if (!isAbsolute(cwd)) return undefined
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    if (owner.ownerProjectId !== ownerProjectId) throw new Error('The source project does not own this worktree')
+    const matches = this.state.worktrees.filter(item => relative(item.cwd, cwd) === '')
+    const [stored] = matches
+    if (stored?.trash && options.includeTrash && (stored.ownerProjectId !== ownerProjectId
+      || stored.kind !== 'headless' || stored.role !== 'bot' || stored.status === 'failed')) {
+      throw new Error('The saved worktree is no longer available for recovery')
+    }
+    if (!stored || stored.ownerProjectId !== ownerProjectId || stored.kind !== 'headless' || stored.role !== 'bot'
+      || (stored.trash && !options.includeTrash)) return undefined
+    if (matches.length !== 1) throw new Error('Ambiguous worktree path')
+    const name = basename(stored.cwd)
+    if (!new RegExp(`^${stored.agent}-bot-[0-9a-f]{8}$`).test(name) || stored.branch !== `aio/session/${name}`) {
+      throw new Error('Invalid managed bot worktree path or branch')
+    }
+    if (stored.trash) {
+      // restoreTrash owns the cleanup lock and validates the checkout before clearing trash.
+      await this.restoreTrash(owner.cwd, stored.id)
+      if (stored.trash || stored.released || stored.status !== 'ready') throw new Error('The session worktree is unavailable')
+      return { ...stored, automation: cloneAutomation(stored.automation) }
+    }
+    if (this.discarding.has(stored.projectId)) throw new Error('Worktree cleanup is in progress')
+    this.discarding.add(stored.projectId)
+    try {
+      const trees = await listGitWorktrees(owner.cwd)
+      const source = trees.filter(tree => contains(tree.path, owner.cwd)).sort((a, b) => b.path.length - a.path.length)[0]
+      if (!source) throw new Error('Invalid managed bot worktree path or branch')
+      const linked = trees.find(tree => relative(tree.path, stored.cwd) === '')
+      if (linked && await lstat(join(stored.cwd, '.git')).then(() => true, () => false)) {
+        return await this.restore(stored, source.path)
+      }
+      if (stored.residueToken) await this.restoreResidue(stored, source.path)
+      return await this.recreate({ ...stored, repositoryPath: source.path }, stored)
+    } finally {
+      this.discarding.delete(stored.projectId)
+    }
   }
 
   /**
@@ -395,35 +823,74 @@ export class AgentWorktreeManager {
     if (this.state.worktrees.some((item) => item.id === id || item.projectId === input.projectId)) {
       throw new Error('The session worktree is already registered')
     }
-    if (await stat(cwd).then(() => true, () => false)) {
+    if (this.state.worktrees.some(item => relative(item.cwd, cwd) === '')) throw new Error('The session worktree path is already occupied')
+    return this.recreate({ ...input, id, cwd })
+  }
+
+  private async recreate(input: AgentWorktreeRecoveryInput & { id: string }, stored?: StoredAgentWorktreeRecord): Promise<AgentWorktreeRecord> {
+    const { cwd, id } = input
+    const bot = input.role === 'bot'
+    const info = await lstat(cwd).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined
+    })
+    const residue = join(cwd, '.omx')
+    if (info && (!bot || !stored || !info.isDirectory() || (await readdir(cwd)).join() !== '.omx' || !(await lstat(residue)).isDirectory())) {
       throw new Error(`The session worktree path is already occupied: ${cwd}`)
     }
-    const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
     try {
-      if (!input.baseCommit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(input.baseCommit)) {
-        throw new Error('The recorded session worktree base commit is unavailable')
+      const trees = await listGitWorktrees(input.repositoryPath)
+      const stale = trees.find(tree => relative(tree.path, cwd) === '')
+      if ((stale && (stale.branch !== input.branch || !bot))
+        || trees.some(tree => tree !== stale && tree.branch === input.branch)) {
+        throw new Error('The bot worktree path or branch is already linked')
       }
-      if (!input.targetBranch) throw new Error('The recorded session worktree target branch is unavailable')
-      const knownBase = await runProcess('git', ['cat-file', '-e', `${input.baseCommit}^{commit}`], { ...options, cwd: input.repositoryPath })
-      if (knownBase.code !== 0) throw new Error('The recorded session worktree base commit is no longer in the source repository')
-      const knownTarget = await runProcess('git', ['rev-parse', '--verify', `refs/heads/${input.targetBranch}^{commit}`], { ...options, cwd: input.repositoryPath })
-      if (knownTarget.code !== 0) throw new Error('The recorded session worktree target branch is no longer in the source repository')
-      const branch = await runProcess('git', ['rev-parse', '--verify', `refs/heads/${input.branch}^{commit}`], { ...options, cwd: input.repositoryPath })
-      const existingBranch = branch.code === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(branch.stdout.trim())
-        ? branch.stdout.trim() : undefined
-      if (existingBranch) {
-        const descendant = await runProcess('git', ['merge-base', '--is-ancestor', input.baseCommit, existingBranch], { ...options, cwd: input.repositoryPath })
-        if (descendant.code !== 0) throw new Error('The existing session branch is unrelated to its recorded base commit')
+      if (stored || info || bot) {
+        if (relative(await projectWorktreeDirectory(input.repositoryPath), dirname(cwd)) !== '') {
+          throw new Error('Invalid managed bot worktree directory')
+        }
       }
-      const baseCommit = input.baseCommit
-      await mkdir(dirname(cwd), { recursive: true })
-      if (existingBranch) await attachGitWorktree(input.repositoryPath, cwd, input.branch)
-      else await createGitWorktree(input.repositoryPath, cwd, input.branch, baseCommit)
+      const { existingBranch, head, baseCommit, targetBranch, warning } = await recoveryPoint(input)
+      if (stored) {
+        stored.restoringHead = head
+        await this.persist()
+      }
+      // Keep the original directory identity when Git left only local OMX state behind.
+      const token = info ? randomUUID() : undefined
+      if (token && stored) {
+        const tracked = await runWorktreeGit(input.repositoryPath, ['ls-tree', '--name-only', head, '--', '.omx'], {
+          timeoutMs: 10_000, maxBytes: 64 * 1024,
+        })
+        if (tracked.code !== 0 || tracked.timedOut || tracked.outputExceeded || tracked.stdout) {
+          throw new Error('Cannot safely restore over an occupied .omx path')
+        }
+        stored.residueToken = token
+        await this.persist()
+        await rename(residue, `${cwd}.omx-${token}`)
+      } else if (!stale) {
+        await mkdir(dirname(cwd), { recursive: true })
+        await mkdir(cwd)
+      }
+      try {
+        if (stale) {
+          // Only replace this exact missing registration. Never prune other worktrees or reset a ref.
+          const result = await runWorktreeGit(input.repositoryPath, [
+            'worktree', 'add', '--force', ...(existingBranch ? ['--', cwd, input.branch] : ['-b', input.branch, '--', cwd, head]),
+          ], { timeoutMs: 120_000, maxBytes: 1024 * 1024 })
+          if (result.code !== 0 || result.timedOut || result.outputExceeded) throw new Error(result.stderr || 'Git worktree attachment failed')
+        } else if (existingBranch) await attachGitWorktree(input.repositoryPath, cwd, input.branch)
+        else await createGitWorktree(input.repositoryPath, cwd, input.branch, head)
+      } catch (error) {
+        if (!token && !stale) await rmdir(cwd).catch(() => undefined)
+        if (stored) await this.restoreResidue(stored, input.repositoryPath)
+        throw error
+      }
+      if (stored) await this.restoreResidue(stored, input.repositoryPath)
       try {
         const project = await this.options.registerProject(cwd, input.projectId)
         if (project.id !== input.projectId) throw new Error('The session worktree project was recreated with a different identity')
       } catch (error) {
-        const expectedHead = existingBranch ?? baseCommit
+        const expectedHead = head
         await rollbackCreatedWorktree(input.repositoryPath, cwd, input.branch, expectedHead, !existingBranch).catch(() => false)
         throw error
       }
@@ -435,22 +902,27 @@ export class AgentWorktreeManager {
         cwd,
         branch: input.branch,
         baseCommit,
-        targetBranch: input.targetBranch,
+        targetBranch,
         kind: 'headless',
         agent: input.agent,
         role: input.role,
         status: 'ready',
-        createdAt: now,
+        createdAt: stored?.createdAt ?? now,
         updatedAt: now,
         dirty: false,
         changeCount: 0,
-        ...(existingBranch && existingBranch !== baseCommit ? {
-          automation: { phase: 'queued' as const, deliveryCommit: existingBranch },
+        ...(head !== baseCommit && (!stored?.automation || stored.automation.deliveryCommit !== head) ? {
+          automation: { phase: 'queued' as const, deliveryCommit: head },
         } : {}),
+      }
+      if (stored) {
+        Object.assign(stored, recovered, { released: false, error: undefined, disposeRequestedAt: undefined, disposeCommit: undefined, restoringHead: undefined, lastSessionCommit: undefined })
+        await this.persist()
+        return { ...stored, automation: cloneAutomation(stored.automation), ...warning }
       }
       this.state.worktrees.push(recovered)
       await this.persist()
-      return { ...recovered }
+      return { ...recovered, ...warning }
     } catch (error) {
       throw new Error(`Could not recreate the disposed session worktree at ${cwd}: ${errorMessage(error)}`)
     }
@@ -506,7 +978,7 @@ export class AgentWorktreeManager {
       const linked = worktrees.find((tree) => relative(tree.path, record.cwd) === '')
       let commit = record.disposeCommit
       if (linked) {
-        if (linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
+        if (linked.locked || linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
         if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return keepWorktree()
         // A pruned checkout keeps its Git link but has no directory to inspect.
         // Removing its stale registration is safe once the branch tip is known.
@@ -515,7 +987,19 @@ export class AgentWorktreeManager {
           (error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? 'missing' as const : 'unknown' as const,
         )
         if (checkout === 'occupied' || checkout === 'unknown') return keepWorktree()
-        if (checkout === 'present' && (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd))) return keepWorktree()
+        if (checkout === 'missing') {
+          // Git can remove a stale registration even when its index holds staged work.
+          if (!linked.prunable || record.branch !== `aio/session/${basename(record.cwd)}`) return keepWorktree()
+          const common = await runWorktreeGit(owner.cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], options)
+          if (common.code !== 0 || common.timedOut || common.outputExceeded) return keepWorktree()
+          const gitDir = join(common.stdout.trimEnd(), 'worktrees', basename(record.cwd))
+          if (relative(await realpath(gitDir), gitDir) !== ''
+            || relative(resolve(gitDir, (await readFile(join(gitDir, 'gitdir'), 'utf8')).trimEnd()), join(record.cwd, '.git')) !== ''
+            || !(await lstat(join(gitDir, 'index'))).isFile()) return keepWorktree()
+          const staged = await runWorktreeGit(owner.cwd, [`--git-dir=${gitDir}`, 'diff-index', '--cached', '--quiet', linked.head, '--'], options)
+          if (staged.code !== 0 || staged.timedOut || staged.outputExceeded) return keepWorktree()
+        }
+        if (checkout === 'present' && await hasRemovalBlocker(record.cwd)) return keepWorktree()
         if (checkout === 'present') {
           const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: record.cwd })
           if (status.stdout) return keepWorktree()
@@ -533,10 +1017,30 @@ export class AgentWorktreeManager {
         if (record.disposeRequestedAt !== requestedAt) return false
         commit = linked.head
         if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
-        if (checkout === 'present' && (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd))) return keepWorktree()
+        if (checkout === 'present' && await hasRemovalBlocker(record.cwd)) return keepWorktree()
         const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', record.cwd], { ...options, cwd: owner.cwd })
         if (removed.code !== 0 || removed.timedOut) return false
       } else {
+        // External git worktree remove/prune leaves no AIO disposal intent.
+        // Only reconcile an absent managed path and an unchanged (or absent) ref.
+        if (expectedTrash && !requestedAt && !commit) {
+          if (record.branch !== `aio/session/${basename(record.cwd)}`
+            || relative(await projectWorktreeDirectory(owner.cwd), dirname(record.cwd)) !== ''
+            || worktrees.some(tree => tree.branch === record.branch)
+            || await lstat(record.cwd).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false
+          const tip = await runWorktreeGit(owner.cwd, ['rev-parse', '--verify', '--quiet', ref], options)
+          if (tip.timedOut || tip.outputExceeded || (tip.code !== 1 && (tip.code !== 0 || tip.stdout.trim() !== record.baseCommit))) return false
+          if (!await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
+          if ((await listGitWorktrees(owner.cwd)).some(tree => tree.branch === record.branch || relative(tree.path, record.cwd) === '')
+            || await lstat(record.cwd).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return false
+          if (tip.code === 0) {
+            const removed = await runWorktreeGit(owner.cwd, ['update-ref', '-d', ref, record.baseCommit], options)
+            if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
+          }
+          this.state.worktrees = this.state.worktrees.filter(item => item.id !== id)
+          await this.persist()
+          return true
+        }
         if (!requestedAt || !commit || worktrees.some((tree) => tree.branch === record.branch)) return keepWorktree()
         if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
         // An unlinked directory can have been reused. Remove only an empty,
@@ -816,6 +1320,7 @@ export class AgentWorktreeManager {
     await this.load()
     const record = this.state.worktrees.find((item) => item.id === id)
     if (!record?.disposeRequestedAt || (requestedAt && record.disposeRequestedAt !== requestedAt)) return
+    if (record.disposeCommit) record.lastSessionCommit = record.disposeCommit
     record.disposeRequestedAt = undefined
     record.disposeCommit = undefined
     record.updatedAt = new Date().toISOString()

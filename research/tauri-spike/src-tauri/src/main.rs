@@ -464,8 +464,14 @@ fn main() {
         None
     };
     let terminal_automation = cfg!(debug_assertions) && flag == Some("--terminal-automation");
-    let ui_profile = if cfg!(debug_assertions)
-        && (flag == Some("--smoke-ui") || live_provider.is_some() || terminal_automation)
+    let workflow_verification = cfg!(debug_assertions)
+        || std::env::var("AIO_WINDOWS_VERIFICATION").as_deref() == Ok("workflow08");
+    let workflow_probe = workflow_verification && flag == Some("--smoke-workflow");
+    let ui_profile = if (cfg!(debug_assertions) || workflow_probe)
+        && (flag == Some("--smoke-ui")
+            || workflow_probe
+            || live_provider.is_some()
+            || terminal_automation)
     {
         let Some(path) = args
             .next()
@@ -576,7 +582,7 @@ fn main() {
                         let detail;
                         const timings = [];
                         try {
-                            for (let count = 0; count < 120; count += 1) {
+                            for (let count = 0; count < (WORKFLOW_PROBE ? 400 : 120); count += 1) {
                                 if (testDrop && document.querySelector('.app-shell[data-ready="true"]')) {
                                     testDrop = false;
                                     await window.__TAURI__.core.invoke('desktop_ui_drop');
@@ -619,12 +625,113 @@ fn main() {
                                     }));
                                     if (restoreRows.length) {
                                         const projectIds = new Set(projects.map(({ id }) => id));
-                                        if (!restoreRows.every((entry) => projectIds.has(entry.ownerProjectId)
-                                            && entry.projectId && entry.cwd && entry.branch?.startsWith('aio/smoke/'))) {
+                                        if (!restoreRows.some((entry) => entry.branch?.startsWith('aio/smoke/'))
+                                            || !restoreRows.every((entry) => projectIds.has(entry.ownerProjectId)
+                                                && entry.projectId && entry.cwd && (entry.branch?.startsWith('aio/smoke/')
+                                                    || (!entry.branch && entry.projectId === entry.ownerProjectId
+                                                        && projects.some((p) => p.id === entry.projectId && p.primaryFolder === entry.cwd))))) {
                                             throw new Error('Isolated terminal restore metadata mismatch: ' + JSON.stringify(restoreRows));
                                         }
                                         detail = 'AIO isolated terminal restore metadata verified';
                                     }
+                                    const workflowGoal = 'AIO Windows workflow restart smoke';
+                                    const workflowWaitFor = async (check, description, attempts = 160) => {
+                                        for (let attempt = 0; attempt < attempts; attempt += 1) {
+                                            const result = await check();
+                                            if (result) return result;
+                                            await new Promise((resolve) => setTimeout(resolve, 50));
+                                        }
+                                        throw new Error(description);
+                                    };
+                                    const project = projects[0];
+                                    if (WORKFLOW_PROBE && !project) throw new Error('Missing workflow smoke project');
+                                    if (!liveProvider && !verifyDrop && project) {
+                                        const tools = await workflowWaitFor(() => {
+                                            const button = document.getElementById('workbench-project-tools-button');
+                                            return button && !button.disabled ? button : null;
+                                        }, 'Project tools were not available for workflow smoke');
+                                        if (tools.getAttribute('aria-expanded') !== 'true') tools.click();
+                                        await workflowWaitFor(() => document.querySelector('#workbench-project-tools [data-testid="workflow-panel"]'),
+                                            'Workflow panel did not open in project tools');
+                                        const existing = (await window.prime.workflows.list(project.id, project.path))
+                                            .find((run) => run.prompt === workflowGoal);
+                                        if (!existing) {
+                                            const started = await window.prime.workflows.start(project.id, project.path, {
+                                                prompt: workflowGoal,
+                                                agent: 'codex',
+                                            });
+                                            const checkpoint = await workflowWaitFor(async () => {
+                                                const run = (await window.prime.workflows.list(project.id, project.path))
+                                                    .find((candidate) => candidate.id === started.id);
+                                                return run?.status === 'ready' && run.stages[0]?.status === 'completed' ? run : null;
+                                            }, 'Workflow plan stage did not reach a durable checkpoint');
+                                            if (!checkpoint.workspace || checkpoint.workspace === project.path) {
+                                                throw new Error('Workflow smoke did not provision an isolated managed worktree: ' + JSON.stringify(checkpoint));
+                                            }
+                                            await workflowWaitFor(() => {
+                                                const row = document.querySelector('[data-workflow-id="' + checkpoint.id + '"]');
+                                                return row?.querySelector('[data-stage-name="plan"][data-stage-status="completed"]')
+                                                    && row.querySelector('[data-testid="workflow-continue"]');
+                                            }, 'Workflow checkpoint was not visible in the WebView');
+                                            if (WORKFLOW_PROBE) detail = 'AIO workflow checkpoint visible';
+                                        } else {
+                                            if (existing.status !== 'ready' || existing.stages[0]?.status !== 'completed'
+                                                || !existing.stages[0].attemptId || existing.stages[1]?.status !== 'pending') {
+                                                throw new Error('Workflow restart checkpoint mismatch: ' + JSON.stringify(existing));
+                                            }
+                                            const row = await workflowWaitFor(() => document.querySelector('[data-workflow-id="' + existing.id + '"]'),
+                                                'Persisted workflow was not restored in the WebView');
+                                            if (!row.querySelector('[data-stage-name="plan"][data-stage-status="completed"]')
+                                                || !row.querySelector('[data-testid="workflow-continue"]')) {
+                                                throw new Error('Restored workflow controls are incomplete');
+                                            }
+                                            if (!existing.workspace || existing.workspace === project.path) {
+                                                throw new Error('Restored workflow lost its isolated managed worktree: ' + JSON.stringify(existing));
+                                            }
+                                            let advanced = existing;
+                                            for (const [position, stageName] of ['develop', 'test', 'review'].entries()) {
+                                                const stageIndex = position + 1;
+                                                const cursor = advanced.stages[stageIndex - 1].attemptId;
+                                                const currentRow = await workflowWaitFor(() => {
+                                                    const candidate = document.querySelector('[data-workflow-id="' + existing.id + '"]');
+                                                    return candidate?.querySelector('[data-testid="workflow-continue"]') ? candidate : null;
+                                                }, 'Workflow continue control was not rendered for ' + stageName);
+                                                currentRow.querySelector('[data-testid="workflow-continue"]').click();
+                                                advanced = await workflowWaitFor(async () => {
+                                                    const run = (await window.prime.workflows.list(project.id, project.path))
+                                                        .find((candidate) => candidate.id === existing.id);
+                                                    const expectedStatus = stageIndex === 3 ? 'completed' : 'ready';
+                                                    return run?.status === expectedStatus && run.stages[stageIndex]?.status === 'completed' ? run : null;
+                                                }, 'Workflow ' + stageName + ' stage did not complete after restart');
+                                                const duplicate = await Promise.allSettled([window.prime.workflows.resume(
+                                                    project.id, project.path, existing.id, { action: 'continue', attemptId: cursor },
+                                                )]);
+                                                if (duplicate[0].status !== 'rejected'
+                                                    || advanced.stages.filter((stage) => stage.status === 'completed').length !== stageIndex + 1) {
+                                                    throw new Error('Workflow stale continuation was accepted after ' + stageName);
+                                                }
+                                                await workflowWaitFor(() => document.querySelector('[data-workflow-id="' + existing.id + '"] '
+                                                    + '[data-stage-name="' + stageName + '"][data-stage-status="completed"]'),
+                                                'Completed workflow stage was not rendered: ' + stageName);
+                                            }
+                                            const attemptIds = advanced.stages.map((stage) => stage.attemptId);
+                                            if (advanced.stages.length !== 4 || advanced.stages.some((stage) => stage.status !== 'completed' || !stage.summary)
+                                                || new Set(attemptIds).size !== 4
+                                                || advanced.stages.some((stage) => stage.attempts?.length !== 1
+                                                    || stage.attempts[0].id !== stage.attemptId
+                                                    || stage.attempts[0].status !== 'completed'
+                                                    || !stage.summary.includes('AIO smoke workflow child completed: ' + stage.name))) {
+                                                throw new Error('Workflow did not finish four durable stages exactly once: ' + JSON.stringify(advanced));
+                                            }
+                                            detail = [detail, 'AIO workflow checkpoint restored and all four stages completed exactly once'].filter(Boolean).join('\n');
+                                        }
+                                        if (!WORKFLOW_PROBE && tools.getAttribute('aria-expanded') === 'true') {
+                                            tools.click();
+                                            await workflowWaitFor(() => !document.getElementById('workbench-project-tools'),
+                                                'Project tools did not close after workflow smoke');
+                                        }
+                                    }
+                                    if (WORKFLOW_PROBE) break;
                                     const noHarnessClose = document.querySelector('.modal[role="dialog"] .modal__header button');
                                     if (!meta.harnesses.omp.path && noHarnessClose) {
                                         noHarnessClose.click();
@@ -722,12 +829,13 @@ fn main() {
                                                     const marker = ['AIO dual-workspace smoke', pluginId, role ?? 'normal'].join(' ');
                                                     const task = await window.prime.headless.run({ pluginId, projectId: project.id, cwd: project.primaryFolder, role, prompt: marker });
                                                     const result = await task.result;
-                                                    if (result.status !== 'completed' || !result.text.includes(marker)) throw new Error(pluginId + ' headless route did not complete: ' + (result.error ?? result.status));
+                                                    const expectedStatus = role === 'bot' ? 'idle' : 'completed';
+                                                    if (result.status !== expectedStatus || !result.text.includes(marker)) throw new Error(pluginId + ' headless route did not complete: ' + (result.error ?? result.status));
                                                 }
                                             }
                                             const headlessTabs = await waitForDual(() => headless.querySelector('[data-testid="headless-workspace-tabs"]'), 'Headless workspace tabs are missing');
                                             const createHeadlessTab = async (pluginId, role, prompt) => {
-                                                const selector = '.headless-workspace-tab[data-provider="' + pluginId + '"][data-role="' + role + '"]';
+                                                const selector = '[data-headless-tab] [data-testid="headless-bot-workspace"][data-choice="' + pluginId + '"][data-role="' + role + '"]';
                                                 const previousCount = headlessTabs.querySelectorAll(selector).length;
                                                 const menu = headlessTabs.querySelector('[data-testid="' + (role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime') + '"]');
                                                 menu.querySelector('button').click();
@@ -737,15 +845,17 @@ fn main() {
                                                 await waitForDual(() => headlessTabs.querySelectorAll(selector).length === previousCount + 1, 'Headless tab was not created for ' + pluginId + ' ' + role);
                                                 const page = await waitForDual(() => [...headlessTabs.querySelectorAll('[data-headless-tab]')].find((candidate) => !candidate.hidden
                                                     && candidate.querySelector('[data-testid="headless-bot-workspace"][data-choice="' + pluginId + '"][data-role="' + role + '"]')), 'Headless tab page is missing');
-                                                const input = page.querySelector('[data-testid="headless-bot-input"]');
+                                                const input = await waitForDual(() => page.querySelector('[data-testid="headless-bot-input"]:not(:disabled)'), 'Headless workspace did not become ready: ' + pluginId);
                                                 Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, prompt);
                                                 input.dispatchEvent(new Event('input', { bubbles: true }));
-                                                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+                                                const send = await waitForDual(() => input.form?.querySelector('button[type="submit"]:enabled'),
+                                                    'Headless tab did not accept its draft for ' + prompt);
+                                                send.click();
                                                 await waitForDual(() => page.querySelector('.headless-bot-message.is-assistant')?.textContent.includes(prompt), 'Headless tab did not render its own result for ' + prompt);
                                             };
                                             await createHeadlessTab('claude', 'ordinary', 'AIO right Claude tab one');
                                             await createHeadlessTab('claude', 'ordinary', 'AIO right Claude tab two');
-                                            if (headlessTabs.querySelectorAll('.headless-workspace-tab[data-provider="claude"][data-role="ordinary"]').length < 2) {
+                                            if (headlessTabs.querySelectorAll('[data-headless-tab] [data-testid="headless-bot-workspace"][data-choice="claude"][data-role="ordinary"]').length < 2) {
                                                 throw new Error('Two independent Claude headless tabs were not retained');
                                             }
                                             await createHeadlessTab('codex', 'bot', 'AIO right Codex Bot tab');
@@ -783,7 +893,8 @@ fn main() {
                                                 const jobs = await Promise.all(work.map((options) => window.prime.headless.run(options)));
                                                 if (new Set(jobs.map((task) => task.id)).size !== count) throw new Error('Duplicate native jobs in batch ' + count);
                                                 const results = await Promise.all(jobs.map((task) => task.result));
-                                                if (results.some((result, index) => result.status !== 'completed' || !result.text.includes(work[index].prompt))) {
+                                                if (results.some((result, index) => result.status !== (work[index].role === 'bot' ? 'idle' : 'completed')
+                                                    || !result.text.includes(work[index].prompt))) {
                                                     throw new Error('Native headless output mixed or failed in batch ' + count);
                                                 }
                                             }
@@ -1174,9 +1285,11 @@ fn main() {
                             passed = false;
                             detail = String(error);
                         }
+                        if (!passed && !detail) detail = 'Workbench did not become ready for ' + expectedFolder;
                         await window.__TAURI__.core.invoke('desktop_ui_ready', { passed, detail, timings });
                     })()
                 "#.replace("LIVE_PROVIDER_NAME", &serde_json::json!(live_provider).to_string())
+                  .replace("WORKFLOW_PROBE", if workflow_probe { "true" } else { "false" })
                   .replace("SMOKE_FOLDER_NAME", &serde_json::json!(smoke_folder_name).to_string())
                   .replace("VERIFY_DROP", if verify_drop { "true" } else { "false" });
                 let _ = webview.eval(&script);
@@ -1196,7 +1309,7 @@ fn main() {
                 if verify_ui {
                     let app = app.handle().clone();
                     std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(if live_provider.is_some() { 390 } else { 35 }));
+                        std::thread::sleep(Duration::from_secs(if live_provider.is_some() { 390 } else { 50 }));
                         eprintln!("AIO UI verification timed out");
                         app.exit(1);
                     });

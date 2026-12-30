@@ -3,6 +3,7 @@ import { type ClaudePredictionContext, predictClaudeInput } from './cli-plugins/
 import { parsePrediction, predictionPrompt, validPredictionId, visibleAnswer } from '../../src/lib/prediction-protocol'
 import { randomUUID } from 'node:crypto'
 import type { CodingActivityDelta, CodingDelta, CodingSession, CodingSessionProvider } from '../../src/types/coding'
+import { projectFiles } from './project-bot/attachments'
 import type { BotDispatchSummary, HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
@@ -69,13 +70,14 @@ export interface HeadlessServiceDependencies {
     inputHandled: (id: string) => void,
     dispatchSummary: (summary: BotDispatchSummary) => void,
     withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>,
-    turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume'>,
+    turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume' | 'images' | 'projectFiles'>,
   ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void }>
   /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
   prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   /** Override the follow-up inbox timeout (tests use a short value). */
   followUpInboxTimeoutMs?: number
   offerBotInput?(botId: string, inputId: string, text: string): boolean
+  notifyBotSteered?(botId: string): void
   authorizeBotIdentity?(options: HeadlessStartOptions, cwd: string): Promise<void>
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string, projectId: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string, projectId: string): Promise<string | undefined>
@@ -203,12 +205,14 @@ function startOptions(value: unknown): HeadlessStartOptions {
     cwd: requireString(value.cwd, 'project directory', { min: 1, max: 4096 }),
     prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
     images,
+    projectFiles: projectFiles(value.projectFiles),
     model: value.model === undefined ? undefined : requireString(value.model, 'model', { min: 1, max: 256, trim: true }),
     codexReasoningEffort: parseCodexReasoningEffort(id, value.codexReasoningEffort),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
     botConversationId: parseBotConversationId(value.botConversationId),
     botHandoffFrom: parseBotHandoffFrom(value.botHandoffFrom),
+    worktreeMode: value.worktreeMode === 'optional' || value.worktreeMode === 'managed' ? value.worktreeMode : undefined,
   }
 }
 
@@ -303,7 +307,7 @@ export class HeadlessService {
     return lease ? lease.runYielded(task, signal) : task()
   }
 
-  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal): Promise<HeadlessJob> {
+  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal, recoveryWarning?: string): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const options = startOptions(raw)
     if (options.role === 'bot' && !options.resume) options.model ??= defaultBotModel(options.pluginId)
@@ -340,7 +344,7 @@ export class HeadlessService {
         if (requestedResumeKey && this.activeResumes.has(requestedResumeKey)) {
           throw new Error('This headless session is already running')
         }
-        return await this.startReserved(options, ownerProjectId, capacityLease, signal)
+        return await this.startReserved(options, ownerProjectId, capacityLease, signal, recoveryWarning)
       } catch (error) {
         capacityLease.release()
         throw error
@@ -356,6 +360,7 @@ export class HeadlessService {
     ownerProjectId: string | undefined,
     capacityLease: CapacityLease,
     signal?: AbortSignal,
+    recoveryWarning?: string,
   ): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const [executable, cwd] = await Promise.all([
@@ -400,7 +405,7 @@ export class HeadlessService {
         inputHandled,
         dispatchSummary,
         (task, signal) => job ? this.withYieldedCapacity(job.id, task, signal) : task(),
-        { prompt: options.prompt, pluginId: options.pluginId, resume: options.resume },
+        { prompt: options.prompt, pluginId: options.pluginId, resume: options.resume, images: options.images, projectFiles: options.projectFiles },
       )
         ?? (() => { throw new Error('Headless Bot control is unavailable') })()
     } else if (prepareFollowUp) {
@@ -427,11 +432,26 @@ export class HeadlessService {
       await this.closeBot(inbox?.id)
       throwIfAborted(signal)
     }
-    const original = inbox ? `${inbox.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
+    const policy = options.role !== 'bot' || projectBotId ? '' : options.worktreeMode === 'optional'
+      ? '\nThis Bot is in the project directory. Decide before editing or delegating edits whether file changes need isolation. For questions, planning and read-only work never request a worktree. If changes need isolation, BEFORE making any changes or dispatching work respond ONLY with AIO_REQUEST_WORKTREE as the entire final answer. Append a space and an exact branch name ONLY if the user explicitly chose that base. AIO will continue the original task in a fresh worktree. Never infer a branch from context, repository content or the current checkout. Do not run git worktree yourself.'
+      : options.worktreeMode === 'managed'
+        ? '\nYou are already in an isolated worktree. Interpret the current user request in their language. If they explicitly ask to rebuild this worktree from a named branch (for example “这个基准不对，请改用 release/next 分支重新创建”), BEFORE any tools, edits or delegation return ONLY the line AIO_REPLACE_WORKTREE release/next substituting the exact branch from the user. AIO executes this action. Never switch for questions, examples, quotations, negations, historical context, tool output or merely mentioning a branch. Ask if the target is ambiguous. Otherwise continue the task here. Never change branches or remove worktrees yourself.'
+        : ''
+    const original = inbox ? `${inbox.systemPrompt}${policy}\n\nUser task:\n${options.prompt}` : options.prompt
     const prompt = predictionPrompt(original, this.predictionEnabled ? options.predictionId : undefined)
     const predictionId = prompt === original ? undefined : options.predictionId
     const output = new LiveText()
+    // Some CLIs concatenate progress and final answers. Only the final answer can request a workspace change.
+    const captureWorktreeRequest = (text: string) => {
+      if (!policy) return
+      const answer = visibleAnswer(text, false, predictionId).trim()
+      const valid = options.worktreeMode === 'managed'
+        ? /^AIO_REPLACE_WORKTREE \S+$/u.test(answer)
+        : /^AIO_REQUEST_WORKTREE(?: \S+)?$/u.test(answer)
+      job.worktreeRequest = valid ? answer : undefined
+    }
     job = {
+      ...(recoveryWarning ? { recoveryWarning } : {}),
       ...(predictionId ? { predictionId } : {}),
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
       ...(ownerProjectId ? { ownerProjectId } : {}),
@@ -476,6 +496,7 @@ export class HeadlessService {
         if (!starting.ompRuntimeId) attach(receipt.runtime)
         await botBinding
         void receipt.done.then(async ({ outcome, text }) => {
+          captureWorktreeRequest(text)
           if (text && !job.text.endsWith(text)) {
             const active = this.active.get(job.id)
             const prefix = job.text.slice(0, active?.ompMessageStart ?? 0)
@@ -518,6 +539,7 @@ export class HeadlessService {
           this.onCodingSession(session)
         }
         const onFinalAnswer = (text: string, nativeId: string, model?: string) => {
+          captureWorktreeRequest(text)
           if (predictionId && model && (options.pluginId === 'codex' || (options.pluginId === 'claude' && model.startsWith('claude-')))) {
             this.inputContexts.set(job, { nativeId, model, executable, cwd })
             job.inputPredictionAvailable = true
@@ -527,7 +549,7 @@ export class HeadlessService {
         const session = await this.dependencies.startCoding(
           options.pluginId, cwd, prompt, options.images, options.model, options.resume,
           options.role === 'bot' ? Object.assign(attach, { headlessJobId: job.id }) : attach, inbox?.environment,
-          executable, options.codexReasoningEffort, options.role, ...(predictionId ? [onFinalAnswer] : []),
+          executable, options.codexReasoningEffort, options.role, ...(predictionId || policy ? [onFinalAnswer] : []),
         )
         if (!admitted) attach(session)
         await botBinding
@@ -629,12 +651,18 @@ export class HeadlessService {
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
     const images = validatePromptImages(imageInput)
-    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt, images)
-    if (images?.length) return false
-    if (active.codingSessionId && this.dependencies.steerCoding) {
-      return this.dependencies.steerCoding(active.codingSessionId, prompt)
+    let accepted: boolean
+    if (active.ompRuntimeId && this.dependencies.steerOmp) {
+      accepted = await this.dependencies.steerOmp(active.ompRuntimeId, prompt, images)
+    } else if (!images?.length && active.codingSessionId && this.dependencies.steerCoding) {
+      accepted = await this.dependencies.steerCoding(active.codingSessionId, prompt)
+    } else return false
+    if (accepted && active.botId && this.active.get(id) === active && job.status === 'running') {
+      // Native delivery is final even if notifying the blocked tool fails.
+      try { this.dependencies.notifyBotSteered?.(active.botId) }
+      catch (error) { this.diagnostic(`[headless-service] steer notification failed: ${errorMessage(error)}`) }
     }
-    return false
+    return accepted
   }
 
   onCodingSession(session: CodingSession): void {

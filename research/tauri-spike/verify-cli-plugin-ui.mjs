@@ -154,6 +154,13 @@ async function installBridge(page, fixture) {
           return true
         }
         case 'projects:list-trashed-agent-worktrees': return structuredClone(state.trashedWorktrees)
+        case 'projects:list-unassigned-integrations': return structuredClone(state.historical ?? [])
+        case 'projects:release-unassigned-integration': {
+          const index = state.historical.findIndex(entry => entry.cwd === args[0].cwd && entry.head === args[0].head)
+          if (index < 0) throw new Error('Unexpected historical checkout')
+          state.historical.splice(index, 1)
+          return { status: 'released' }
+        }
         case 'projects:restore-trashed-agent-worktree': {
           const index = state.trashedWorktrees.findIndex((entry) => entry.id === args[0])
           if (index === -1) throw new Error('Worktree is no longer in the recycle bin')
@@ -254,7 +261,7 @@ async function installBridge(page, fixture) {
             projectId: turn.projectId, cwd: turn.cwd, predictionId: turn.predictionId,
             prediction: turn.prompt === 'Act' ? { type: 'git' }
               : turn.prompt === 'Folder' ? { type: 'directory', path: 'src' }
-                : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft' },
+                : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft.\nRun tests.' },
           })
           state.jobs[id] = job
           return job
@@ -1729,10 +1736,11 @@ async function verifyPredictions(browser, catalog) {
     }
     await input.fill('Draft')
     await input.press('Enter')
-    await page.locator('.prediction-ghost:visible').waitFor()
-    assert.equal(await input.inputValue(), '')
-    await input.press('Tab')
-    assert.equal(await input.inputValue(), 'Continue draft')
+    const expected = 'Continue draft.\nRun tests.'
+    await page.waitForFunction(([node, text]) => node.value === text, [await input.elementHandle(), expected])
+    await page.keyboard.insertText('My own prompt')
+    await input.press('Escape')
+    assert.equal(await input.inputValue(), 'My own prompt')
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 4)
     // Finish with focus elsewhere. Restoring focus must not ask the Agent again.
     await input.fill('Fixture streaming focus')
@@ -1752,16 +1760,15 @@ async function verifyPredictions(browser, catalog) {
       ['headless:start', 'headless:predict-input', 'headless:predict-after-action'].includes(channel)).length)
     const beforeFocus = await calls()
     await input.focus()
-    const restored = page.locator('.prediction-ghost:visible')
-    await restored.waitFor({ timeout: 4000 })
+    assert.equal(await input.inputValue(), expected)
     await page.evaluate(() => window.dispatchEvent(new Event('blur')))
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-    await restored.waitFor({ timeout: 4000 })
+    assert.equal(await input.inputValue(), expected)
     assert.equal(await calls(), beforeFocus)
     await input.press('Escape')
     await other.focus()
     await input.focus()
-    assert.equal(await restored.count(), 0)
+    assert.equal(await input.inputValue(), '')
     assert.equal(await calls(), beforeFocus)
     console.log('Background completion and focus recovery passed without duplicate requests')
     await page.evaluate(() => localStorage.setItem('aio.prediction.input', 'false'))
@@ -1774,7 +1781,7 @@ async function verifyPredictions(browser, catalog) {
     await page.reload()
     await verifyPermissions(false, false)
     console.log('Prediction defaults and saved opt-outs passed')
-    console.log('Text-only prediction passed: Tab fills a draft and legacy actions are ignored')
+    console.log('Text-only prediction passed: editable prefill and legacy actions are ignored')
   } finally {
     await page.close()
   }
@@ -2100,11 +2107,13 @@ async function verifyWorktreeTrash(browser, catalog) {
   const dialog = page.getByRole('region', { name: 'Worktree recycle bin', exact: true })
   const trashButton = page.locator('.sidebar-rail').getByRole('button', { name: 'Worktree recycle bin', exact: true })
   const clear = dialog.getByRole('button', { name: 'Clean up all', exact: true })
-  const group = (name) => dialog.locator('section.project-group').filter({ has: page.getByRole('button', { name, exact: true }) })
+  const group = (name) => dialog.locator('section.worktree-trash__group').filter({ has: page.getByRole('button', { name, exact: true }) })
   const revealSidebar = async () => {
     const trigger = page.getByTestId('sidebar-hover-trigger')
-    if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.hover()
+    await trigger.hover()
     await sidebar.waitFor()
+    await page.waitForFunction(() => document.querySelector('.sidebar .project-row__main')?.getBoundingClientRect().left > 0)
+    await sidebar.hover()
   }
   const selectProject = async (name) => {
     await revealSidebar()
@@ -2114,10 +2123,10 @@ async function verifyWorktreeTrash(browser, catalog) {
   }
   const openTrash = async () => {
     assert.equal(await sidebar.getByRole('button', { name: 'Worktree recycle bin', exact: true }).count(), 0)
-    assert.equal(await trashButton.evaluate((button) => button.nextElementSibling?.id), 'workbench-gateway-button')
+    assert.equal(await trashButton.evaluate((button) => button.nextElementSibling?.id), 'workbench-usage-button')
     const trashPosition = await trashButton.boundingBox()
-    const gatewayPosition = await page.locator('#workbench-gateway-button').boundingBox()
-    assert.ok(trashPosition && gatewayPosition && gatewayPosition.y - trashPosition.y <= 40 && gatewayPosition.y > trashPosition.y)
+    const usagePosition = await page.locator('#workbench-usage-button').boundingBox()
+    assert.ok(trashPosition && usagePosition && usagePosition.y - trashPosition.y <= 40 && usagePosition.y > trashPosition.y)
     await trashButton.click()
     await dialog.waitFor()
     const [rail, panel] = await Promise.all([page.locator('.sidebar-rail').boundingBox(), dialog.boundingBox()])
@@ -2149,7 +2158,7 @@ async function verifyWorktreeTrash(browser, catalog) {
     await openTrash()
     const firstGroup = group('First project')
     const secondGroup = group('Second project')
-    const toggle = firstGroup.locator('.project-row button')
+    const toggle = firstGroup.locator('.worktree-trash__project')
     const restore = firstGroup.getByRole('button', { name: 'Restore ' + first.branch, exact: true })
     await restore.waitFor()
     assert.equal(await firstGroup.locator('li').count(), 1)
@@ -2167,16 +2176,29 @@ async function verifyWorktreeTrash(browser, catalog) {
     await revealSidebar()
     assert.equal(await sidebar.locator('.project-row.is-selected .project-row__main').textContent(), 'First project')
 
-    await page.evaluate((id) => { window.__AIO_PLUGIN_TEST__.busyTrashedWorktrees = [id] }, second.id)
+    await page.evaluate((id) => {
+      window.__AIO_PLUGIN_TEST__.busyTrashedWorktrees = [id]
+      window.__AIO_PLUGIN_TEST__.historical = [{
+        ownerProjectId: 'project-one', branch: 'aio/integration/test', cwd: 'C:\\fixtures\\history', head: 'a'.repeat(40),
+      }]
+    }, second.id)
     await openTrash()
     await secondGroup.getByText(third.branch, { exact: true }).waitFor()
     assert.equal(await firstGroup.count(), 0)
+    const confirm = page.getByRole('button', { name: 'Confirm', exact: true })
+    await dialog.getByRole('button', { name: 'Release all', exact: true }).click()
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.historical.length), 1)
+    await confirm.click()
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.historical.length === 0)
+    assert.equal(await secondGroup.locator('li').count(), 2)
     await clear.click()
+    await confirm.click()
     await dialog.getByText('Cleaned up 1. Kept 1.', { exact: true }).waitFor()
     await secondGroup.getByText('The worktree is still in use.', { exact: true }).waitFor()
     assert.deepEqual(await secondGroup.locator('li strong').allTextContents(), [second.branch])
     await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.busyTrashedWorktrees = [] })
     await clear.click()
+    await confirm.click()
     await dialog.getByText('The recycle bin is empty.', { exact: true }).waitFor()
     assert.equal(await clear.isDisabled(), true)
     assert.deepEqual(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.agentWorktrees.map(({ id }) => id)), [first.id])

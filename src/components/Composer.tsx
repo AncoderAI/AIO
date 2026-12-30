@@ -587,7 +587,7 @@ export const Composer = memo(function Composer({
     ref: textareaRef, scope: predictionScope(model, activeWorktreePath, effort), visible: !loading,
     ordinary: predictionSessionId, runtimeId: predictionRuntimeId,
     blocked: Boolean(terminalMode || disabled || menu || worktreeMenuOpen || annotationsOpen || terminalSelectionOpen || images.length || annotations.length || terminalSelection?.text),
-    value, update: setValue,
+    value, update: (draft, expected) => setValue((current) => current === expected ? draft : current),
   })
   return (
     <div className="composer-wrap">
@@ -821,6 +821,9 @@ export const Composer = memo(function Composer({
               </div>
             ))}
           </div>
+        ) : null}
+        {!terminalMode && canScheduleNightTasks && !images.length && !unsupportedFiles.length && isLongRunStartRequest(value) && !parseNightTaskCommand(value) ? (
+          <small className="field-help" role="status">{t('composer.longRun.sendHint')}</small>
         ) : null}
         {attachmentError ? (
           <p className="composer-attachment-error" role="alert">

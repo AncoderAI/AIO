@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { WorktreeTrash } from '../../src/components/WorktreeTrash'
+import { I18nProvider } from '../../src/lib/i18n'
 import type { AgentWorktreeTrashEntry, UnassignedIntegration } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -30,9 +31,181 @@ function element<T extends Element>(selector: string, parent: ParentNode = docum
   return match
 }
 
+async function confirmBulk(action: HTMLButtonElement) {
+  await act(async () => action.click())
+  await act(async () => button('Confirm', element('[aria-modal="true"]')).click())
+}
+
+const folder: UnassignedIntegration = {
+  ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-test',
+  branch: 'aio/integration/test', head: 'a'.repeat(40),
+}
+
+async function withTrash(projects: object, check: (page: Element) => Promise<void>, locale: 'en' | 'zh-CN' = 'en') {
+  const previous = Object.getOwnPropertyDescriptor(window, 'prime')
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects } })
+  const root = createRoot(document.createElement('div'))
+  try {
+    await act(async () => root.render(<I18nProvider preference={locale}>
+      <WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />
+    </I18nProvider>))
+    await check(element('#workbench-worktree-trash'))
+  } finally {
+    await act(async () => root.unmount())
+    if (previous) Object.defineProperty(window, 'prime', previous)
+    else Reflect.deleteProperty(window, 'prime')
+  }
+}
+
+it('shows live cleanup progress and removes the listener after completion', async () => {
+  let finish!: () => void
+  const done = new Promise<{ removed: string[]; retained: [] }>(resolve => {
+    finish = () => resolve({ removed: ['slow'], retained: [] })
+  })
+  const unsubscribe = vi.fn()
+  let report!: (item: { current: number; total: number; branch: string }) => void
+  await withTrash({
+    listTrashedAgentWorktrees: async () => [entry('slow', 'alpha')],
+    onTrashProgress: (callback: typeof report) => { report = callback; return unsubscribe },
+    clearAgentWorktreeTrash: () => done,
+  }, async page => {
+    await confirmBulk(button('Clean up all', page))
+    await act(async () => report({ current: 1, total: 1, branch: 'aio/slow' }))
+    expect(page.textContent).toContain('Checking 1/1 · aio/slow')
+    await act(async () => finish())
+    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(page.textContent).not.toContain('Checking 1/1')
+  })
+})
+
+it.each(['Clean up all', 'Release all'])('allows %s on historical folders while the ordinary list is pending', async name => {
+  const release = vi.fn(async () => true)
+  const clear = vi.fn()
+  await withTrash({
+    listTrashedAgentWorktrees: () => new Promise(() => undefined),
+    listUnassignedIntegrations: async () => [folder],
+    releaseUnassignedIntegration: release,
+    clearAgentWorktreeTrash: clear,
+  }, async page => {
+    const action = button(name, page)
+    expect(action.disabled).toBe(false)
+    await act(async () => action.click())
+    expect(release).not.toHaveBeenCalled()
+    await act(async () => button('Cancel', element('[aria-modal="true"]')).click())
+    expect(release).not.toHaveBeenCalled()
+    await confirmBulk(action)
+    expect(release).toHaveBeenCalledExactlyOnceWith(folder)
+    expect(clear).not.toHaveBeenCalled()
+    expect(page.textContent).toContain('Released 1')
+  })
+})
+
+it('keeps the confirmed scope and restore lock when a late trash list arrives during release', async () => {
+  let finishList!: (rows: AgentWorktreeTrashEntry[]) => void
+  let finishRelease!: (status: boolean) => void
+  const clear = vi.fn()
+  const release = vi.fn(() => new Promise<boolean>(resolve => { finishRelease = resolve }))
+  await withTrash({
+    listTrashedAgentWorktrees: () => new Promise<AgentWorktreeTrashEntry[]>(resolve => { finishList = resolve }),
+    listUnassignedIntegrations: async () => [folder],
+    releaseUnassignedIntegration: release,
+    clearAgentWorktreeTrash: clear,
+  }, async page => {
+    await act(async () => button('一键清理', page).click())
+    const confirmation = element('[aria-modal="true"]')
+    expect(confirmation.textContent).toContain('Git 分支和提交会保留')
+    expect(confirmation.textContent).not.toContain('永久清理')
+    await act(async () => button('确认', confirmation).click())
+    await act(async () => finishList([entry('late', 'alpha')]))
+    expect(button('恢复 aio/late', page).disabled).toBe(true)
+    expect(button('一键释放', page).disabled).toBe(true)
+    expect(button('正在清理…', page).disabled).toBe(true)
+    expect(page.textContent).not.toContain('1 小时')
+    await act(async () => finishRelease(false))
+    expect(clear).not.toHaveBeenCalled()
+    expect(release).toHaveBeenCalledOnce()
+    expect(page.textContent).toContain('已释放 0 个历史集成目录，跳过并保留 1 个')
+    expect(button('恢复 aio/late', page).disabled).toBe(false)
+  }, 'zh-CN')
+})
+
+it('reports a zero-match rescan and never releases a vanished folder', async () => {
+  const release = vi.fn()
+  await withTrash({
+    listTrashedAgentWorktrees: async () => [],
+    listUnassignedIntegrations: vi.fn().mockResolvedValueOnce([folder]).mockResolvedValueOnce([]),
+    releaseUnassignedIntegration: release,
+  }, async page => {
+    await confirmBulk(button('Release all', page))
+    expect(release).not.toHaveBeenCalled()
+    expect(page.querySelector('[role="status"]')?.textContent).toContain('No matching historical folders')
+  })
+})
+
+it('refreshes stale trash after a zero-match cleanup', async () => {
+  const list = vi.fn().mockResolvedValueOnce([entry('stale', 'alpha')]).mockResolvedValueOnce([])
+  await withTrash({
+    listTrashedAgentWorktrees: list,
+    clearAgentWorktreeTrash: async () => ({ removed: [], retained: [] }),
+  }, async page => {
+    await confirmBulk(button('Clean up all', page))
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(page.textContent).toContain('No matching recycle bin entries')
+    expect(page.textContent).not.toContain('aio/stale')
+    expect(button('Clean up all', page).disabled).toBe(true)
+  })
+})
+
+it('separates skips and failures, protects changed heads and clears outdated results on retry', async () => {
+  const changed = { ...folder, branch: 'aio/integration/changed', cwd: 'C:\\changed' }
+  const failed = { ...folder, branch: 'aio/integration/failed', cwd: 'C:\\failed' }
+  const release = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('Release unavailable')).mockResolvedValue(true)
+  const clear = vi.fn(async () => ({ removed: [], retained: [
+    { id: 'busy', reason: 'busy' }, { id: 'error', reason: 'cleanup-failed' },
+  ] }))
+  await withTrash({
+    listTrashedAgentWorktrees: async () => [entry('busy', 'alpha'), entry('error', 'alpha')],
+    clearAgentWorktreeTrash: clear,
+    listUnassignedIntegrations: vi.fn().mockResolvedValueOnce([folder, failed, changed])
+      .mockResolvedValue([folder, failed, { ...changed, head: 'b'.repeat(40) }]),
+    releaseUnassignedIntegration: release,
+  }, async page => {
+    await confirmBulk(button('Clean up all', page))
+    expect(release).toHaveBeenCalledTimes(2)
+    expect(page.textContent).toContain('Cleaned up 0. Kept 1. Failed: 1.')
+    expect(page.textContent).toContain('Released 0 historical folders. Kept 2. Failed: 1.')
+    expect(page.textContent).toContain('commit changed')
+    expect(page.querySelector('[role="alert"]')?.textContent).toContain('Release unavailable')
+    expect(button('Restore aio/error', page).disabled).toBe(false)
+    await confirmBulk(button('Release all', page))
+    expect(clear).toHaveBeenCalledOnce()
+    expect(page.textContent).not.toContain('Cleaned up')
+    expect(page.textContent).not.toContain('Release unavailable')
+    expect(page.textContent).toContain('Released 3 historical folders')
+  })
+})
+
+it('still releases confirmed historical folders when ordinary cleanup fails and warns about unverified branches', async () => {
+  const release = vi.fn(async () => ({ status: 'released-unverified' }))
+  await withTrash({
+    listTrashedAgentWorktrees: async () => [entry('retry', 'alpha')],
+    clearAgentWorktreeTrash: async () => { throw new Error('Cleanup unavailable') },
+    listUnassignedIntegrations: async () => [folder],
+    releaseUnassignedIntegration: release,
+  }, async page => {
+    await confirmBulk(button('Clean up all', page))
+    expect(release).toHaveBeenCalledExactlyOnceWith(folder)
+    expect(page.textContent).toContain('Cleanup unavailable')
+    expect(page.textContent).toContain('could not confirm the historical branch')
+    expect(page.textContent).toContain('aio/retry')
+    expect(page.textContent).not.toContain(folder.branch)
+  })
+})
+
 it('groups worktrees by project and shows why skipped worktrees were retained', async () => {
   const first = entry('first', 'alpha')
   const second = entry('second', 'alpha')
+  second.released = true
   const third = entry('third', 'beta')
   const onRestore = vi.fn(async () => undefined)
   const clear = vi.fn(async () => ({ removed: [first.id], retained: [{ id: third.id, reason: 'busy' }] }))
@@ -50,6 +223,10 @@ it('groups worktrees by project and shows why skipped worktrees were retained', 
     const dialog = element('#workbench-worktree-trash')
     const alpha = element('section[aria-label="Alpha"]', dialog)
     const beta = element('section[aria-label="Beta"]', dialog)
+    expect(dialog.textContent).toContain('Restore any sessions you need first')
+    expect(dialog.textContent).not.toContain('After an hour')
+    expect(alpha.textContent).toContain('Disk space released')
+    expect(beta.textContent).toContain('Checkout retained')
     expect(alpha.querySelectorAll('li')).toHaveLength(2)
     expect(beta.querySelectorAll('li')).toHaveLength(1)
     await act(async () => button('Alpha', alpha).click())
@@ -60,6 +237,13 @@ it('groups worktrees by project and shows why skipped worktrees were retained', 
     expect(alpha.querySelectorAll('li')).toHaveLength(1)
 
     await act(async () => button('Clean up all', dialog).click())
+    expect(clear).not.toHaveBeenCalled()
+    const confirmation = element('[aria-modal="true"]')
+    expect(confirmation.textContent).toContain('cannot be restored')
+    expect(button('Restore aio/third', beta).disabled).toBe(true)
+    await act(async () => button('Cancel', confirmation).click())
+    expect(clear).not.toHaveBeenCalled()
+    await confirmBulk(button('Clean up all', dialog))
     expect(clear).toHaveBeenCalledOnce()
     expect(dialog.querySelector('section[aria-label="Alpha"]')).toBeNull()
     expect(beta.textContent).toContain('The worktree is still in use.')
@@ -89,7 +273,7 @@ it('keeps failed cleanup and restore actions retryable and disables cleanup when
     const dialog = element('#workbench-worktree-trash')
     const cleanup = button('Clean up all', dialog)
     const restore = button('Restore aio/retry', dialog)
-    await act(async () => cleanup.click())
+    await confirmBulk(cleanup)
     expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('Cleanup unavailable')
     expect(cleanup.disabled).toBe(false)
     await act(async () => restore.click())
@@ -202,7 +386,7 @@ it('cleans archived worktrees and releases clean historical folders together', a
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
-    await act(async () => button('Clean up all', element('#workbench-worktree-trash')).click())
+    await confirmBulk(button('Clean up all', element('#workbench-worktree-trash')))
     expect(clear).toHaveBeenCalledOnce()
     expect(release).toHaveBeenCalledTimes(2)
     expect(element('#workbench-worktree-trash').textContent).not.toContain(row.branch)
@@ -278,7 +462,7 @@ it('releases every historical folder from the page header', async () => {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
     const releaseAll = button('Release all', element('#workbench-worktree-trash'))
     expect(releaseAll.closest('header')).not.toBeNull()
-    await act(async () => releaseAll.click())
+    await confirmBulk(releaseAll)
     expect(release).toHaveBeenCalledTimes(2)
     expect(element('#workbench-worktree-trash').textContent).not.toContain(rows[0].branch)
     expect(element('#workbench-worktree-trash').textContent).not.toContain(rows[1].branch)

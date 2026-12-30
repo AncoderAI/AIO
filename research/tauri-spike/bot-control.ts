@@ -6,10 +6,18 @@ import { dirname, resolve } from 'node:path'
 import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
-import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
-import type { CapacityLease } from './adaptive-capacity'
-import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
+import { dispatchFeatures, isContinuationId, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
+import { CapacityLeaseYieldConflict, type CapacityLease } from './adaptive-capacity'
+import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
+import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
+import { assertReplacements } from './project-bot/handoff'
+import type { ProjectAttachments } from './project-bot/attachments'
+import { manageProjectExecutor, projectAttachmentIds, type ProjectBotManagement, type ProjectTaskManagement } from './project-bot/management'
+import { checkProjectCredentials, checkProjectDependencies } from './project-bot/context'
+import { assertTakeoverGeneration, projectControlInput, type ProjectBotControl, type ProjectControlTarget } from './project-bot/control'
 import { defaultBotModel } from './bot-model'
+import { WorkflowEngine, type WorkflowProvision } from './workflow-engine'
+import type { WorkflowResumeInput, WorkflowRun, WorkflowStartInput } from '../../src/types/workflow'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
@@ -23,7 +31,10 @@ interface PairingCode {
   timer: NodeJS.Timeout
 }
 
+type InputNotice = { inputPending: true; nativeSteered?: true }
+
 interface BotSession {
+  attachments?: ProjectAttachments
   id: string
   ownerId: string
   token: string
@@ -36,7 +47,7 @@ interface BotSession {
   pairing?: { rootId: string; expires: number; signal: AbortSignal }
   closed: AbortController
   eventReaderActive: boolean
-  inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<() => void>; onHandled(id: string): void }
+  inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<(notice: InputNotice) => void>; onHandled(id: string): void }
   onDispatchSummary?(summary: BotDispatchSummary): void
   withYieldedCapacity?<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T>
 }
@@ -45,6 +56,7 @@ interface BotAuthorization {
   session: BotSession
   workerId?: string
   delegatedNamedTasks?: true
+  projectDelegate?: boolean
   /** Ordinary headless turns may only read and decide their follow-up inputs. */
   inputsOnly?: true
   projectBot?: true
@@ -70,13 +82,27 @@ export interface BotQueueOptions {
   discoveryFile?: string
   directory: string
   createWorkspace(cwd: string): Promise<{ cwd: string; projectId: string }>
+  workflowDatabase?: string
+  workflowIdentity?(cwd: string, projectId: string): Promise<unknown>
+  workflowProvision?: WorkflowProvision
+  workflowAuthorize?(scope: { projectId: string; cwd: string }): Promise<unknown>
   runGrok?: HeadlessQueueRunner
   runClaude?: HeadlessQueueRunner
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
-  sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+    & Partial<Pick<NamedBotTaskService, 'findDispatch'>> & Partial<ProjectTaskManagement>
+  manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string; attachments?: ProjectAttachments }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
+  projectControl?: Pick<ProjectBotControl, 'run' | 'manage' | 'assertDispatch' | 'assertManagement'>
+  projectAdmission?(scope: { projectId: string; cwd: string; dispatchId?: string }, tasks: string[], signal: AbortSignal, refs?: unknown): Promise<void>
+  sendProjectBot?(scope: { projectId: string; cwd: string; attachments?: ProjectAttachments }, id: string, prompt: string, signal: AbortSignal, attachments?: string[]): Promise<unknown>
+  projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
+  executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal, catalogProjectId?: string): Promise<{ model?: string; reasoningEffort?: string }>
+  recoveryPrompt?(rows: NamedBotTaskSummary[], task: string, cwd: string, signal: AbortSignal, projectId: string, ownerId: string): Promise<string>
+  projectRepository?(scope: { projectId: string; cwd: string }, value: unknown, signal: AbortSignal, task?: string): Promise<{ cwd: string; projectId: string } | undefined>
+  projectTool?(scope: { projectId: string; cwd: string; ownerId: string }, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
+  acceptProject?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
@@ -87,6 +113,7 @@ export interface BotQueueOptions {
 
 type HeadlessQueueRunner = (task: {
   cwd: string; projectId?: string; prompt: string; model?: string; environment: Record<string, string>; signal: AbortSignal
+  beforeDispatch?: () => Promise<void>
 }) => Promise<string>
 
 interface QueueWorker {
@@ -123,22 +150,26 @@ async function waitInScope<T>(
 
 async function waitAtInputCheckpoint<T>(
   session: BotSession, response: ServerResponse, wait: (signal: AbortSignal) => Promise<T>, snapshot: () => Promise<T>,
-): Promise<{ value: T; inputPending?: true }> {
+): Promise<{ value: T; notice?: InputNotice }> {
   const inbox = session.inputs
   if (!inbox) return { value: await waitInScope(session, response, wait, true) }
   if (inbox.offered.size) {
-    return { value: await waitInScope(session, response, snapshot), inputPending: true }
+    return { value: await waitInScope(session, response, snapshot), notice: { inputPending: true } }
   }
   const input = new AbortController()
-  const reason = new Error('A Bot input is ready to read')
-  const wake = () => input.abort(reason)
+  const reason = new Error('A Bot input arrived')
+  let notice: InputNotice | undefined
+  const wake = (next: InputNotice) => {
+    if (!notice || next.nativeSteered) notice = next
+    input.abort(reason)
+  }
   inbox.waiters.add(wake)
   try {
     const value = await waitInScope(session, response, (signal) => wait(AbortSignal.any([signal, input.signal])), true)
-    return { value, ...(input.signal.aborted || inbox.offered.size ? { inputPending: true } : {}) }
+    return { value, notice }
   } catch (error) {
     if (error !== reason) throw error
-    return { value: await waitInScope(session, response, snapshot), inputPending: true }
+    return { value: await waitInScope(session, response, snapshot), notice }
   } finally {
     inbox.waiters.delete(wake)
   }
@@ -190,6 +221,12 @@ function dispatchTask(value: unknown): BotDispatchTask {
     throw new TypeError('Invalid previous dispatch task')
   }
   return { task, agent, prompt, model, reason: reason?.trim(), replaces }
+}
+
+function dispatchFingerprint(tasks: BotDispatchTask[]) {
+  const canonical = tasks.map(({ task, agent, model, prompt, reason, replaces }) =>
+    [task, agent, model?.trim() ?? null, prompt, reason ?? null, replaces ?? null])
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf16le').digest('hex')
 }
 
 export class BotControlService {
@@ -357,6 +394,8 @@ export class BotControlService {
   private baseUrl?: string
   private startPromise?: Promise<void>
   private stopping = false
+  workflows?: WorkflowEngine
+  private workflowFailure?: Error
 
   constructor(_legacyTerminalOperations?: BotControlOperations, private readonly queueOptions?: BotQueueOptions) {}
 
@@ -377,6 +416,7 @@ export class BotControlService {
     options?: {
       inputsOnly?: boolean
       projectBot?: boolean
+      attachments?: ProjectAttachments
       withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
     },
     withYieldedCapacity = options?.withYieldedCapacity,
@@ -390,7 +430,8 @@ export class BotControlService {
     const id = randomUUID()
     const inputsOnly = options?.inputsOnly === true
     const session: BotSession = {
-      id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
+      attachments: options?.attachments,
+      id, ownerId: options?.projectBot && projectId ? projectTaskOwner(projectId, cwd, ownerId ?? id) : ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
       onDispatchSummary,
@@ -419,9 +460,15 @@ export class BotControlService {
     if (inputs.offered.has(id) || inputs.decided.has(id)) return true
     if (inputs.offered.size + inputs.decided.size >= 32) return false
     inputs.offered.set(id, text)
-    for (const wake of inputs.waiters) wake()
-    for (const wake of session.waiters) wake()
+    for (const wake of inputs.waiters) wake({ inputPending: true })
     return true
+  }
+
+  notifySteered(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    if (!session?.inputs || session.closed.signal.aborted) return
+    // The provider already owns the input. Only interrupt currently blocked calls.
+    for (const wake of session.inputs.waiters) wake({ inputPending: true, nativeSteered: true })
   }
 
   attach(id: string, terminalId: string): void {
@@ -497,6 +544,8 @@ export class BotControlService {
       this.published = undefined
     }
     await this.startPromise?.catch(() => undefined)
+    this.workflows?.close()
+    this.workflows = undefined
     if (!this.server) return
     const server = this.server
     this.server = undefined
@@ -580,7 +629,9 @@ export class BotControlService {
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       pairing: parent.pairing, onDispatchSummary: parent.onDispatchSummary,
     }
-    const authorization: BotAuthorization = { session, delegatedNamedTasks: true }
+    const authorization: BotAuthorization = {
+      session, delegatedNamedTasks: true, projectDelegate: parent.ownerId.startsWith('project:'),
+    }
     this.tokens.set(token, authorization)
     return {
       environment: {
@@ -746,6 +797,80 @@ export class BotControlService {
     return workspace
   }
 
+  private workflowEngine(): WorkflowEngine {
+    const options = this.queueOptions
+    if (!options?.workflowDatabase || this.stopping) throw new TypeError('Workflows require an open Git project')
+    if (this.workflowFailure) throw this.workflowFailure
+    if (this.workflows) return this.workflows
+    try {
+      this.workflows = new WorkflowEngine(options.workflowDatabase, async (task) => {
+        const runner = {
+          'grok-build': options.runGrok,
+          claude: options.runClaude,
+          omp: options.runOmp,
+          codex: options.runCodex,
+        }[task.agent]
+        if (!runner) throw new Error(`Headless workflow runner is unavailable for ${task.agent}`)
+        let lease: CapacityLease | undefined
+        try {
+          lease = await options.acquireCapacity?.({
+            projectId: task.projectId,
+            ownerProjectId: task.ownerProjectId,
+            signal: task.signal,
+          })
+          task.signal.throwIfAborted()
+          if (!options.workflowProvision) await task.beforeDispatch()
+          task.signal.throwIfAborted()
+          return await runner({
+            cwd: task.cwd,
+            projectId: task.projectId,
+            prompt: task.prompt,
+            environment: {},
+            signal: task.signal,
+            ...(options.workflowProvision ? { beforeDispatch: task.beforeDispatch } : {}),
+          })
+        } finally {
+          lease?.release()
+        }
+      }, (cwd) => this.createQueueWorkspace(cwd), options.workflowIdentity,
+      options.workflowProvision, true, options.workflowAuthorize)
+      return this.workflows
+    } catch (error) {
+      this.workflowFailure = new Error('工作流存储不可用，请检查数据库并重启。', { cause: error })
+      throw this.workflowFailure
+    }
+  }
+
+  workflowPage(scope: { projectId: string; cwd: string }, query: import('../../src/types/workflow').WorkflowPageQuery) {
+    return this.workflowEngine().page(scope, query)
+  }
+
+  workflowReport(scope: { projectId: string; cwd: string }, attemptId: string) {
+    return this.workflowEngine().report(scope, attemptId)
+  }
+
+  workflowResolveIssue(scope: { projectId: string; cwd: string }, id: string, action: 'retry' | 'acknowledge') {
+    return this.workflowEngine().resolveIssue(scope, id, action)
+  }
+
+  workflowList(scope: { projectId: string; cwd: string }): WorkflowRun[] {
+    return this.workflowEngine().list(scope)
+  }
+
+  initializeWorkflows(): void {
+    try { this.workflowEngine() } catch { /* The rest of the workbench remains available. */ }
+  }
+
+  workflowStart(scope: { projectId: string; cwd: string }, input: WorkflowStartInput): Promise<WorkflowRun> {
+    return this.workflowEngine().start(scope, input)
+  }
+
+  workflowResume(
+    scope: { projectId: string; cwd: string }, id: string, input: WorkflowResumeInput, allowUncertainResolution = true,
+  ): Promise<WorkflowRun> {
+    return this.workflowEngine().resume(scope, id, input, allowUncertainResolution)
+  }
+
   private queue(session: BotSession, id: string, manifest?: unknown): Promise<BotTaskQueue> {
     const options = this.queueOptions
     if (!options || !session.projectId || this.stopping) throw new TypeError('Task queues require an open Git project')
@@ -780,20 +905,42 @@ export class BotControlService {
     return loading
   }
 
-  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[]) {
+  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string, project = false, repository?: unknown, refs?: unknown) {
     const catalog = this.queueOptions?.catalog
     const namedTasks = this.queueOptions?.namedTasks
     if (!catalog || !namedTasks) throw new TypeError('Bot dispatch catalog is unavailable')
     if (!tasks.length || tasks.length > 16 || new Set(tasks.map(({ task }) => task)).size !== tasks.length) {
       throw new TypeError('A dispatch plan requires one to sixteen uniquely named tasks')
     }
+    if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+    const id = requestId ?? randomUUID()
+    const planHash = repository === undefined ? dispatchFingerprint(tasks)
+      : createHash('sha256').update(JSON.stringify([dispatchFingerprint(tasks), repository])).digest('hex')
+    // Dependency receipts are validated by checkDispatchContext before project admission.
+    const fingerprint = project && Array.isArray(refs)
+      ? createHash('sha256').update(JSON.stringify([planHash, refs.map(({ id, generation }) => [id, generation])])).digest('hex')
+      : planHash
     const previous = this.dispatchAdmissions.get(session.ownerId) ?? Promise.resolve()
     const admission = previous.then(async () => {
       session.closed.signal.throwIfAborted()
+      const prior = requestId && namedTasks.findDispatch
+        ? await namedTasks.findDispatch(session.ownerId, requestId)
+        : undefined
+      if (prior && prior.hash !== fingerprint) {
+        throw new NamedBotTaskConflict('Dispatch request ID already used for a different task plan')
+      }
+      const priorRows = prior?.tasks ?? []
+      const priorNames = new Set(priorRows.map(({ task }) => task))
+      const pending = tasks.filter(({ task }) => !priorNames.has(task))
+      const started: NamedBotTaskSummary[] = []
+      const accepted = () => tasks.flatMap(({ task }) =>
+        priorRows.find((row) => row.task === task) ?? started.find((row) => row.task === task) ?? [])
+      if (!pending.length) return { id, status: 'started', tasks: accepted(), replayed: true }
       const [agents, existing] = await Promise.all([catalog.listAgents(), namedTasks.list(session.ownerId)])
       const known = new Map(existing.map((row) => [row.task, row]))
+      if (project) assertReplacements(existing, pending)
       const ready = new Map(agents.filter(({ ready }) => ready).map((agent) => [agent.id, agent]))
-      for (const { task, agent, replaces } of tasks) {
+      for (const { task, agent, replaces } of pending) {
         if (known.has(task)) throw new NamedBotTaskConflict(`Task ${task} already exists in this conversation`)
         if (!ready.has(agent)) throw new TypeError(`Agent ${agent} is unavailable`)
         if (replaces && !known.has(replaces)) throw new TypeError(`Previous task ${replaces} was not found in this conversation`)
@@ -801,44 +948,88 @@ export class BotControlService {
           throw new NamedBotTaskConflict(`Previous task ${replaces} is still running`)
         }
       }
-      const agentIds = [...new Set(tasks.filter(({ model }) => model).map(({ agent }) => agent))]
+      const target = project && repository !== undefined && session.projectId
+        ? await this.queueOptions?.projectRepository?.({ cwd: session.cwd, projectId: session.projectId }, repository, session.closed.signal)
+        : undefined
+      if (repository !== undefined && !target) throw new Error('Repository admission unavailable')
+      const workspace = target ?? session
+      const agentIds = [...new Set(pending.filter(({ model }) => model).map(({ agent }) => agent))]
       const catalogs = new Map(await Promise.all(agentIds.map(async (agent) =>
-        [agent, await catalog.listModels(agent, session.cwd, session.projectId)] as const)))
-      for (const { agent, model } of tasks) {
+        [agent, await catalog.listModels(agent, workspace.cwd, workspace.projectId)] as const)))
+      for (const { agent, model } of pending) {
         if (model && !catalogs.get(agent)?.some(({ id }) => id === model)) {
           throw new TypeError(`Model ${model} is unavailable for ${agent}`)
         }
       }
       session.closed.signal.throwIfAborted()
-      const id = randomUUID()
-      const resolved = tasks.map((choice) => ({
-        ...choice,
-        model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
+      const resolved = await Promise.all(pending.map(async choice => {
+        const defaults = project && session.projectId
+          ? await this.queueOptions?.executorDefaults?.(session.projectId, workspace.cwd, choice.agent, choice.model,
+            session.closed.signal, workspace.projectId)
+          : undefined
+        return { ...choice, codexReasoningEffort: defaults?.reasoningEffort,
+          model: choice.model?.trim() ?? defaults?.model ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent) }
       }))
-      session.onDispatchSummary?.({
-        id,
-        assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
-          const prior = replaces ? known.get(replaces) : undefined
-          return { task, agent, model, reason, ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
-        }),
-      })
-      const started: NamedBotTaskSummary[] = []
-      for (const { task, agent, model, prompt } of resolved) {
-        if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
-        const delegated = this.delegatedNamedTaskEnvironment(session, task)
-        try {
-          started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            task, agent, model, prompt, environment: {},
-            trustedEnvironment: delegated.environment, onSettled: delegated.release,
-            onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
-        } catch (error) {
-          delegated.release()
-          return { id, status: 'failed', tasks: started, error: message(error) }
-        }
+      // Bind pending choices to the original plan, even across a restart after partial admission.
+      const selectionHash = project && tasks.length > 1
+        ? createHash('sha256').update(JSON.stringify(tasks.map(({ task }) => {
+          const choice = priorRows.find(row => row.task === task) ?? resolved.find(row => row.task === task)
+          return [task, choice?.model, choice?.codexReasoningEffort]
+        }))).digest('hex')
+        : undefined
+      if (prior && selectionHash && prior.selectionHash !== selectionHash) {
+        throw new NamedBotTaskConflict('Cannot confirm original model selection for remaining tasks. Review the partial plan.')
       }
-      return { id, status: 'started', tasks: started }
+      if (project && session.projectId) {
+        await this.queueOptions?.projectAdmission?.({ projectId: session.projectId, cwd: session.cwd, dispatchId: id },
+          pending.map(task => task.task), session.closed.signal, refs)
+      }
+      const replayed = prior ? { replayed: true } : {}
+      try {
+        for (const { task, agent, model, prompt, replaces, codexReasoningEffort } of resolved) {
+          if (session.closed.signal.aborted) {
+            return { id, status: 'failed', tasks: accepted(), ...replayed, error: 'Bot session closed during dispatch' }
+          }
+          const delegated = this.delegatedNamedTaskEnvironment({ ...session, cwd: workspace.cwd, projectId: workspace.projectId }, task)
+          try {
+            if (target && session.projectId) {
+              const current = await this.queueOptions?.projectRepository?.(
+                { cwd: session.cwd, projectId: session.projectId }, repository, session.closed.signal)
+              if (current?.cwd !== target.cwd || current.projectId !== target.projectId) throw new Error('Repository changed')
+            }
+            let input = prompt
+            if (project && replaces && known.get(replaces)?.status === 'failed') {
+              const recover = this.queueOptions?.recoveryPrompt
+              if (!recover || !session.projectId || known.get(replaces)?.cwd !== (target?.cwd ?? session.cwd)) {
+                throw new Error('Recovery scope unavailable')
+              }
+              input = await recover(existing, replaces, session.cwd, session.closed.signal, session.projectId, session.ownerId)
+            }
+            session.closed.signal.throwIfAborted()
+            started.push(await namedTasks.start(session.ownerId, target?.cwd ?? session.cwd, target?.projectId ?? session.projectId, {
+              task, agent, model, prompt: input, replaces, environment: {},
+              ...(project && replaces ? { replacesGeneration: known.get(replaces)?.generation } : {}), ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
+              dispatchId: id, dispatchHash: fingerprint, selectionHash,
+              trustedEnvironment: delegated.environment, onSettled: delegated.release,
+              onCapacityLease: delegated.bindCapacity,
+              ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
+            }))
+          } catch (error) {
+            delegated.release()
+            return { id, status: 'failed', tasks: accepted(), ...replayed, error: message(error) }
+          }
+        }
+      } finally {
+        if (started.length) session.onDispatchSummary?.({
+          id,
+          assignments: resolved.slice(0, started.length).map(({ task, agent, model, prompt, reason, replaces }) => {
+            const prior = replaces ? known.get(replaces) : undefined
+            const features = dispatchFeatures(prompt)
+            return { task, agent, model, reason, ...(features.length ? { features } : {}), ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
+          }),
+        })
+      }
+      return { id, status: 'started', tasks: accepted(), ...replayed }
     })
     const barrier = admission.then(() => undefined, () => undefined)
     this.dispatchAdmissions.set(session.ownerId, barrier)
@@ -846,6 +1037,34 @@ export class BotControlService {
       if (this.dispatchAdmissions.get(session.ownerId) === barrier) this.dispatchAdmissions.delete(session.ownerId)
     })
     return admission
+  }
+
+  private checkDispatchContext(scope: { projectId: string; cwd: string }, data: Record<string, unknown>) {
+    checkProjectCredentials(data, this.tokens.keys())
+    const read = this.queueOptions?.projectReceipts
+    return checkProjectDependencies(data.dependsOn, read && (() => read(scope)))
+  }
+
+  private projectDispatch<T>(session: BotSession, target: ProjectControlTarget | undefined,
+    start: (workspace?: { cwd: string; projectId: string }) => Promise<T>, data: Record<string, unknown>) {
+    const control = this.queueOptions?.projectControl
+    if (!session.projectId || !control) throw new TypeError('Project control unavailable')
+    const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
+    return control.run(scope, async () => {
+      await control.assertDispatch(scope, target)
+      if (target?.kind === 'task' && this.queueOptions?.namedTasks) {
+        const rows = await this.queueOptions.namedTasks.list(scope.ownerId)
+        if (rows.some(row => row.replaces === target.task)) throw new NamedBotTaskConflict('Task already replaced')
+      }
+      await this.checkDispatchContext(scope, data)
+      const workspace = target?.kind === 'task'
+        ? await this.queueOptions?.projectRepository?.(scope, data.repository, session.closed.signal, target.task)
+        : undefined
+      if (target?.kind === 'task' && data.repository !== undefined && !workspace) throw new Error('Repository admission unavailable')
+      session.closed.signal.throwIfAborted()
+      if (target?.kind === 'bot') await this.queueOptions?.projectAdmission?.(scope, [], session.closed.signal)
+      return start(workspace)
+    })
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -861,10 +1080,34 @@ export class BotControlService {
         }
       }
       const authorization = this.authorization(request)
-      if (!authorization) return json(response, 401, { error: 'Invalid Bot token' })
+      if (!authorization) return json(response, 401, {
+        error: 'Invalid Bot token (HTTP 401). Use a fresh authorized Bot turn or renew CLI pairing. Do not reuse credentials from a closed turn.',
+      })
       const { session } = authorization
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
+      }
+      if (url.pathname === '/v1/project-tool') {
+        const tool = this.queueOptions?.projectTool
+        if (!authorization.projectBot || !session.projectId || !tool || request.method !== 'POST') {
+          return json(response, 403, { error: 'Project tools require a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Expected JSON body only')
+        const data = await body(request)
+        checkProjectCredentials(data, this.tokens.keys())
+        const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
+        const review = data.tool === 'review' && data.action === 'run'
+        return json(response, 200, await waitInScope(session, response, signal => tool(scope, data, signal), review))
+      }
+      if (url.pathname === '/v1/project-accept') {
+        const accept = this.queueOptions?.acceptProject
+        if (!authorization.projectBot || !session.projectId || !accept || request.method !== 'POST') {
+          return json(response, 403, { error: 'Acceptance requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Expected JSON body only')
+        const data = await body(request)
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response, () => accept(scope, data)))
       }
       if (url.pathname === '/v1/project-memory') {
         const projectMemory = this.queueOptions?.projectMemory
@@ -874,7 +1117,47 @@ export class BotControlService {
         if (url.search) throw new TypeError('Project memory accepts JSON body parameters only')
         const data = await body(request)
         const scope = { projectId: session.projectId, cwd: session.cwd }
+        checkProjectCredentials(data, this.tokens.keys())
         return json(response, 200, await waitInScope(session, response, () => projectMemory(scope, data)))
+      }
+      if (url.pathname === '/v1/project-control') {
+        const control = this.queueOptions?.projectControl
+        if (!authorization.projectBot || !session.projectId || !control || request.method !== 'POST') {
+          return json(response, 403, { error: 'Project control requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Project control accepts JSON body parameters only')
+        const input = projectControlInput(await body(request))
+        const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
+        return json(response, 200, await waitInScope(session, response, (signal) => control.run(scope, async () => {
+          signal.throwIfAborted()
+          await assertTakeoverGeneration(this.queueOptions, scope, input, signal)
+          return control.manage(scope, input)
+        })))
+      }
+      if (url.pathname === '/v1/project-bot-manage' || url.pathname === '/v1/project-task-manage') {
+        if (!authorization.projectBot || !session.projectId || request.method !== 'POST') {
+          return json(response, 403, { error: 'Executor management requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Expected JSON body only')
+        const data = await body(request)
+        const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
+        const bot = url.pathname === '/v1/project-bot-manage'
+        const control = this.queueOptions?.projectControl
+        if (!control) return json(response, 403, { error: 'Project control unavailable' })
+        return json(response, 200, await waitInScope(session, response, (signal) => control.run(scope, async () => {
+          signal.throwIfAborted()
+          if (bot && data.action === 'create') {
+            await control.assertDispatch(scope)
+            await this.checkDispatchContext(scope, data)
+            await this.queueOptions?.projectAdmission?.(scope, [], signal)
+          } else if (data.action !== 'list') {
+            const target = bot ? { kind: 'bot' as const, id: data.id as string }
+              : { kind: 'task' as const, task: data.task as string }
+            await control.assertManagement(scope, target, data.generation as string | number)
+          }
+          const source = session.attachments && bot && data.action === 'create' ? { ...scope, attachments: session.attachments } : scope
+          return manageProjectExecutor(this.queueOptions, source, bot, data, signal)
+        }), bot && data.action === 'create'))
       }
       if (url.pathname === '/v1/project-send') {
         const send = this.queueOptions?.sendProjectBot
@@ -883,12 +1166,17 @@ export class BotControlService {
         }
         const data = await body(request)
         const { id, prompt } = data
-        if (url.search || Object.keys(data).length !== 2 || !isProjectSessionId(id)
+        const attachments = projectAttachmentIds(data.attachments)
+        if (url.search || Object.keys(data).some(key => !['id', 'prompt', 'dependsOn', 'attachments'].includes(key)) || !isProjectSessionId(id)
           || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024) {
           throw new TypeError('Expected a Bot session id and a non-empty prompt')
         }
-        const scope = { projectId: session.projectId, cwd: session.cwd }
-        return json(response, 202, await waitInScope(session, response, (signal) => send(scope, id, prompt, signal), true))
+        const scope = { projectId: session.projectId, cwd: session.cwd, ...(session.attachments ? { attachments: session.attachments } : {}) }
+        if (!this.queueOptions?.projectControl) return json(response, 403, { error: 'Project control unavailable' })
+        return json(response, 202, await waitInScope(session, response, (signal) =>
+          this.projectDispatch(session, { kind: 'bot', id }, () => attachments === undefined
+            ? send(scope, id, prompt, signal)
+            : send(scope, id, prompt, signal, attachments), data), true))
       }
       const projectCommand = url.pathname.slice('/v1/'.length)
       if (url.pathname.startsWith('/v1/project-') && isProjectBotCommand(projectCommand)) {
@@ -900,16 +1188,26 @@ export class BotControlService {
         return json(response, 200, await waitInScope(session, response,
           () => readProject(scope, projectCommand, projectBotQuery(projectCommand, url.searchParams))))
       }
-      if (authorization.inputsOnly || authorization.projectBot) {
+      const agentPath = projectAgentPath(url, request.method)
+      if (agentPath && (!authorization.projectBot || !session.projectId)) {
+        return json(response, 403, { error: 'Project tasks require a Project Bot token' })
+      }
+      if (authorization.inputsOnly || (authorization.projectBot && !agentPath)) {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, manage project Bots and Agent tasks, project memory and its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
-      const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
-      const planRoute = url.pathname === '/v1/task-plans'
-      const modelsRoute = /^\/v1\/agents\/([a-z-]+)\/models$/.exec(url.pathname)
+      const taskPath = agentPath ?? url.pathname
+      const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(taskPath)
+      const planRoute = taskPath === '/v1/task-plans'
+      // Descendants use a separate owner and cannot be counted against project receipts.
+      if (authorization.projectDelegate && request.method === 'POST' && (taskRoute || planRoute)) {
+        return json(response, 403, { error: 'Project tasks cannot delegate further' })
+      }
+      const modelsRoute = /^\/v1\/agents\/([a-z-]+)\/models$/.exec(taskPath)
+      const workflowRoute = /^\/v1\/workflows(?:\/([\da-f-]{36})\/resume)?$/i.exec(url.pathname)
       this.checkPairing(session.pairing)
       if (session.pairing && !authorization.delegatedNamedTasks) {
         if (request.method === 'DELETE' && url.pathname === '/v1/pair') {
@@ -918,15 +1216,15 @@ export class BotControlService {
           return json(response, 200, { revoked: true })
         }
         const allowed = request.method === 'GET'
-          ? url.pathname === '/v1/agents' || modelsRoute || (taskRoute && !taskRoute[2])
-          : request.method === 'POST' && taskRoute && (!taskRoute[1] || taskRoute[2] === 'input')
+          ? url.pathname === '/v1/agents' || modelsRoute || (taskRoute && !taskRoute[2]) || (workflowRoute && !workflowRoute[1])
+          : request.method === 'POST' && ((taskRoute && (!taskRoute[1] || taskRoute[2] === 'input')) || workflowRoute)
         if (!allowed) return json(response, 403, { error: 'Outside paired task scope' })
       }
       const catalog = this.queueOptions?.catalog
       if (authorization.delegatedNamedTasks && !taskRoute && !planRoute && !modelsRoute && url.pathname !== '/v1/agents') {
         return json(response, 403, { error: 'Delegated token can only manage named child tasks' })
       }
-      if (catalog && request.method === 'GET' && url.pathname === '/v1/agents') {
+      if (catalog && request.method === 'GET' && taskPath === '/v1/agents') {
         return json(response, 200, { agents: await catalog.listAgents() })
       }
       if (catalog && request.method === 'GET' && modelsRoute) {
@@ -935,9 +1233,32 @@ export class BotControlService {
         return json(response, 200, { models: await catalog.listModels(agent, session.cwd, session.projectId) })
       }
       if (catalog && planRoute && request.method === 'POST') {
-        const { tasks } = await body(request)
+        const plan = await body(request)
+        if (agentPath) validateProjectTaskBody(plan, 'plan')
+        const { tasks, requestId } = plan
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
-        return json(response, 202, await this.dispatchTasks(session, tasks.map(dispatchTask)))
+        if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+        const start = () => this.dispatchTasks(session, tasks.map(dispatchTask),
+          typeof requestId === 'string' ? requestId : undefined, Boolean(agentPath), agentPath ? plan.repository : undefined, plan.dependsOn)
+        return json(response, 202, await (agentPath ? this.projectDispatch(session, undefined, start, plan) : start()))
+      }
+      if (workflowRoute) {
+        if (!session.projectId) throw new TypeError('Workflows require an open Git project')
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        if (request.method === 'GET' && !workflowRoute[1]) {
+          return json(response, 200, { workflows: this.workflowList(scope) })
+        }
+        const input = await body(request)
+        if (request.method === 'POST' && !workflowRoute[1]) {
+          return json(response, 201, await this.workflowStart(scope, input as unknown as WorkflowStartInput))
+        }
+        if (request.method === 'POST' && workflowRoute[1]) {
+          if (input.action === 'confirm' || input.verified !== undefined || input.summary !== undefined) {
+            return json(response, 403, { error: 'Uncertain workflow results can only be resolved in the AIO desktop app' })
+          }
+          return json(response, 200, await this.workflowResume(scope, workflowRoute[1], input as unknown as WorkflowResumeInput, false))
+        }
+        return json(response, 405, { error: 'Method not allowed' })
       }
       if (url.pathname === '/v1/inputs' && request.method === 'GET') {
         const inputs = [...(session.inputs?.offered ?? [])].map(([id, text]) => ({ id, text }))
@@ -962,10 +1283,11 @@ export class BotControlService {
           return json(response, 200, { tasks: await namedTasks.list(session.ownerId) })
         }
         if (request.method === 'GET' && taskRoute[1] && !taskRoute[2]) {
+          response.setHeader('AIO-Continuation-Idempotency', '1')
           const generationText = url.searchParams.get('generation')
           const waitText = url.searchParams.get('waitMs')
           let task: NamedBotTaskSummary | undefined
-          let inputPending: true | undefined
+          let notice: InputNotice | undefined
           if (generationText !== null || waitText !== null) {
             if (!generationText || !/^\d+$/.test(generationText) || waitText === null || !/^\d+$/.test(waitText)) {
               throw new TypeError('Named Bot task wait requires generation and waitMs')
@@ -982,42 +1304,71 @@ export class BotControlService {
                 return current
               })
             task = checkpoint.value
-            inputPending = checkpoint.inputPending
+            notice = checkpoint.notice
           } else task = await namedTasks.get(session.ownerId, taskRoute[1])
           return json(response, task ? 200 : 404, task
-            ? { ...task, ...(inputPending ? { inputPending } : {}) }
+            ? { ...task, ...notice }
             : { error: 'Named Bot task was not found' })
         }
         if (request.method === 'POST' && !taskRoute[1]) {
-          const input = dispatchTask(await body(request))
+          const data = await body(request)
+          const requestId = data.requestId
+          if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+          const input = dispatchTask(data)
           session.closed.signal.throwIfAborted()
           if (catalog) {
-            const result = await this.dispatchTasks(session, [input])
+            const result = await this.dispatchTasks(session, [input], typeof requestId === 'string' ? requestId : undefined)
             return result.tasks.length
-              ? json(response, 202, result.tasks[0])
-              : json(response, 400, { error: result.error ?? 'Task could not be started' })
+              ? json(response, 202, result.replayed ? { ...result.tasks[0], replayed: true } : result.tasks[0])
+              : json(response, 400, { error: 'error' in result ? result.error : 'Task could not be started' })
           }
-          const { task, agent, prompt, model = defaultBotModel(agent) } = input
+          const { task, agent, prompt, model = defaultBotModel(agent), replaces } = input
+          const fingerprint = dispatchFingerprint([input])
+          if (requestId && namedTasks.findDispatch) {
+            const prior = await namedTasks.findDispatch(session.ownerId, requestId)
+            if (prior) {
+              if (prior.hash !== fingerprint) throw new NamedBotTaskConflict('Dispatch request ID already used for a different task plan')
+              return json(response, 202, { ...prior.tasks[0], replayed: true })
+            }
+          }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},
+            task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), replaces, environment: {},
+            ...(requestId ? { dispatchId: requestId, dispatchHash: fingerprint } : {}),
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
+          session.onDispatchSummary?.({ id: randomUUID(), assignments: [{ task, agent, model: result.model, features: dispatchFeatures(prompt) }] })
           return json(response, 202, result)
         }
         if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
           const data = await body(request)
+          if (agentPath) validateProjectTaskBody(data, 'input')
           session.closed.signal.throwIfAborted()
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
-          const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
-          return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
-            environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
-            onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
+          const requestId = data.requestId
+          if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid task request ID')
+          const task = taskRoute[1]
+          const start = (workspace?: { cwd: string; projectId: string }) => {
+            const delegated = this.delegatedNamedTaskEnvironment({ ...session, ...workspace }, task)
+            return namedTasks.continue(session.ownerId, task, prompt, {
+              requestId,
+              beforeStart: agentPath && session.projectId && this.queueOptions?.projectAdmission
+                ? () => this.queueOptions!.projectAdmission!({ projectId: session.projectId!, cwd: session.cwd }, [task], session.closed.signal)
+                : undefined,
+              environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
+              onCapacityLease: delegated.bindCapacity,
+              ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
+            })
+          }
+          const result = await (agentPath ? this.projectDispatch(session, { kind: 'task', task }, start, data) : start())
+          const features = dispatchFeatures(prompt)
+          if (!result.replayed && features.length) session.onDispatchSummary?.({
+            id: randomUUID(), assignments: [{ task: result.task, agent: result.agent, model: result.model, continued: true, features }],
+          })
+          return json(response, 202, result)
         }
       }
       const queueRoute = /^\/v1\/queues\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(\/(?:resume|pause))?$/.exec(url.pathname)
@@ -1043,18 +1394,18 @@ export class BotControlService {
         const checkpoint = terminalWait
           ? await waitAtInputCheckpoint(session, response, (signal) => queue.waitForTerminal(timeoutMs, signal),
             async () => queue.summary())
-          : { value: waitMs ? await queue.wait(waitMs) : queue.summary(), inputPending: undefined }
+          : { value: waitMs ? await queue.wait(waitMs) : queue.summary() }
         const result = checkpoint.value
         const { tasks, ...summary } = result
         const taskId = url.searchParams.get('taskId')
         if (taskId !== null) {
           const task = tasks.find(({ id }) => id === taskId)
-          return json(response, task ? 200 : 404, task ?? { error: 'Queue task not found' })
+          return json(response, task ? 200 : 404, task ? { ...task, ...checkpoint.notice } : { error: 'Queue task not found' })
         }
         const exceptions = tasks.filter(({ status }) => status === 'failed' || status === 'blocked')
         return json(response, 200, {
           batchId: queueRoute[1], ...summary, total: tasks.length,
-          ...(checkpoint.inputPending ? { inputPending: true } : {}),
+          ...checkpoint.notice,
           exceptions: exceptions.slice(0, 10).map((task) => ({ ...task, summary: task.summary?.slice(0, 500) })),
           omittedExceptions: Math.max(0, exceptions.length - 10),
         })
@@ -1070,6 +1421,7 @@ export class BotControlService {
         }
         session.eventReaderActive = true
         const waitForNext = waitMode === 'next'
+        let notice: InputNotice | undefined
         const waitMs = Math.min(Math.max(Number(url.searchParams.get('waitMs') ?? 0) || 0, 0), 25_000)
         try {
           if (!session.events.length && !session.inputs?.offered.size && (waitForNext || waitMs)) await new Promise<void>((resolve) => {
@@ -1078,16 +1430,22 @@ export class BotControlService {
               if (timer) clearTimeout(timer)
               response.off('close', done)
               session.waiters.delete(done)
+              session.inputs?.waiters.delete(onInput)
               resolve()
+            }
+            const onInput = (next: InputNotice) => {
+              notice = next
+              done()
             }
             if (!waitForNext) timer = setTimeout(done, waitMs)
             response.once('close', done)
             session.waiters.add(done)
+            session.inputs?.waiters.add(onInput)
           })
           if (response.destroyed) return
           session.closed.signal.throwIfAborted()
           return json(response, 200, { events: session.events.splice(0),
-            ...(session.inputs?.offered.size ? { inputPending: true } : {}) })
+            ...(notice ?? (session.inputs?.offered.size ? { inputPending: true } : {})) })
         } finally {
           session.eventReaderActive = false
         }
@@ -1109,6 +1467,12 @@ export class BotControlService {
     } catch (error) {
       if (response.destroyed) return
       if (error instanceof BotScopeClosed) return json(response, 401, { error: error.message })
+      if (error instanceof CapacityLeaseYieldConflict) {
+        return json(response, 409, {
+          code: error.code,
+          error: `${error.message}. Let the current wait finish, then retry waits serially without redispatching tasks.`,
+        })
+      }
       if (error instanceof NamedBotTaskConflict) return json(response, 409, { error: message(error) })
       return json(response, error instanceof SyntaxError || error instanceof TypeError ? 400 : 500, { error: message(error) })
     }

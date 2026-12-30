@@ -21,7 +21,7 @@ function endpoint(url) {
 }
 
 // A fresh direct socket avoids environment proxies, redirects and automatic replays.
-function requestJson({ url, token }, path, method = 'GET', body, timeout = 10000) {
+function requestJson({ url, token }, path, method = 'GET', body, timeout = 10000, onHeaders) {
   const headers = {}
   if (token) headers.authorization = `Bearer ${token}`
   if (body) headers['content-type'] = 'application/json'
@@ -60,11 +60,14 @@ function requestJson({ url, token }, path, method = 'GET', body, timeout = 10000
           const error = new Error(`${detail} (HTTP ${res.statusCode})`)
           error.status = res.statusCode
           reject(error)
-        } else resolve(result)
+        } else {
+          onHeaders?.(res.headers)
+          resolve(result)
+        }
       })
     })
     req.on('error', reject)
-    if (timeout) req.setTimeout(timeout, () => req.destroy(new Error('AIO request timed out')))
+    if (timeout) req.setTimeout(timeout, () => req.destroy(Object.assign(new Error('AIO request timed out'), { code: 'ETIMEDOUT' })))
     req.end(body && JSON.stringify(body))
   })
 }

@@ -1,9 +1,10 @@
-import { appendFileSync, chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs'
+import { appendFileSync, chmodSync, createReadStream, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs'
 import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentRpcManager } from '../../electron/main/agent-rpc'
+import * as processUtils from '../../electron/main/process-utils'
 import { ProjectService } from '../../electron/main/projects'
 import { SessionService, type SessionServiceOptions } from '../../electron/main/sessions'
 import { boundedSessionDiscoveryNames, LIVE_CATALOG_MIN_SPAWN_INTERVAL_MS, SessionMetadataCatalog, type SessionCatalogIo } from '../../electron/main/sessions/catalog'
@@ -126,7 +127,7 @@ describe('SessionService catalog scaling', () => {
   it('returns canonical ownership for sessions created through a project alias', async () => {
     const { root, project, service, store } = setup()
     const alias = join(project, '..', 'project-alias')
-    symlinkSync(project, alias, 'dir')
+    symlinkSync(project, alias, 'junction')
     const file = join(root, 'aliased.jsonl')
     writeSession(file, `${alias}/.`, 'aliased')
 
@@ -167,7 +168,7 @@ describe('SessionService catalog scaling', () => {
   })
 
   it('bounds canonicalize and stat work before scanning a huge directory', async () => {
-    const root = '/sessions'
+    const root = resolve('/sessions')
     const maxSessionFiles = 3
     const sessionName = (timestamp: number): string => {
       const prefix = timestamp.toString(16).padStart(12, '0')
@@ -179,7 +180,7 @@ describe('SessionService catalog scaling', () => {
       if (path === root) {
         return { isFile: () => false, isDirectory: () => true, mtimeMs: 1, size: 0, dev: 1, ino: 1 } as Stats
       }
-      const name = path.slice(path.lastIndexOf('/') + 1)
+      const name = basename(path)
       const timestamp = Number.parseInt(name.slice(0, 8) + name.slice(9, 13), 16)
       return { isFile: () => true, isDirectory: () => false, mtimeMs: timestamp, size: 100, dev: 1, ino: timestamp + 2 } as Stats
     })
@@ -189,7 +190,7 @@ describe('SessionService catalog scaling', () => {
       inspect,
     }
     const readMetadata = vi.fn(async (filePath: string) => ({
-      id: filePath.slice(filePath.lastIndexOf('/') + 1, -'.jsonl'.length),
+      id: basename(filePath, '.jsonl'),
       filePath,
       projectPath: '/project',
       title: 'Session',
@@ -214,7 +215,7 @@ describe('SessionService catalog scaling', () => {
   })
 
   it('re-canonicalizes only entries whose file identity changed between scans', async () => {
-    const root = '/sessions'
+    const root = resolve('/sessions')
     const identities = new Map<string, { dev: number; ino: number }>([
       ['a.jsonl', { dev: 1, ino: 10 }],
       ['b.jsonl', { dev: 1, ino: 11 }],
@@ -227,7 +228,7 @@ describe('SessionService catalog scaling', () => {
         if (path === root) {
           return { isFile: () => false, isDirectory: () => true, mtimeMs: 1, size: 0, dev: 1, ino: 1 } as Stats
         }
-        const name = path.slice(path.lastIndexOf('/') + 1)
+        const name = basename(path)
         const identity = identities.get(name) ?? { dev: 1, ino: 99 }
         return { isFile: () => true, isDirectory: () => false, mtimeMs: 1, size: 100, dev: identity.dev, ino: identity.ino } as Stats
       }),
@@ -236,7 +237,7 @@ describe('SessionService catalog scaling', () => {
       () => root,
       null,
       20,
-      async (filePath) => metadata(filePath, '/project', filePath.slice(filePath.lastIndexOf('/') + 1)),
+      async (filePath) => metadata(filePath, '/project', basename(filePath)),
       io,
     )
 
@@ -252,7 +253,7 @@ describe('SessionService catalog scaling', () => {
     identities.set('b.jsonl', { dev: 1, ino: 12 })
     await catalog.all()
     expect(canonicalize).toHaveBeenCalledTimes(6)
-    expect(canonicalize.mock.calls.slice(4).flat().sort()).toEqual([root, `${root}/b.jsonl`])
+    expect(canonicalize.mock.calls.slice(4).flat().sort()).toEqual([root, join(root, 'b.jsonl')])
   })
 })
 
@@ -411,21 +412,15 @@ process.stdout.write(JSON.stringify({ sessions: [{ sessionFile: ${JSON.stringify
     const project = join(dir, 'project'); mkdirSync(project)
     const file = join(root, 'scan.jsonl')
     writeSession(file, project, 'scan')
-    const firstStarted = join(dir, 'first-started')
-    const firstRelease = join(dir, 'first-release')
-    const makeExecutable = (name: string, streaming: boolean, wait = false) => {
+    const makeExecutable = (name: string, streaming: boolean) => {
       const executable = join(dir, name)
       writeFileSync(executable, `#!/usr/bin/env node
-const fs = require('node:fs')
-${wait ? `fs.writeFileSync(${JSON.stringify(firstStarted)}, '')
-const deadline = Date.now() + 5000
-while (!fs.existsSync(${JSON.stringify(firstRelease)}) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)` : ''}
 process.stdout.write(JSON.stringify({ sessions: [{ sessionFile: ${JSON.stringify(file)}, isStreaming: ${JSON.stringify(streaming)} }] }))
 `)
       chmodSync(executable, 0o755)
       return executable
     }
-    const firstExecutable = makeExecutable('first-agent.cjs', false, true)
+    const firstExecutable = makeExecutable('first-agent.cjs', false)
     const secondExecutable = makeExecutable('second-agent.cjs', true)
     let executable = firstExecutable
     const catalog = new SessionMetadataCatalog(
@@ -435,13 +430,33 @@ process.stdout.write(JSON.stringify({ sessions: [{ sessionFile: ${JSON.stringify
       async (filePath) => metadata(filePath, project, 'scan'),
     )
 
-    const stale = catalog.all()
-    await waitUntil(() => existsSync(firstStarted))
-    executable = secondExecutable
-    const current = catalog.all()
-    await expect(current).resolves.toMatchObject([{ status: 'running' }])
-    writeFileSync(firstRelease, '')
-    await expect(stale).resolves.toMatchObject([{ status: 'idle' }])
+    // Run both real CLIs, but hold the first result until the second scan
+    // completes. Process startup latency must not decide which scan wins.
+    let markStarted!: () => void
+    let release!: () => void
+    const started = new Promise<void>((resolve) => { markStarted = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const run = processUtils.runProcess
+    const spy = vi.spyOn(processUtils, 'runProcess').mockImplementationOnce(async (...args) => {
+      const result = run(...args)
+      markStarted()
+      const output = await result
+      await gate
+      return output
+    })
+    try {
+      const stale = catalog.all()
+      await started
+      executable = secondExecutable
+      const current = catalog.all()
+      await expect(current).resolves.toMatchObject([{ status: 'running' }])
+      expect(spy.mock.calls.map(([path]) => path)).toEqual([firstExecutable, secondExecutable])
+      release()
+      await expect(stale).resolves.toMatchObject([{ status: 'idle' }])
+    } finally {
+      release()
+      spy.mockRestore()
+    }
   }, 15_000)
 
   it('does not reuse the previous executable cache after runtime discovery changes', async () => {
@@ -706,7 +721,7 @@ describe('SessionService live changes', () => {
   })
 
   it('debounces canonical JSONL changes, rejects outside aliases, and stops after unsubscribe', async () => {
-    const { root, project, service } = setup()
+    const { root, project, service } = setup(undefined, { recursiveWatch: true })
     const file = join(root, 'watched.jsonl')
     writeSession(file, project, 'watched')
     const events: Array<{ filePath?: string }> = []
@@ -722,10 +737,12 @@ describe('SessionService live changes', () => {
     await waitUntil(() => events.some((event) => event.filePath === realpathSync(file)), 4_000)
     expect(events.filter((event) => event.filePath === realpathSync(file))).toHaveLength(1)
 
-    const outside = join(root, '..', 'outside.jsonl')
+    const outside = join(project, 'outside.jsonl')
     writeSession(outside, project, 'outside')
-    symlinkSync(outside, join(root, 'outside-alias.jsonl'))
-    watcherHarness.queueSessionChange('outside-alias.jsonl')
+    symlinkSync(project, join(root, 'outside-alias'), 'junction')
+    const alias = join('outside-alias', 'outside.jsonl')
+    expect(realpathSync(join(root, alias))).toBe(realpathSync(outside))
+    watcherHarness.queueSessionChange(alias)
     await waitUntil(() => events.some((event) => event.filePath === undefined), 4_000)
     expect(events.some((event) => event.filePath === realpathSync(outside))).toBe(false)
 
@@ -757,8 +774,9 @@ describe('SessionService transcript read admission', () => {
     })
     const files = Array.from({ length: 5 }, (_, index) => join(root, `${index}.jsonl`))
     for (const [index, file] of files.entries()) writeSession(file, project, String(index))
-    const alias = join(root, 'alias.jsonl')
-    symlinkSync(files[0], alias)
+    const aliasRoot = join(root, '..', 'alias-sessions')
+    symlinkSync(root, aliasRoot, 'junction')
+    const alias = join(aliasRoot, basename(files[0]))
     const authorize = vi.spyOn(service, 'requireSessionPath')
 
     const first = service.read(files[0])
@@ -1024,7 +1042,7 @@ describe('SessionService orchestration', () => {
   it('marks a session running and stops its runtime when the agent reports the file via a symlinked root', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'prime-work-sessions-symlink-')); dirs.push(dir)
     const realRoot = join(dir, 'real-sessions'); mkdirSync(realRoot)
-    const aliasRoot = join(dir, 'alias-sessions'); symlinkSync(realRoot, aliasRoot)
+    const aliasRoot = join(dir, 'alias-sessions'); symlinkSync(realRoot, aliasRoot, 'junction')
     const project = join(dir, 'project'); mkdirSync(project)
     const file = join(realRoot, 'runtime.jsonl')
     writeSession(file, project, 'runtime')

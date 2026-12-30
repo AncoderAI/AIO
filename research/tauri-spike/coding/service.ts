@@ -7,6 +7,8 @@ import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, Cod
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { validatePromptImages } from '../../../electron/main/agent-rpc/command-schema'
+import { headlessTaskPrompt } from '../../../src/lib/headlessPrompt'
+import { agentHandoffRequest } from '../../../src/lib/bot-handoff'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import { applyCodingActivityUpdate, finalizeCodingActivities, isCodingActivity, MAX_CODING_ACTIVITIES } from '../../../src/lib/coding-activities'
 import { runProcess } from '../../../electron/main/process-utils'
@@ -402,7 +404,7 @@ export class CodingCliService {
           ...(session.error === undefined ? {} : { error: session.error }),
           ...(session.progress === undefined ? {} : { progress: session.progress }),
           revision: session.revision,
-          title: summarizeCodingTask(firstPrompt) || 'Conversation',
+          title: summarizeCodingTask(agentHandoffRequest(firstPrompt) ?? firstPrompt) || 'Conversation',
         }
       })
   }
@@ -534,7 +536,7 @@ export class CodingCliService {
       for (const image of images ?? []) imageBytes += image.data.length
       messages.unshift({
         ...content,
-        text: headless && content.role === 'user' ? visibleHeadlessPrompt(content.text) : content.text,
+        text: headless && content.role === 'user' ? headlessTaskPrompt(content.text) : content.text,
         ...(images?.length ? { images } : {}),
       })
     }

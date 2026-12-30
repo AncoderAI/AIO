@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { usageQuery } from '../../research/tauri-spike/project-bot/usage'
 import { createUsageQuery, recordUsage } from '../../research/tauri-spike/usage'
 
 const now = Date.parse('2026-12-23T12:30:00Z')
@@ -156,6 +157,10 @@ it('imports independent Grok turns, settles for a minute and limits takeover to 
   const result = await query()
   expect(result.overview).toMatchObject({ requests: 5, totalTokens: 95, costUsd: 0.005 })
   expect(result.requests.items.at(-1)).toMatchObject({ source: 'session', app: 'grok-build', model: 'unknown', costIsPartial: true })
+  const partial = await query({}, [{ agent: 'grok-build', session: 'other', task: 'review', generation: 1 }])
+  expect(partial.requests.items).toEqual(result.requests.items.slice(-1))
+  expect(partial.project?.partialRequests).toBe(1)
+  expect(partial.overview).toMatchObject({ totalTokens: 19, costUsd: 0.001, unpricedRequests: 0 })
   time += 60000
   expect((await query()).overview.requests).toBe(6)
   await recordUsage(home, { ...proxy, app: 'grok-build', model: 'different', id: 'first' })
@@ -323,4 +328,82 @@ it('resumes inside UTF-8 and orders a large profile history across read batches'
   const result = await query({ refresh: true, pageSize: 2 })
   expect(result.requests).toMatchObject({ total: 8501, items: [{ timestamp: now, app: 'omp' }, { timestamp: now - 1 }] })
   expect((await query({ page: 43, pageSize: 200 })).requests.items.at(-1)?.timestamp).toBe(now - 8500)
+})
+
+it('reconciles project usage before pagination and excludes unrelated and ambiguous matches', async () => {
+  const profile = join(home, 'project-scope')
+  const query = createUsageQuery({}, home, () => now, profile)
+  const dir = join(home, '.codex', 'sessions')
+  const session = (id: string) => ({ type: 'session_meta', payload: { id, model: 'demo' } })
+  const request = (requestId: string, count: number) => ({ ...event(tokens(count, 3, 2, 1), tokens(count === 27 ? 16 : count, 3, 2, 1)), requestId })
+  await file(dir, 'a.jsonl', lines(session('parent'), request('one', 11), request('one', 11), request('retry', 27)))
+  await file(dir, 'b.jsonl', lines(session('child'), request('two', 14)))
+  await recordUsage(profile, { ...proxy, cacheWriteTokens: 1, id: 'one', costUsd: 0 })
+  const scope = [
+    { agent: 'codex', session: 'parent', task: 'build', generation: 2 },
+    { agent: 'codex', session: 'child', task: 'test', generation: 1 },
+  ]
+  const baseline = await query()
+  expect(baseline.overview).toMatchObject({ requests: 3, cacheWriteTokens: 3, cacheReadTokens: 9,
+    inputTokens: 29, outputTokens: 6, totalTokens: 47, unpricedRequests: 2, costUsd: 0 })
+  await file(dir, 'foreign.jsonl', lines(session('foreign'), request('other', 101)))
+  const first = await query({ refresh: true, pageSize: 1 }, scope)
+  const second = await query(usageQuery({ pageSize: 1, page: 2, snapshot: first.snapshot }), scope)
+  expect(() => usageQuery({ page: 2 })).toThrow(/snapshot/)
+  expect(second.snapshot).toBe(first.snapshot)
+  expect(first.overview).toEqual(baseline.overview)
+  expect(first.models).toEqual(baseline.models)
+  expect(first.trend).toEqual(baseline.trend)
+  expect(first.requests.total).toBe(3)
+  expect(first.requests.items).toEqual(baseline.requests.items.slice(0, 1))
+  expect(second.requests.items).toEqual(baseline.requests.items.slice(1, 2))
+  expect(first).toMatchObject({ project: { agents: { codex: baseline.overview },
+    tasks: { build: { requests: 2 }, test: { requests: 1 } } } })
+  expect((await query({}, [])).options).toEqual({ apps: [], providers: [], models: [] })
+  expect((await query({}, [...scope, scope[0]])).overview.requests).toBe(1)
+  expect((await query()).overview.requests).toBe(4)
+  const disputed = await query({}, [...scope, { ...scope[0], foreign: true, task: '' }])
+  expect(disputed.project?.coverage).toContain('Conflicting')
+  expect(disputed.overview.requests).toBe(1)
+  await recordUsage(profile, { ...proxy, id: 'unrelated', inputTokens: 10, cacheWriteTokens: 1 })
+  expect((await query({ refresh: true }, scope)).overview.requests).toBe(2)
+})
+
+it('rejects stale global and scoped pages after a project refresh changes the timeline', async () => {
+  const query = createUsageQuery({}, home, () => now)
+  const dir = join(home, '.pi', 'agent', 'sessions')
+  const path = await file(dir, 's.jsonl', lines({ type: 'session', id: 's' }, message('a', 2), message('b', 3)))
+  const scope = [{ agent: 'pi', task: 'build', generation: 1, session: 's' }]
+  const global = await query({ pageSize: 1 })
+  const first = await query({ pageSize: 1 }, scope)
+  expect((await query({ pageSize: 25 })).snapshot).toBe(global.snapshot)
+  await appendFile(path, lines(message('new', 1)))
+  const latest = await query({ refresh: true, pageSize: 1 }, scope)
+  await expect(query({ pageSize: 1, page: 2, snapshot: global.snapshot })).rejects.toThrow(/Restart/)
+  await expect(query({ pageSize: 1, page: 2, snapshot: first.snapshot }, scope)).rejects.toThrow(/Restart/)
+  const ids = [latest.requests.items[0].id]
+  for (const page of [2, 3]) {
+    const next = await query({ pageSize: 1, page, snapshot: latest.snapshot }, scope)
+    expect(next.overview).toEqual(latest.overview)
+    ids.push(next.requests.items[0].id)
+  }
+  expect(ids).toEqual((await query()).requests.items.map(row => row.id))
+  expect(new Set(ids).size).toBe(3)
+})
+
+it('attributes indexed OMP files only when the native header and task workspace agree', async () => {
+  const dir = join(home, '.omp', 'agent', 'sessions', 'bucket')
+  const id = '01234567-89ab-4cde-8123-456789abcdef'
+  const session = await file(dir, '2026-12-23_' + id + '.jsonl', lines(
+    { type: 'title', v: 1 }, { type: 'session', id, cwd: home }, message('one', 1, { total: 1 }),
+  ))
+  const owner = { agent: 'omp', task: 'build', generation: 1, session, cwd: home }
+  for (let run = 0; run < 2; run++) {
+    const query = createUsageQuery({}, home, () => now)
+    const global = await query()
+    expect(global.overview.requests).toBe(1)
+    expect((await query({}, [owner])).project?.tasks.build).toEqual(global.overview)
+    expect((await query({}, [{ ...owner, cwd: dir }])).overview.requests).toBe(0)
+    expect((await query({}, [owner, { ...owner, session: id, foreign: true }])).overview.requests).toBe(0)
+  }
 })

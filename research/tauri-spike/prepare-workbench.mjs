@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 import { stageGrokBuildRuntime } from './stage-grok-build-runtime.mjs'
 import { buildMemory } from './build-memory.mjs'
+import { readProjectDefines } from './project-bot/build-skills.mjs'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -51,6 +52,7 @@ await esbuild.build({
   target: 'node24',
   format: 'cjs',
   define: {
+    ...await readProjectDefines(),
     AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
     AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),

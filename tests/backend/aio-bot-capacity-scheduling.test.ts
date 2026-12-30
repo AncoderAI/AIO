@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import type { CapacityLease } from '../../research/tauri-spike/adaptive-capacity'
+import { AdaptiveCapacityController, type CapacityLease } from '../../research/tauri-spike/adaptive-capacity'
 import { BotControlService } from '../../research/tauri-spike/bot-control'
 import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
 
@@ -61,6 +61,57 @@ async function botRequest(environment: Record<string, string>, path: string, ini
     headers: { authorization: `Bearer ${environment.AIO_BOT_CAPABILITY}`, 'content-type': 'application/json' },
   })
 }
+
+it('PB18 yields only for review/run and restores the single parent slot after both reviewers', async () => {
+  const pool = new AdaptiveCapacityController({ getConfiguredLimit: () => 1, getAutomatic: () => false })
+  const parent = await pool.acquire({ projectId: 'p' })
+  let yields = 0
+  let active = 0
+  let peak = 0
+  const finished: number[] = []
+  const control = new BotControlService(undefined, {
+    directory: '', createWorkspace: vi.fn(),
+    projectTool: async (_, data, signal) => {
+      if (data.action !== 'run') return {}
+      return Promise.all([1, 2].map(async id => {
+        const lease = await pool.acquire({ projectId: 'p', signal })
+        try {
+          peak = Math.max(peak, ++active)
+          await Promise.resolve()
+          finished.push(id)
+          return id
+        } finally {
+          active--
+          lease.release()
+        }
+      }))
+    },
+  })
+  controls.push(control)
+  try {
+    const bot = await control.prepare('D:\\workspace', 'p', 'owner', undefined, undefined, {
+      projectBot: true,
+      withYieldedCapacity: (operation, signal) => {
+        yields++
+        return parent.runYielded(operation, signal)
+      },
+    })
+    const call = (action: string) => botRequest(bot.env, '/v1/project-tool', {
+      method: 'POST', body: JSON.stringify({ tool: 'review', action }), signal: AbortSignal.timeout(3000),
+    })
+    expect((await call('help')).status).toBe(200)
+    expect(yields).toBe(0)
+    expect((await call('run')).status).toBe(200)
+    expect(finished).toEqual([1, 2])
+    expect(peak).toBe(1)
+    expect(yields).toBe(1)
+    expect(pool.stats()).toMatchObject({ activeCount: 1, pendingCount: 0 })
+  } finally {
+    parent.release()
+    pool.close()
+  }
+  expect(pool.stats()).toMatchObject({ activeCount: 0, pendingCount: 0 })
+})
 
 it('queues named Bot tasks at the shared capacity boundary and releases each lease after settlement', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'aio-named-capacity-'))

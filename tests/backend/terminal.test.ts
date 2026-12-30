@@ -1,12 +1,15 @@
 import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { WebContents } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TerminalService, windowsCommandLineLength } from '../../electron/main/terminal'
 
 const dirs: string[] = []
-const testShell = ['/bin/zsh', '/bin/bash', '/bin/sh'].find((shell) => {
+// ConPTY initialization and starting Node can each take several seconds on Windows.
+const startupMs = process.platform === 'win32' ? 12_000 : 4_000
+const ptyTestMs = process.platform === 'win32' ? 30_000 : 15_000
+const testShell = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe') : ['/bin/zsh', '/bin/bash', '/bin/sh'].find((shell) => {
   try { accessSync(shell, constants.X_OK); return true } catch { return false }
 }) ?? '/bin/sh'
 afterEach(() => {
@@ -17,6 +20,27 @@ const waitFor = async (predicate: () => boolean, timeout = 4_000) => {
   const started = Date.now()
   while (Date.now() - started < timeout) { if (predicate()) return; await new Promise((resolve) => setTimeout(resolve, 30)) }
   throw new Error('Timed out waiting for terminal child')
+}
+
+async function waitForPid(service: TerminalService, pidFile: string): Promise<number> {
+  try {
+    await waitFor(() => {
+      try { return Number(readFileSync(pidFile, 'utf8').trim()) > 0 } catch { return false }
+    }, startupMs)
+    return Number(readFileSync(pidFile, 'utf8').trim())
+  } catch (error) {
+    await service.killAll()
+    throw error
+  }
+}
+
+function childCommand(pidFile: string): string {
+  const script = 'terminal-child.cjs'
+  writeFileSync(join(dirname(pidFile), script), `
+    require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+    setInterval(() => {}, 1000)
+  `)
+  return `"${process.execPath}" ${script}\r`
 }
 
 describe('TerminalService', () => {
@@ -56,12 +80,12 @@ describe('TerminalService', () => {
         const text = output()
         expect(text).toContain('\x1bc')
         expect(text).toContain('AIO-RETRY-OK')
-      }, 8_000)
+      }, 2 * startupMs)
       expect(owner.send.mock.calls.some(([channel]) => channel === 'terminal:exit')).toBe(false)
     } finally {
       await service.kill(owner, terminalId)
     }
-  }, 15_000)
+  }, ptyTestMs)
 
   it('publishes only explicit composer tasks for live agent terminals', async () => {
     const cwd = process.cwd()
@@ -94,7 +118,7 @@ describe('TerminalService', () => {
       await service.kill(owner, terminalId)
     }
     expect(service.taskSummaries()).toEqual(new Map())
-  }, 15_000)
+  }, ptyTestMs)
 
   it('submits Bot tasks with an explicit key boundary after each paste', async () => {
     const cwd = process.cwd()
@@ -107,8 +131,10 @@ describe('TerminalService', () => {
       "let enters = 0",
       "process.stdin.on('data', (chunk) => {",
       "  process.stdout.write('CHUNK:' + chunk.toString('hex') + '\\n')",
-      "  for (const byte of chunk) if (byte === 13) enters++",
-      "  if (chunk.includes(13) && enters === 1) {",
+      // Carriage returns inside a multiline paste are not submit keys.
+      "  if (chunk.length !== 1 || chunk[0] !== 13) return",
+      "  enters++",
+      "  if (enters === 1) {",
       "    process.stdout.write('BUSY')",
       "    setTimeout(() => process.stdout.write('READY'), 200)",
       "  }",
@@ -148,7 +174,7 @@ describe('TerminalService', () => {
     } finally {
       await service.kill(owner, terminalId)
     }
-  }, 15_000)
+  }, ptyTestMs)
 
   it('starts the readiness timeout after queued submissions and reports the missing signals', async () => {
     vi.useFakeTimers()
@@ -304,7 +330,7 @@ describe('TerminalService', () => {
         const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
           .map(([, event]) => event.data).join('')
         expect(output).toContain('READY')
-      }, 4_000)
+      }, startupMs)
       await service.submitTask(owner, terminalId, 'plain task')
       await vi.waitFor(() => {
         const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
@@ -315,7 +341,7 @@ describe('TerminalService', () => {
     } finally {
       await service.kill(owner, terminalId)
     }
-  }, 15_000)
+  }, ptyTestMs)
 
   it('clears a task summary when a missing Claude conversation retries', async () => {
     const cwd = process.cwd()
@@ -336,12 +362,12 @@ describe('TerminalService', () => {
         const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
           .map(([, event]) => event.data).join('')
         expect(output).toContain('\x1bc')
-      }, 4_000)
+      }, startupMs)
       expect(service.taskSummaries()).toEqual(new Map())
     } finally {
       await service.kill(owner, terminalId)
     }
-  }, 15_000)
+  }, ptyTestMs)
 
   it.skipIf(process.platform !== 'win32')('stops a Windows terminal and its detached child process on close', async () => {
     const cwd = process.cwd()
@@ -368,7 +394,7 @@ describe('TerminalService', () => {
         const pids = /AIO_OWNED (\d+) (\d+) 1/.exec(output)
         expect(pids, output).not.toBeNull()
         return [Number(pids![1]), Number(pids![2])]
-      }, 4_000)
+      }, startupMs)
       expect(await service.kill(owner, terminalId)).toBe(true)
       await vi.waitFor(() => {
         expect(() => process.kill(rootPid, 0)).toThrow()
@@ -377,7 +403,7 @@ describe('TerminalService', () => {
     } finally {
       await service.kill(owner, terminalId)
     }
-  }, 15_000)
+  }, ptyTestMs)
 
   it('publishes only the active terminal snapshot for its session', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'prime-work-pty-context-')); dirs.push(cwd)
@@ -405,14 +431,13 @@ describe('TerminalService', () => {
     const owner = { id: 41, isDestroyed: () => false, send: vi.fn() } as unknown as WebContents
     const service = new TerminalService(async () => cwd, () => testShell)
     const created = await service.create(owner, { cwd, shell: testShell, cols: 80, rows: 24 })
-    service.input(owner, created.terminalId, `/bin/sh -c ${JSON.stringify(`echo "$$" > ${JSON.stringify(pidFile)}; while true; do /bin/sleep 1; done`)}\r`)
-    await waitFor(() => { try { return Number(readFileSync(pidFile, 'utf8').trim()) > 0 } catch { return false } })
-    const childPid = Number(readFileSync(pidFile, 'utf8').trim())
+    service.input(owner, created.terminalId, childCommand(pidFile))
+    const childPid = await waitForPid(service, pidFile)
     try {
       expect(await service.kill(owner, created.terminalId)).toBe(true)
       await waitFor(() => { try { process.kill(childPid, 0); return false } catch { return true } })
     } finally { try { process.kill(childPid, 'SIGKILL') } catch { /* test cleanup */ } }
-  }, 15_000)
+  }, ptyTestMs)
 
   it('kills dev-server descendants only for terminals bound to the archived session', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'prime-work-pty-session-')); dirs.push(cwd)
@@ -421,31 +446,35 @@ describe('TerminalService', () => {
     const service = new TerminalService(async () => cwd, () => testShell, async (path) => path)
     const archived = await service.create(owner, { cwd, sessionPath: '/sessions/archived.jsonl', shell: testShell, cols: 80, rows: 24 })
     const retained = await service.create(owner, { cwd, sessionPath: '/sessions/retained.jsonl', shell: testShell, cols: 80, rows: 24 })
-    service.input(owner, archived.terminalId, `/bin/sh -c ${JSON.stringify(`echo "$$" > ${JSON.stringify(pidFile)}; while true; do /bin/sleep 1; done`)}\r`)
-    await waitFor(() => { try { return Number(readFileSync(pidFile, 'utf8').trim()) > 0 } catch { return false } })
-    const childPid = Number(readFileSync(pidFile, 'utf8').trim())
+    service.input(owner, archived.terminalId, childCommand(pidFile))
+    const childPid = await waitForPid(service, pidFile)
     try {
       await service.killForSession('/sessions/./archived.jsonl')
       await waitFor(() => { try { process.kill(childPid, 0); return false } catch { return true } })
       expect(await service.kill(owner, archived.terminalId)).toBe(false)
       expect(await service.kill(owner, retained.terminalId)).toBe(true)
     } finally { try { process.kill(childPid, 'SIGKILL') } catch { /* test cleanup */ } }
-  }, 15_000)
+  }, ptyTestMs)
 
   it('escalates against a PTY leader that ignores HUP and TERM', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'prime-work-pty-leader-')); dirs.push(cwd)
     const pidFile = join(cwd, 'leader.pid')
     const owner = { id: 42, isDestroyed: () => false, send: vi.fn() } as unknown as WebContents
     const service = new TerminalService(async () => cwd, () => testShell)
-    const created = await service.create(owner, { cwd, shell: testShell, cols: 80, rows: 24 })
-    service.input(owner, created.terminalId, `trap '' HUP TERM; echo $$ > ${JSON.stringify(pidFile)}; while true; do sleep 1; done\r`)
-    await waitFor(() => { try { return Number(readFileSync(pidFile, 'utf8').trim()) > 0 } catch { return false } })
-    const leaderPid = Number(readFileSync(pidFile, 'utf8').trim())
+    const created = process.platform === 'win32'
+      ? await service.create(owner, { cwd }, {
+        executable: process.execPath,
+        args: ['-e', `process.on('SIGHUP', () => {}); process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('leader.pid', String(process.pid)); setInterval(() => {}, 1000)`],
+        label: 'Stubborn leader',
+      })
+      : await service.create(owner, { cwd, shell: testShell, cols: 80, rows: 24 })
+    if (process.platform !== 'win32') service.input(owner, created.terminalId, `trap '' HUP TERM; echo $$ > ${JSON.stringify(pidFile)}; while true; do sleep 1; done\r`)
+    const leaderPid = await waitForPid(service, pidFile)
     try {
       expect(await service.kill(owner, created.terminalId)).toBe(true)
       await waitFor(() => { try { process.kill(leaderPid, 0); return false } catch { return true } })
     } finally { try { process.kill(leaderPid, 'SIGKILL') } catch { /* test cleanup */ } }
-  }, 10_000)
+  }, process.platform === 'win32' ? ptyTestMs : 10_000)
 
 
   it('kills only terminals whose cwd is inside a removed project root', async () => {
@@ -515,7 +544,7 @@ describe('TerminalService', () => {
     const service = new TerminalService(async () => cwd, () => testShell)
     const created = await service.create(owner, { cwd, shell: testShell, cols: 80, rows: 24 })
     service.input(owner, created.terminalId, 'exit\r')
-    await waitFor(() => exits.length > 0)
+    await waitFor(() => exits.length > 0, startupMs)
 
     // The exit handler already removed the terminal, so kill neither finds it
     // nor runs the HUP/TERM/KILL escalation ladder.
@@ -527,7 +556,7 @@ describe('TerminalService', () => {
 
     // Shutdown after a natural exit has nothing left to escalate either.
     await service.killAll()
-  }, 15_000)
+  }, ptyTestMs)
 
   it('deduplicates overlapping kill requests for the same terminal', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'prime-work-pty-dedupe-')); dirs.push(cwd)
@@ -542,7 +571,7 @@ describe('TerminalService', () => {
     const second = service.kill(owner, created.terminalId)
     await expect(second).resolves.toBe(false)
     await expect(first).resolves.toBe(true)
-  }, 15_000)
+  }, ptyTestMs)
 
   // NOTE(Phase 6 item 6): the win32 termination branch has no
   // killProcessTree/taskkill implementation on this base (Phase 5.2 has not

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 
-import { act, useState } from 'react'
+import { act, createRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
+import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from '../../src/components/HeadlessBotWorkspace'
 import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
@@ -57,12 +57,15 @@ describe('HeadlessBotWorkspace', () => {
     window.localStorage.clear()
   })
 
+  const openOriginal = vi.fn(() => false)
   const render = async (
     projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[], readOnly = false, needsValidation = false,
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
+          ownerProjectId={projectId}
+          onOpenOriginalSession={openOriginal}
           visible={visible} readOnly={readOnly} needsValidation={needsValidation}
           skills={skills}
           initialSession={initialSession}
@@ -120,76 +123,70 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('.slash-skill-chip')).toBeNull()
   })
 
+  const workspace = createRef<HeadlessBotWorkspaceHandle>()
+  const selectAgent = async (target: HeadlessProvider) => {
+    await act(async () => workspace.current!.requestHandoff(target))
+  }
+
   const renderHandoff = async (
-    { ready = ['claude', 'omp'], auto, quotaLow = false, fresh = false, initialSession }: {
-      auto?: HeadlessProvider[]
-      ready?: HeadlessProvider[]; quotaLow?: boolean; fresh?: boolean; initialSession?: HeadlessSession
+    { ready = ['claude', 'omp'], fresh = false, initialSession }: {
+      ready?: HeadlessProvider[]; fresh?: boolean; initialSession?: HeadlessSession
     } = {},
   ) => {
     const changed = vi.fn()
     function BotTab() {
       const [provider, setProvider] = useState<HeadlessProvider>('codex')
-      return <HeadlessBotWorkspace tabId="bot-tab" projectId="project-a" cwd="/repo"
+      return <HeadlessBotWorkspace ref={workspace} tabId="bot-tab" projectId="project-a" cwd="/repo"
         role={role} choice={provider} botConversationId="conversation-1"
         initialSession={initialSession}
         initialResume={!fresh && provider === 'codex' ? 'codex-existing' : undefined}
         onBotHandoff={(target) => { changed(target); setProvider(target) }}
-        handoffProviders={ready} autoHandoffProviders={auto} codexQuotaLow={quotaLow} />
+        handoffProviders={ready} />
     }
     await act(async () => root.render(<I18nProvider preference="en"><BotTab /></I18nProvider>))
     return changed
   }
 
-  it('rechecks authorization before delivery and after restoring a paused automatic handoff', async () => {
-    const route = deferred<string | undefined>()
-    const resolveModelRoute = vi.fn(async (provider: HeadlessProvider) => provider === 'claude' ? route.promise : undefined)
-    function BotTab({ authorized, initial }: { authorized: boolean; initial: HeadlessProvider }) {
-      const [provider, setProvider] = useState(initial)
-      return <HeadlessBotWorkspace tabId="bot-tab" projectId="project-a" cwd="/repo"
-        role={role} choice={provider} botConversationId="conversation-1" onBotHandoff={setProvider}
-        resolveModelRoute={resolveModelRoute} handoffProviders={provider === 'codex' ? ['claude'] : ['codex']}
-        autoHandoffProviders={authorized ? ['claude'] : []} />
-    }
-    const show = async (authorized: boolean, initial: HeadlessProvider) => {
-      await act(async () => root.render(<I18nProvider preference="en">
-        <BotTab key={initial} authorized={authorized} initial={initial} />
-      </I18nProvider>))
-    }
-    await show(true, 'codex')
-    await typeAndSend('Finish this task')
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'quota_exhausted',
-    }))
-    expect(resolveModelRoute.mock.calls.at(-1)?.[0]).toBe('claude')
-    await show(false, 'codex')
-    await act(async () => route.resolve(undefined))
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Reauthorize')
-    await show(false, 'claude')
-    expect(container.textContent).toContain('Reauthorize')
-    expect(container.textContent).toContain('Finish this task')
-    expect(run).toHaveBeenCalledTimes(1)
-    await show(true, 'claude')
-    expect(run).toHaveBeenCalledTimes(2)
-    expect(run.mock.calls[1][0]).toMatchObject({
-      pluginId: 'claude', botHandoffFrom: 'codex', prompt: expect.stringContaining('Finish this task'),
-    })
+  it.each(['交接给 Claude 吗？', '“换成 OMP”', '交接给另一个 Agent', '/handoff omp or pi'])('sends %s literally with history', async (prompt) => {
+    const changed = await renderHandoff({ initialSession: {
+      id: 'restored', projectId: 'project-a', cwd: '/repo', pluginId: 'codex', role: 'bot',
+      title: 'Restored', updatedAt: '', resume: 'codex-existing', messages: [{ role: 'user', text: 'Earlier task' }],
+    } })
+    await typeAndSend(prompt)
+    expect(changed).not.toHaveBeenCalled()
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', prompt, resume: 'codex-existing' })
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
   })
 
-  it('allows a manual handoff with no authorized automatic targets', async () => {
-    await renderHandoff({ auto: [] })
-    await typeAndSend('/handoff omp continue')
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'omp', botHandoffFrom: 'codex' })
-    expect(container.textContent).not.toContain('Reauthorize')
+  it.each([['/handoff omp', 'omp'], ['交接给 Claude', 'claude'], ['请让 PI 接手', 'pi']])('hands off on explicit instruction %s', async (prompt, target) => {
+    const changed = await renderHandoff({ ready: ['omp', 'claude', 'pi'], initialSession: {
+      id: 'restored', projectId: 'project-a', cwd: '/repo', pluginId: 'codex', role: 'bot',
+      title: 'Restored', updatedAt: '', resume: 'codex-existing', messages: [{ role: 'user', text: 'Earlier task' }],
+    } })
+    await typeAndSend(prompt)
+    expect(changed.mock.calls).toEqual([[target]])
+    expect(run).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: target, botHandoffFrom: 'codex', prompt: expect.stringContaining('Earlier task') })
+    expect(run.mock.calls[0][0].prompt.endsWith(prompt)).toBe(true)
+    expect(run.mock.calls[0][0].resume).toBeUndefined()
   })
 
-  it('only hands off automatically to an authorized ready alternate', async () => {
-    const changed = await renderHandoff({ ready: ['grok-build', 'claude', 'omp'], auto: ['pi', 'grok-build', 'omp'] })
-    await typeAndSend('Original')
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'quota_exhausted',
-    }))
-    expect(changed.mock.calls).toEqual([['omp']])
+  it.each(['/handoff codex', '交接给 Claude'])('keeps a same-Agent or unavailable handoff in the draft: %s', async (prompt) => {
+    const changed = await renderHandoff({ ready: ['omp'] })
+    await typeAndSend(prompt)
+    expect(run).not.toHaveBeenCalled()
+    expect(changed).not.toHaveBeenCalled()
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe(prompt)
+  })
+
+  it('rejects the current and unavailable targets without disturbing a draft', async () => {
+    const changed = await renderHandoff({ ready: ['codex', 'omp'] })
+    const input = await typeDraft('Unsent draft')
+    await selectAgent('codex')
+    await selectAgent('claude')
+    expect(changed).not.toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+    expect(input.value).toBe('Unsent draft')
   })
 
   it.each([true, false])('handles an exhausted adopted job with identifiable request = %s', async (known) => {
@@ -212,22 +209,17 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('Later input')
     active.mockResolvedValue([])
     await act(async () => emit?.({ ...job, status: 'failed', error: 'quota_exhausted' }))
-    if (known) {
-      expect(changed.mock.calls).toEqual([['claude']])
-      expect(run.mock.calls[0][0].prompt).toMatch(/当前请求 ---\nOriginal request$/)
-      expect(run.mock.calls[0][0].prompt).not.toContain('Later input')
-    } else {
-      expect(container.textContent).toContain('Could not identify the original request')
-      await typeAndSend('Another input')
-      expect(run).not.toHaveBeenCalled()
-      expect(changed).not.toHaveBeenCalled()
-    }
+    expect(changed).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', prompt: 'Later input' })
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
   })
 
   it.each(['failed', 'rejected'])('holds follow-ups when the first handoff turn is %s', async (outcome) => {
     await renderHandoff()
     await typeAndSend('Original')
-    await typeAndSend('/handoff omp take over')
+    await selectAgent('omp')
+    await typeAndSend('take over')
     await typeAndSend('Later')
     if (outcome === 'rejected') run.mockRejectedValueOnce(new Error('Admission rejected'))
     await act(async () => pending.get('job-codex-0')!.result.resolve({
@@ -244,19 +236,21 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('queue is paused')
     if (outcome === 'rejected') {
       await act(async () => container.querySelector<HTMLButtonElement>('[aria-label^="Retry sending:"]')!.click())
-      expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', botHandoffFrom: 'codex', prompt: expect.stringContaining('/handoff omp take over') })
+      expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', botHandoffFrom: 'codex', prompt: expect.stringContaining('take over') })
     }
   })
 
-  it('keeps the first manual instruction and its image and leaves a conflicting request in the draft', async () => {
+  it('keeps the first selection and its image when another Agent is selected before the boundary', async () => {
     const changed = await renderHandoff()
     await typeAndSend('Original')
     await pasteImage()
-    await typeAndSend('/handoff omp inspect')
+    await selectAgent('omp')
+    await typeAndSend('inspect')
     expect(container.querySelector('[aria-label="Remove capture.png"]')).toBeNull()
-    await typeAndSend('/handoff claude instead')
+    await typeDraft('Unsent draft')
+    await selectAgent('claude')
     expect(container.textContent).toContain('already pending')
-    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('/handoff claude instead')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('Unsent draft')
     await act(async () => pending.get('job-codex-0')!.result.resolve({
       id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
     }))
@@ -264,7 +258,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(run.mock.calls[1][0].images).toEqual([{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }])
   })
 
-  it('passes the original attachment when editing a message into a handoff', async () => {
+  it('hands off the original attachment when editing a message into a slash instruction', async () => {
     await renderHandoff()
     await pasteImage()
     await typeAndSend('Original')
@@ -278,11 +272,20 @@ describe('HeadlessBotWorkspace', () => {
       editor.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await act(async () => editor.form!.requestSubmit())
-    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'omp', images: run.mock.calls[0][0].images })
+    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'omp', botHandoffFrom: 'codex', prompt: expect.stringContaining('/handoff omp inspect'), images: run.mock.calls[0][0].images })
+  })
+
+  it('keeps the handoff envelope when switching providers before the first task', async () => {
+    await renderHandoff({ fresh: true })
+    await typeAndSend('/handoff omp')
+    expect(run.mock.calls[0][0]).toMatchObject({
+      pluginId: 'omp', botHandoffFrom: 'codex',
+      prompt: expect.stringMatching(/^\[AIO Bot handoff\] 来源：codex[\s\S]*（无历史）[\s\S]*--- 当前请求 ---\n\/handoff omp$/),
+    })
   })
 
   it('gives a manual handoff priority at the turn boundary and keeps the same tab, draft, queue, and authors', async () => {
-    const changed = await renderHandoff({ quotaLow: true })
+    const changed = await renderHandoff()
     await typeAndSend('Original goal')
     await typeAndSend('Queued for later')
     await typeAndSend('/handoff omp continue with the fix')
@@ -321,48 +324,31 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent?.match(/Queued for later/g)).toHaveLength(1)
   })
 
-  it('uses the first ready alternate on the next Codex send with history and low quota', async () => {
-    const changed = await renderHandoff({ ready: ['codex', 'grok-build', 'claude', 'omp'], quotaLow: true })
-    await typeAndSend('First question')
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', prompt: 'First question', resume: 'codex-existing' })
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Previous answer', resume: 'codex-final',
-    }))
-    expect(changed).not.toHaveBeenCalled()
-    await typeAndSend('Next question')
-    expect(changed.mock.calls).toEqual([['claude']])
-    expect(run.mock.calls[1][0]).toMatchObject({
-      pluginId: 'claude', botHandoffFrom: 'codex', botConversationId: 'conversation-1',
-      prompt: expect.stringContaining('Previous answer'),
-    })
-    expect(run.mock.calls[1][0]).not.toHaveProperty('resume')
-    expect(container.textContent).toContain('Codex quota is low.')
-  })
-
-  it('keeps Grok Build manual even when it is the only alternate and Codex exhausts quota', async () => {
-    const changed = await renderHandoff({ ready: ['grok-build'], quotaLow: true })
+  it.each(['quota_exhausted', 'usage_limit_reached', 'HTTP 429 Too Many Requests'])('never reroutes on %s', async (error) => {
+    const changed = await renderHandoff({ fresh: true })
     await typeAndSend('Original goal')
     await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: 'Partial progress', error: 'quota_exhausted',
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: 'Partial progress', error,
     }))
     expect(changed).not.toHaveBeenCalled()
-    expect(container.textContent).toContain('quota_exhausted')
-    await typeAndSend('请把当前任务转交给 Grok Build，继续修复测试')
-    expect(changed.mock.calls).toEqual([['grok-build']])
-    expect(run).toHaveBeenCalledTimes(2)
-    expect(run.mock.calls[1][0].prompt).toMatch(/原始目标：Original goal[\s\S]*Partial progress[\s\S]*当前请求 ---\n请把当前任务转交给 Grok Build，继续修复测试$/)
+    expect(run).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain(error)
+    await typeAndSend('Next question')
+    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'codex', prompt: 'Next question' })
+    expect(run.mock.calls[1][0]).not.toHaveProperty('botHandoffFrom')
   })
 
   it('does not replay the failed task behind an explicit takeover when Codex exhausts quota', async () => {
     const changed = await renderHandoff()
     await typeAndSend('Inspect the failing build')
-    await typeAndSend('/handoff omp finish the investigation')
+    await selectAgent('omp')
+    await typeAndSend('finish the investigation')
     await typeAndSend('Write the report')
     await act(async () => pending.get('job-codex-0')!.result.resolve({
       id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: 'Located failure', error: 'quota_exhausted',
     }))
     expect(changed.mock.calls).toEqual([['omp']])
-    expect(run.mock.calls[1][0].prompt).toMatch(/Inspect the failing build[\s\S]*Located failure[\s\S]*当前请求 ---\n\/handoff omp finish the investigation$/)
+    expect(run.mock.calls[1][0].prompt).toMatch(/Inspect the failing build[\s\S]*Located failure[\s\S]*当前请求 ---\nfinish the investigation$/)
     expect(steer).not.toHaveBeenCalledWith('job-omp-1', 'Inspect the failing build')
     await act(async () => pending.get('job-omp-1')!.result.resolve({
       id: 'job-omp-1', pluginId: 'omp', status: 'idle', text: 'Investigation done', resume: 'omp-session',
@@ -374,23 +360,14 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).toHaveBeenCalledTimes(3)
   })
 
-  it('keeps the original goal in a manual takeover during a quota rejection before admission', async () => {
-    const changed = await renderHandoff({ fresh: true })
-    const admission = deferred<void>()
-    run.mockImplementationOnce(async () => {
-      await admission.promise
-      throw new Error('usage_limit_reached')
-    })
-    await typeAndSend('Find the regression')
-    await typeAndSend('/handoff omp fix it')
-    await act(async () => admission.resolve())
-    expect(changed.mock.calls).toEqual([['omp']])
-    expect(run.mock.calls[1][0].prompt).toContain('原始目标：Find the regression')
-    expect(steer).not.toHaveBeenCalled()
-    await act(async () => pending.get('job-omp-0')!.result.resolve({
-      id: 'job-omp-0', pluginId: 'omp', status: 'idle', text: 'Done',
-    }))
-    expect(run).toHaveBeenCalledTimes(2)
+  it('keeps a rejected request for review without an automatic retry', async () => {
+    const changed = await renderHandoff()
+    run.mockRejectedValueOnce(new Error('You have hit your ChatGPT usage limit'))
+    await typeAndSend('Carry this request forward')
+    expect(changed).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain('Carry this request forward')
+    expect(container.textContent).toContain('You have hit your ChatGPT usage limit')
   })
 
   it('recovers the original goal from a restored handoff without displaying or nesting its wrapper', async () => {
@@ -402,68 +379,130 @@ describe('HeadlessBotWorkspace', () => {
         { role: 'assistant', text: 'Found the stale cookie' },
       ],
     } })
-    await typeAndSend('/handoff omp fix the cookie')
+    await selectAgent('omp')
+    await typeAndSend('fix the cookie')
     expect(run).toHaveBeenCalledTimes(1)
     const { prompt } = run.mock.calls[0][0]
-    expect(prompt).toMatch(/原始目标：Repair login[\s\S]*Found the stale cookie[\s\S]*当前请求 ---\n\/handoff omp fix the cookie$/)
+    expect(prompt).toMatch(/原始目标：Repair login[\s\S]*Found the stale cookie[\s\S]*当前请求 ---\nfix the cookie$/)
     expect(prompt.match(/\[AIO Bot handoff\]/g)).toHaveLength(1)
     expect(container.textContent).not.toContain('[AIO Bot handoff]')
   })
 
-  it('retries a first exhausted Codex request without a session binding and adopts the target identity', async () => {
-    const changed = await renderHandoff({ fresh: true, ready: ['grok-build', 'claude'] })
-    await typeAndSend('Retry this request')
-    expect(run.mock.calls[0][0].resume).toBeUndefined()
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'usage_limit_reached',
-      botConversationId: 'unbound-codex',
-    }))
-    expect(changed.mock.calls).toEqual([['claude']])
-    expect(run.mock.calls[1][0]).toMatchObject({
-      pluginId: 'claude', botHandoffFrom: 'codex', botConversationId: 'unbound-codex', prompt: expect.stringContaining('Retry this request'),
-    })
-    expect(run.mock.calls[1][0]).not.toHaveProperty('resume')
-    expect(run.mock.calls[1][0].prompt.match(/Retry this request/g)).toHaveLength(1)
-    expect(container.textContent?.match(/Retry this request/g)).toHaveLength(1)
-    expect(container.textContent).toContain('Codex quota is exhausted.')
-    await act(async () => pending.get('job-claude-1')!.result.resolve({
-      id: 'job-claude-1', pluginId: 'claude', status: 'failed', text: '', error: 'quota_exhausted',
-      botConversationId: 'new-claude',
-    }))
-    expect(run).toHaveBeenCalledTimes(2)
-    expect(changed).toHaveBeenCalledTimes(1)
-    await typeAndSend('Next attempt')
-    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'claude', botConversationId: 'new-claude', prompt: 'Next attempt' })
-  })
-
-  it('leaves generic 429s alone and retains a handoff request to an unavailable CLI as draft', async () => {
-    const changed = await renderHandoff({ ready: ['claude'] })
-    await typeAndSend('Original request')
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'HTTP 429 Too Many Requests',
-    }))
-    await typeAndSend('/handoff omp continue the task')
-    expect(changed).not.toHaveBeenCalled()
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('/handoff omp continue the task')
-    expect(container.textContent).toContain('Cannot hand off to OMP')
-    expect(container.textContent).toContain('HTTP 429 Too Many Requests')
-  })
-
-  it('hands off an input rejected at admission for an explicit Codex quota failure', async () => {
+  it('keeps live and queued slash text on the same Bot', async () => {
     const changed = await renderHandoff()
-    run.mockRejectedValueOnce(new Error('You have hit your ChatGPT usage limit'))
-    await typeAndSend('Carry this request forward')
-    expect(changed.mock.calls).toEqual([['claude']])
-    expect(run).toHaveBeenCalledTimes(2)
-    expect(run.mock.calls[1][0]).toMatchObject({
-      pluginId: 'claude', botHandoffFrom: 'codex', prompt: expect.stringContaining('Carry this request forward'),
-    })
-    expect(run.mock.calls[1][0].prompt.match(/Carry this request forward/g)).toHaveLength(1)
-    expect(container.textContent?.match(/Carry this request forward/g)).toHaveLength(1)
+    await typeAndSend('Initial request')
+    await typeAndSend('Discuss /handoff omp')
+    expect(steer.mock.calls.flat()).toContain('Discuss /handoff omp')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
+    }))
+    expect(changed).not.toHaveBeenCalled()
+    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'codex', prompt: 'Discuss /handoff omp' })
+    expect(run.mock.calls[1][0]).not.toHaveProperty('botHandoffFrom')
   })
 
-  it('sends handoff-shaped text normally in an ordinary headless tab', async () => {
+  it.each(['bot', 'ordinary'] as const)('keeps a busy %s queued handoff and its attachment across restart', async (kind) => {
+    role = kind
+    await renderHandoff()
+    await typeAndSend('Original task')
+    await pasteImage()
+    await typeAndSend('/handoff omp inspect')
+    await typeAndSend('Later input')
+    act(() => root.unmount())
+    root = createRoot(container)
+    getJob.mockResolvedValue({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Source progress', resume: 'codex-existing',
+      ...(kind === 'bot' ? { role: 'bot', botConversationId: 'conversation-1' } : {}),
+    })
+    const unavailable = await renderHandoff({ ready: ['claude'] })
+    expect(unavailable).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain('Waiting for OMP')
+    act(() => root.unmount())
+    root = createRoot(container)
+    const changed = await renderHandoff()
+    expect(run.mock.calls.slice(1).map(([request]) => request.pluginId)).toEqual(['omp'])
+    expect(changed.mock.calls).toEqual([['omp']])
+    expect(run.mock.calls[1][0]).toMatchObject({
+      prompt: expect.stringMatching(/Original task[\s\S]*Source progress[\s\S]*\/handoff omp inspect$/),
+      images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
+    })
+    expect(run.mock.calls[1][0].prompt).not.toContain('Later input')
+    expect(run.mock.calls[1][0].resume).toBeUndefined()
+    await act(async () => pending.get('job-omp-1')!.result.resolve({
+      id: 'job-omp-1', pluginId: 'omp', status: 'completed', text: 'Ready', resume: 'target',
+    }))
+    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', resume: 'target', prompt: 'Later input' })
+    expect(run.mock.calls[2][0].images).toBeUndefined()
+  })
+
+  it('retries a rejected ordinary handoff before later inputs without turning it into a conflicting command', async () => {
+    role = 'ordinary'
+    await renderHandoff()
+    await typeAndSend('Original')
+    await typeAndSend('/handoff omp')
+    await typeAndSend('Later')
+    run.mockRejectedValueOnce(new Error('Admission rejected'))
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
+    }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toContain('queue is paused')
+    const retry = container.querySelector<HTMLButtonElement>('[aria-label="Retry sending: /handoff omp"]')
+    expect(retry).toBeTruthy()
+    await act(async () => retry!.click())
+    expect(run.mock.calls[2][0]).toMatchObject({
+      pluginId: 'omp', projectId: 'project-a', cwd: '/repo', prompt: run.mock.calls[1][0].prompt,
+    })
+    expect(run.mock.calls[2][0].resume).toBeUndefined()
+    expect(run.mock.calls[2][0].role).toBeUndefined()
+    await act(async () => pending.get('job-omp-1')!.result.resolve({
+      id: 'job-omp-1', pluginId: 'omp', status: 'completed', text: 'Ready', resume: 'new-token',
+    }))
+    expect(run.mock.calls[3][0]).toMatchObject({ pluginId: 'omp', resume: 'new-token', prompt: 'Later' })
+  })
+
+  it('queues an ordinary handoff and resumes only the target without Bot authority', async () => {
+    role = 'ordinary'
+    const changed = await renderHandoff()
+    await typeAndSend('Investigate login')
+    await typeAndSend('/handoff omp')
+    await typeAndSend('Check tests')
+    expect(changed).not.toHaveBeenCalled()
+    expect(steer).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('Handoff to OMP is queued')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Found issue', resume: 'source',
+    }))
+    expect(changed.mock.calls).toEqual([['omp']])
+    expect(run).toHaveBeenCalledTimes(2)
+    const moved = run.mock.calls[1][0]
+    expect(moved).toMatchObject({ pluginId: 'omp', projectId: 'project-a', cwd: '/repo' })
+    expect(moved.prompt).toMatch(/^\[AIO Agent handoff\].*codex[\s\S]*Investigate login[\s\S]*Found issue[\s\S]*\/handoff omp$/)
+    expect(moved.prompt).not.toContain('Check tests')
+    for (const field of ['role', 'botHandoffFrom', 'botConversationId', 'worktreeMode', 'resume']) expect(moved).not.toHaveProperty(field)
+    await act(async () => pending.get('job-omp-1')!.result.resolve({
+      id: 'job-omp-1', pluginId: 'omp', status: 'completed', text: 'Done', resume: 'new-session',
+    }))
+    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', resume: 'new-session', prompt: 'Check tests' })
+    expect(container.textContent).not.toContain('[AIO Agent handoff]')
+    expect(container.textContent).not.toContain('OMP Bot')
+  })
+
+  it('keeps an ordinary Agent on quota failure, a quoted instruction and a same-Agent command', async () => {
+    role = 'ordinary'
+    const changed = await renderHandoff()
+    await typeAndSend('“交接给 Claude”')
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', prompt: '“交接给 Claude”' })
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'quota_exhausted',
+    }))
+    await typeAndSend('/handoff codex')
+    expect(changed).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledOnce()
+  })
+
+  it('sends slash text literally without an attached handoff controller', async () => {
     choice = 'codex'
     role = 'ordinary'
     await render()
@@ -479,24 +518,195 @@ describe('HeadlessBotWorkspace', () => {
     const second = { ...row, id: 'child-2', generation: 2, status: 'interrupted', result: undefined } satisfies BotRecoveryResult
     const delayed = deferred<BotRecoveryResult[]>()
     const listBotResults = vi.fn(async (_project: string, _cwd: string, conversation: string): Promise<BotRecoveryResult[]> =>
-      conversation === 'conversation-1' ? [row, second] : [])
+      conversation === 'project-bot-project-a' ? [row, second] : [])
     let notify: (() => void) | undefined
     const unsubscribe = vi.fn()
     Object.assign(window.prime!.headless!, { listBotResults, onBotResultsChanged: (listener: () => void) => { notify = listener; return unsubscribe } })
-    await render()
-    expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'conversation-1')
-    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
-    expect(container.textContent).toContain('Stored findings')
-    expect(container.textContent).toContain('Interrupted')
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'project-bot-project-a')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(1)
+    expect(container.querySelector('.headless-bot-result summary')?.textContent).toContain('Generation 1 · Stored findings')
+    expect(container.textContent).toContain('Needs attention')
     await act(async () => notify?.())
-    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(1)
     listBotResults.mockImplementationOnce(() => delayed.promise)
     act(() => notify?.())
-    await render('other-project', '/other', 'other-conversation')
+    await render('other-project', '/other', 'project-bot-other-project')
     await act(async () => delayed.resolve([row]))
     expect(container.querySelector('.headless-bot-result')).toBeNull()
     expect(unsubscribe).toHaveBeenCalled()
     expect(run).not.toHaveBeenCalled()
+  })
+
+  it('merges Bot and Agent results once and keeps partial failure visible', async () => {
+    const completed = { id: 'shared-id', task: 'frontend check', source: 'bot', cwd: '/repo/frontend', generation: 1,
+      agent: 'claude', status: 'completed', result: 'UI is ready', canContinue: true, updatedAt: '2026-12-08T00:00:01Z' } satisfies BotRecoveryResult
+    const failed = { id: 'shared-id', task: 'API review', source: 'agent', cwd: '/repo/api', generation: 1,
+      agent: 'codex', status: 'failed', error: 'Contract mismatch', canContinue: true, updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [completed, completed, failed, failed] })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    expect(container.textContent).toContain('0 resolved · 1 awaiting review · 1 need attention')
+    expect(container.textContent).toContain('frontend check · Bot · Completed, awaiting review')
+    expect(container.textContent).toContain('API review · Agent · Needs attention')
+  })
+
+  it('opens native approval details in place and isolates decisions by request', async () => {
+    const row = { id: 'task', task: 'Review', source: 'agent', sessionId: 'coding:first', generation: 1,
+      agent: 'codex', status: 'running', canContinue: false, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z',
+      approvalId: 'first', approval: { projectId: 'project-a', action: 'Run command', resource: 'npm test', risk: 'Runs code' },
+    } satisfies BotRecoveryResult
+    let notify: (() => void) | undefined
+    const decideProjectApproval = vi.fn()
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [{ ...row }], decideProjectApproval,
+      onBotResultsChanged: (listener: () => void) => { notify = listener; return () => {} } })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    expect(openOriginal).not.toHaveBeenCalled()
+    expect(decideProjectApproval).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('npm test')
+    const approve = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Approve once')!
+    await act(async () => approve().click())
+    expect(decideProjectApproval).toHaveBeenCalledWith('project-a', 'first', 'approve')
+    expect(approve().disabled).toBe(true)
+    row.approvalId = 'second'
+    await act(async () => notify?.())
+    expect(container.textContent).not.toContain('Submitted')
+    expect(approve().disabled).toBe(false)
+  })
+
+  it('opens the original Bot session without submitting an approval or changing the draft', async () => {
+    const row = { id: 'job:first', task: 'Review', source: 'bot', sessionId: 'coding:first', generation: 1,
+      agent: 'codex', status: 'idle', canContinue: true, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [row] })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await typeDraft('Keep this draft')
+    openOriginal.mockReturnValueOnce(true)
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    expect(openOriginal).toHaveBeenCalledWith('coding:first', '/repo')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toBe('Keep this draft')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('PB23 routes one goal from the main project conversation without an executor dialog', async () => {
+    await render('project-a', '/repo', 'project-bot-project-a')
+    const goal = 'Check the authorized API and UI changes and summarize both results'
+    await typeAndSend(goal)
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: goal, botConversationId: 'project-bot-project-a' })
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('checks the same pending approval after a lost response before allowing another choice', async () => {
+    const row = { id: 'task', task: 'Review', source: 'agent', generation: 1, agent: 'codex',
+      status: 'running', canContinue: false, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z',
+      approvalId: 'first', approval: { projectId: 'project-a', action: 'Run', resource: 'npm test', risk: 'Runs code' },
+    } satisfies BotRecoveryResult
+    const listBotResults = vi.fn().mockResolvedValueOnce([row]).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([row]).mockResolvedValue([])
+    const decideProjectApproval = vi.fn().mockRejectedValue(new Error('lost reply'))
+    Object.assign(window.prime!.headless!, { listBotResults, decideProjectApproval })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    const button = (label: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent === label)!
+    await act(async () => button('Approve once').click())
+    expect(button('Reject').disabled).toBe(true)
+    await act(async () => button('Retry').click())
+    expect(button('Reject').disabled).toBe(false)
+    expect(decideProjectApproval).toHaveBeenCalledTimes(1)
+    await act(async () => button('Reject').click())
+    expect(decideProjectApproval).toHaveBeenLastCalledWith('project-a', 'first', 'reject')
+    expect(button('Approve once')).toBeUndefined()
+    expect(decideProjectApproval).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes stale dependency actions on failure and restores the current graph on retry', async () => {
+    let notify: (() => void) | undefined
+    const node = { task: 'verify', id: 'verify', dependsOn: [] }
+    const projectDependencies = vi.fn().mockResolvedValueOnce([{ ...node, status: 'pending' }])
+      .mockRejectedValueOnce(new Error('Graph unavailable')).mockResolvedValue([{ ...node, status: 'running' }])
+    Object.assign(window.prime!.headless!, {
+      listBotResults: async () => [], projectDependencies,
+      onBotResultsChanged: (listener: () => void) => { notify = listener; return () => {} },
+    })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await typeDraft('Keep this draft')
+    expect(container.querySelector('[data-task-id="verify"] button[aria-label]')).not.toBeNull()
+    await act(async () => notify?.())
+    expect(container.textContent).toContain('Graph unavailable')
+    expect(container.querySelector('[data-task-id="verify"]')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__error button')!.click())
+    expect(container.querySelector('[data-task-id="verify"][data-state="running"]')).not.toBeNull()
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toBe('Keep this draft')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('opens pending dependencies in the project draft without dispatching', async () => {
+    Object.assign(window.prime!.headless!, {
+      listBotResults: async () => [],
+      projectDependencies: async () => [{ task: 'verify', id: 'verify', dependsOn: [], status: 'pending' }],
+    })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await typeDraft('Keep this draft')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-task-id="verify"] button[aria-label]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toMatch(/^Keep this draft\n\n.*verify/s)
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('prefills host-routed continue, approval, pause, and takeover actions from the overview', async () => {
+    const failed = { id: 'failed', task: 'repair API', source: 'agent', sessionId: 'coding:repair', generation: 1,
+      agent: 'codex', status: 'failed', error: 'Approval required', canContinue: true, approvalId: 'approval-1',
+      updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    const running = { id: 'running', task: 'inspect UI', source: 'bot', sessionId: 'coding:ui', generation: 1,
+      agent: 'claude', status: 'running', canContinue: false, updatedAt: '2026-12-08T00:00:01Z' } satisfies BotRecoveryResult
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [failed, running] })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(container.querySelector('[data-testid="project-bot-overview"]')).not.toBeNull()
+    await typeDraft('Keep my draft')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-continue"]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toMatch(/^Keep my draft\n\n.*coding:repair/s)
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toContain('approval-1')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-pause"]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toContain('Pause new dispatches across this project')
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('[data-testid="project-bot-overview-takeover"]')[1].click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toContain('coding:ui')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('does not treat idle Bot work as successful and replaces cursor-reset snapshots', async () => {
+    const idle = { id: 'bot-task', task: 'waiting for review', source: 'bot', generation: 1, agent: 'claude',
+      status: 'idle', canContinue: true, updatedAt: '2026-12-08T00:00:01Z' } satisfies BotRecoveryResult
+    const running = { id: 'agent-task', task: 'checking API', source: 'agent', generation: 1, agent: 'codex',
+      status: 'running', canContinue: true, updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    const reset = { ...running, status: 'failed', error: 'Disconnected', updatedAt: '2026-12-08T00:00:03Z' } satisfies BotRecoveryResult
+    const snapshots = [[idle, running], [idle, reset]]
+    const listBotResults = vi.fn(async () => snapshots.shift() ?? [idle, reset])
+    let notify: (() => void) | undefined
+    Object.assign(window.prime!.headless!, {
+      listBotResults,
+      onBotResultsChanged: (listener: () => void) => { notify = listener; return () => undefined },
+    })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(container.textContent).toContain('0 resolved · 0 awaiting review · 0 need attention')
+    expect(container.textContent).toContain('Idle, awaiting review')
+    expect(container.textContent).toContain('Running')
+    await act(async () => notify?.())
+    expect(container.textContent).toContain('0 resolved · 0 awaiting review · 1 need attention')
+    expect(container.textContent).toContain('Needs attention')
+    expect(container.textContent).not.toContain('Running')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+  })
+
+  it('keeps the ordinary Bot child-result presentation unchanged', async () => {
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [{
+      id: 'ordinary', task: 'ordinary child', generation: 1, agent: 'codex', status: 'completed',
+      result: 'ordinary output', canContinue: true, updatedAt: '2026-12-08T00:00:00Z',
+    } satisfies BotRecoveryResult] })
+    await render('project-a', '/repo', 'ordinary-conversation')
+    expect(container.querySelector('[data-testid="project-bot-overview"]')).toBeNull()
+    expect(container.textContent).toContain('ordinary child · Agent · Codex · Turn 1 · Completed')
+    expect(container.querySelector('[data-testid="project-bot-overview-continue"]')).toBeNull()
   })
 
   it('keeps the newest input below child results and follows late layout changes until the reader scrolls up', async () => {
@@ -953,6 +1163,108 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('live follow-up')
   })
 
+  it('mounts only recent Bot messages on switch and reveals cached pages before reading older output', async () => {
+    const session: HeadlessSession = {
+      id: 'long-bot', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', olderCursor: 'before', resume: 'resume-long-bot',
+      messages: Array.from({ length: 100 }, (_, index) => ({
+        role: index % 2 ? 'assistant' : 'user', text: `turn ${index}`,
+      })),
+    }
+    const readSession = vi.fn(async () => ({
+      ...session, olderCursor: undefined, messages: [{ role: 'user', text: 'remote page' }],
+    }))
+    Object.assign(window.prime!.headless!, { readSession })
+    const show = (visible: boolean) => render('project-a', '/repo', 'conversation-1', session, visible)
+    await show(true)
+    const rows = () => container.querySelectorAll('.headless-bot-message')
+    expect(rows()).toHaveLength(40)
+    expect(rows()[39].textContent).toContain('turn 99')
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { get: () => rows().length * 40 },
+      clientHeight: { value: 400 },
+    })
+    transcript.scrollTop = 10
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    expect(rows()).toHaveLength(80)
+    expect(transcript.scrollTop).toBe(1610)
+    const earlier = async () => act(async () => transcript.querySelector('button')!.click())
+    await earlier()
+    expect(rows()[0].textContent).toContain('turn 0')
+    expect(readSession).not.toHaveBeenCalled()
+    await earlier()
+    expect(readSession).toHaveBeenCalledWith('project-a', 'long-bot', 'before')
+    expect(rows()[0].textContent).toContain('remote page')
+    transcript.scrollTop = 4000
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    await show(false)
+    await show(true)
+    expect(rows()).toHaveLength(40)
+    await typeAndSend('live follow-up')
+    await act(async () => pending.get('job-claude-0')!.update!({
+      id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: 'streaming reply',
+    }))
+    expect(rows()[0].textContent).toContain('turn 60')
+    expect(container.textContent).toContain('streaming reply')
+  })
+
+  it('keeps expanded local turns and reading scroll across hide/show while streaming without a session', async () => {
+    await render()
+    for (let index = 0; index < 21; index++) {
+      await typeAndSend(`local prompt ${index}`)
+      const id = `job-claude-${index}`
+      await act(async () => pending.get(id)!.result.resolve({
+        id, pluginId: 'claude', role: 'bot', status: 'completed', text: `reply ${index}`, resume: 'local',
+      }))
+    }
+    await typeAndSend('live prompt')
+    const transcript = () => container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    const rows = () => container.querySelectorAll('.headless-bot-message')
+    expect(rows().length).toBeGreaterThan(40)
+    const count = rows().length
+    Object.defineProperties(transcript(), { scrollHeight: { value: 2000 }, clientHeight: { value: 400 } })
+    transcript().scrollTop = 125
+    await act(async () => transcript().dispatchEvent(new Event('scroll')))
+    await render('project-a', '/repo', 'conversation-1', undefined, false)
+    await render()
+    expect(rows()).toHaveLength(count)
+    expect(rows()[0].textContent).toContain('local prompt 0')
+    expect(transcript().scrollTop).toBe(125)
+    await act(async () => pending.get('job-claude-21')!.update!({
+      id: 'job-claude-21', pluginId: 'claude', role: 'bot', status: 'running', text: 'still streaming',
+    }))
+    expect(container.textContent).toContain('still streaming')
+    expect(transcript().scrollTop).toBe(125)
+    expect(Object.keys(window.localStorage).some((key) => key.startsWith('aio:headless-history-position:'))).toBe(false)
+  })
+
+  it('restores a reading position outside the recent Bot messages after switching back', async () => {
+    const session: HeadlessSession = {
+      id: 'reading-bot', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      messages: Array.from({ length: 70 }, (_, index) => ({ role: 'user', text: `prompt ${index}` })),
+    }
+    const show = (visible: boolean) => render('project-a', '/repo', 'conversation-1', session, visible)
+    await show(true)
+    const transcript = () => container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    await act(async () => transcript().querySelector('button')!.click())
+    Object.defineProperties(transcript(), {
+      scrollHeight: { value: 2800 },
+      clientHeight: { value: 400 },
+    })
+    vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+      return Number(this.dataset.messageIndex ?? 0) * 40
+    })
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(40)
+    transcript().scrollTop = 125
+    await act(async () => transcript().dispatchEvent(new Event('scroll')))
+    await show(false)
+    await show(true)
+    expect(container.querySelector('[data-message-index="3"]')?.textContent).toContain('prompt 3')
+    expect(transcript().scrollTop).toBe(125)
+  })
+
   it('renders a persisted image after restoring historical messages', async () => {
     role = 'ordinary'
     const image = {
@@ -1152,7 +1464,7 @@ describe('HeadlessBotWorkspace', () => {
       .toEqual(['original task', 'steer then fail'])
   })
 
-  it('does not let an unconfirmed input block later queued inputs', async () => {
+  it('allows an explicit new send after unconfirmed admission', async () => {
     let rejectStart!: (error: Error) => void
     run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
     await render()
@@ -1165,16 +1477,78 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('unknown delivery')
   })
 
-  it('ignores a stale paused flag when restoring a Bot queue', async () => {
+  const resumeQueue = async () => {
+    const button = [...container.querySelectorAll('button')].find((item) => item.textContent === 'Resume queue')
+    expect(button).toBeDefined()
+    await act(async () => button!.click())
+  }
+
+  it('holds an existing follow-up when the Bot admission response is lost', async () => {
+    let rejectStart!: (error: Error) => void
+    run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
+    await render()
+    await typeAndSend('unknown delivery')
+    await typeAndSend('already waiting')
+    await act(async () => rejectStart(new Error('connection closed')))
+    expect(container.textContent).toContain('Delivery needs confirmation')
+    expect(run).toHaveBeenCalledTimes(1)
+    await resumeQueue()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'already waiting' })
+  })
+
+  it('holds queued Bot input through a simulated provider disconnect, reconnect and reload', async () => {
+    await render()
+    await typeAndSend('work in progress')
+    await typeAndSend('verify the change')
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'))
+      pending.get('job-claude-0')!.result.resolve({
+        id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: 'partial', resume: 'native-1',
+        error: 'Network request failed: ECONNRESET',
+      })
+    })
+    await act(async () => { window.dispatchEvent(new Event('online')) })
+    expect(run).toHaveBeenCalledTimes(1)
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render()
+    expect(run).toHaveBeenCalledTimes(1)
+    await resumeQueue()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'verify the change', resume: 'native-1' })
+  })
+
+  it.each(['missing', 'network failure', 'unconfirmed admission'])('pauses restored Bot follow-ups after %s', async (reason) => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    const uncertain = reason === 'unconfirmed admission'
+    savePendingInputs(window.localStorage, key, 'claude', [
+      ...(uncertain ? [{ id: 'first', text: 'unknown delivery', status: 'uncertain' as const }] : []),
+      { id: 'second', text: 'follow-up', status: 'pending' },
+    ], { cwd: '/repo', resume: 'native-1', jobId: uncertain ? undefined : 'old-job' })
+    Object.assign(window.prime!.headless!, { active: vi.fn(async () => []) })
+    if (reason === 'missing') getJob.mockRejectedValue(new Error('job not found'))
+    else getJob.mockResolvedValue({
+      id: 'old-job', pluginId: 'claude', role: 'bot', botConversationId: 'conversation-1',
+      status: 'failed', text: '', error: 'Connection lost',
+    })
+    await render()
+    expect(run).not.toHaveBeenCalled()
+    await resumeQueue()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'follow-up', resume: 'native-1' })
+  })
+
+  it('honors a saved Bot pause until explicitly resumed', async () => {
     const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
     savePendingInputs(window.localStorage, key, 'claude', [
-      { id: 'stale-paused', text: 'send despite stale pause', status: 'pending' },
+      { id: 'paused', text: 'wait for resume', status: 'pending' },
     ], { cwd: '/repo', resume: 'resume-bot', paused: true })
     await render()
-    // Bot queues have no visible pause/resume controls, so honouring a stored
-    // pause would strand this input without any way to release it.
+    expect(run).not.toHaveBeenCalled()
+    await resumeQueue()
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
-      expect.objectContaining({ prompt: 'send despite stale pause', resume: 'resume-bot' }),
+      expect.objectContaining({ prompt: 'wait for resume', resume: 'resume-bot' }),
       expect.any(Function),
       expect.any(AbortSignal),
     ))
@@ -1224,8 +1598,14 @@ describe('HeadlessBotWorkspace', () => {
     const job = { id: 'job-claude-0', pluginId: 'claude', status: 'running', text: '' } as const
     const active = pending.get(job.id)!
     const original = { id: 'plan-a', assignments: [{ task: 'analysis', agent: 'codex', model: 'strong', reason: 'Analyze the risks first' }] } as const
-    const initial = { ...original, assignments: [...original.assignments] }
+    const initial = { ...original, assignments: [
+      { ...original.assignments[0], features: ['Loop ×3'] },
+      { task: 'verify', agent: 'pi' as const, features: ['Goal ≤5'] },
+    ] }
     await act(async () => active.update?.({ ...job, dispatchSummaries: [initial] }))
+    expect(container.textContent).toContain('Team ×2')
+    expect(container.textContent).toContain('Subagent · Loop ×3')
+    expect(container.textContent).toContain('Subagent · Goal ≤5')
     expect(container.querySelector('[aria-label="Dispatch plan"]')?.textContent).toContain('Codex · strong')
     expect(container.textContent).toContain('Analyze the risks first')
     await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
@@ -1236,8 +1616,14 @@ describe('HeadlessBotWorkspace', () => {
     expect(change?.textContent).toContain('Codex · strong →')
     expect(change?.textContent).toContain('PI · magpie/value')
     expect(change?.textContent).toContain('Use a compatible fallback')
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
+      id: 'continued', assignments: [{ task: 'analysis', agent: 'codex', continued: true, features: ['thread/read'] }],
+    }] }))
+    expect(container.textContent).toContain('Continued · thread/read')
+    expect(container.textContent).not.toContain('Subagent · thread/read')
     await act(async () => active.result.resolve({ ...job, status: 'idle', text: 'Finished' }))
     expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
+    expect(container.textContent?.match(/Loop ×3/g)).toHaveLength(1)
   })
 
   const pagedSession: HeadlessSession = {
@@ -1251,6 +1637,64 @@ describe('HeadlessBotWorkspace', () => {
   }
   const renderHistory = (session: HeadlessSession) => render('project-a', '/repo', 'conversation-1', session)
   const earlierButton = () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__message-content > button')!
+
+  it('bounds automatic anchor reads and continues one page per click without losing the anchor', async () => {
+    role = 'ordinary'
+    await renderHistory({ ...pagedSession, olderCursor: undefined })
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperty(transcript, 'scrollHeight', { get: () => transcript.querySelectorAll('article').length * 1000 })
+    transcript.scrollTop = 75
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    window.dispatchEvent(new Event('pagehide'))
+    const key = 'aio:headless-history-position:v1:project-a:history'
+    const anchor = window.localStorage.getItem(key)
+    expect(anchor).toBeTruthy()
+    let page = 0
+    const readSession = vi.fn(async () => {
+      page++
+      return page >= 5 ? { ...pagedSession, olderCursor: undefined } : {
+        ...pagedSession, olderCursor: String(page), messages: [{ role: 'user', text: `page ${page}` }],
+      }
+    })
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    transcript.scrollTop = 10
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    window.dispatchEvent(new Event('pagehide'))
+    expect(window.localStorage.getItem(key)).toBe(anchor)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    await act(async () => earlierButton().click())
+    expect(readSession).toHaveBeenCalledTimes(4)
+    expect(transcript.scrollTop).toBe(1010)
+    await act(async () => earlierButton().click())
+    expect(readSession).toHaveBeenCalledTimes(5)
+    expect(transcript.scrollTop).toBe(75)
+    expect(window.localStorage.getItem(key)).toBe(anchor)
+  })
+
+  it('renews the automatic page limit on show and stops restoring when the reader chooses latest', async () => {
+    role = 'ordinary'
+    const key = 'aio:headless-history-position:v1:project-a:history'
+    window.localStorage.setItem(key, JSON.stringify({ anchor: 'deep', offset: 25, occurrenceFromEnd: 0 }))
+    let page = 0
+    const readSession = vi.fn(async () => ({
+      ...pagedSession, olderCursor: ++page < 10 ? String(page) : undefined,
+    }))
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(pagedSession)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    await render('project-a', '/repo', 'conversation-1', refreshedSession, false)
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(6)
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__latest')!.click())
+    expect(window.localStorage.getItem(key)).toBeNull()
+    await render('project-a', '/repo', 'conversation-1', refreshedSession, false)
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(6)
+  })
 
   it('refreshes paged history and reloads the page containing the reading anchor', async () => {
     role = 'ordinary'
@@ -1646,6 +2090,76 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('.coding-activity__text')?.textContent).toBe('src/')
   })
 
+  const attachment = (name: string, bytes: Uint8Array<ArrayBuffer>, type = 'application/octet-stream') => {
+    const file = new File([bytes], name, { type })
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer })
+    return file
+  }
+
+  const chooseFiles = async (...files: File[]) => {
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(picker, 'files', { configurable: true, value: files })
+    await act(async () => { picker.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+
+  it('sends original PNG bytes and separate raw project files without reading paths in the prompt', async () => {
+    await render('project-a', '/repo', 'project-bot-project-a')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    await chooseFiles(attachment('pixel.png', Uint8Array.from(atob(png), c => c.charCodeAt(0)), 'image/png'),
+      attachment('sample.bin', Uint8Array.of(0, 255, 128)))
+    expect(container.textContent).toContain('sample.bin')
+    await typeAndSend('inspect /repo/other.txt')
+    expect(run.mock.calls[0][0]).toMatchObject({
+      prompt: 'inspect /repo/other.txt',
+      images: [{ type: 'image', mimeType: 'image/png', data: png }],
+    })
+    expect(run.mock.calls[0][0].projectFiles).toEqual([{ name: 'sample.bin', data: 'AP+A' }])
+  })
+
+  it('rejects missing and cumulative oversized files while preserving the 1 MB draft', async () => {
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await chooseFiles(attachment('empty', new Uint8Array()))
+    expect(container.textContent).toContain('Missing attachment')
+    const missingImage = new File(['x'], 'missing.png', { type: 'image/png' })
+    Object.defineProperty(missingImage, 'arrayBuffer', { value: async () => new ArrayBuffer(0) })
+    await chooseFiles(missingImage)
+    expect(container.textContent).toContain('Missing attachment')
+    expect(container.querySelector('.headless-image-strip')).toBeNull()
+    await chooseFiles(attachment('limit.bin', new Uint8Array(1024 * 1024)))
+    await chooseFiles(attachment('extra', Uint8Array.of(1)))
+    expect(container.textContent).toContain('1 MB')
+    expect(run).not.toHaveBeenCalled()
+    await typeAndSend('')
+    expect(run.mock.calls[0][0].projectFiles.map((item: { name: string }) => item.name)).toEqual(['limit.bin'])
+    expect(run.mock.calls[0][0].images).toBeUndefined()
+  })
+
+  it.each([true, false])('only forwards pasted files for project Bot (project=%s)', async (project) => {
+    await render('project-a', '/repo', project ? 'project-bot-project-a' : 'conversation-1')
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: {
+      files: [attachment('notes.txt', Uint8Array.of(65), 'text/plain')], getData: () => '',
+    } })
+    await act(async () => { container.querySelector('[data-testid="headless-bot-input"]')!.dispatchEvent(event) })
+    expect(event.defaultPrevented).toBe(project)
+    await typeAndSend('read notes.txt')
+    expect(run.mock.calls[0][0].projectFiles).toEqual(project ? [{ name: 'notes.txt', data: 'QQ==' }] : undefined)
+  })
+
+  it.each(['QQ==', ''])('recovers project files or blocks missing bytes (%s)', async (data) => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'project-bot-project-a', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [{
+      id: 'file', text: 'inspect', status: 'pending', attachmentNames: ['a.txt'],
+      images: [{ id: 'a', type: 'file', size: 1, name: 'a.txt', data }],
+    }])
+    await render('project-a', '/repo', 'project-bot-project-a')
+    if (data) expect(run.mock.calls[0][0].projectFiles).toEqual([{ name: 'a.txt', data }])
+    else {
+      expect(container.textContent).toContain('Reattach files')
+      expect(run).not.toHaveBeenCalled()
+    }
+  })
+
   const pasteImage = async (name = 'capture.png') => {
     const image = new File([Uint8Array.of(137, 80, 78, 71)], name, { type: 'image/png' })
     Object.defineProperty(image, 'arrayBuffer', { value: async () => Uint8Array.of(137, 80, 78, 71).buffer })
@@ -1657,6 +2171,100 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => container.querySelector('[data-testid="headless-bot-input"]')!.dispatchEvent(event))
     expect(event.defaultPrevented).toBe(true)
   }
+
+  it('saves a busy image follow-up before same-batch unmount and restores it once', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    await render()
+    await typeAndSend('first')
+    await pasteImage()
+    const input = await typeDraft('inspect this')
+    act(() => {
+      input.form!.requestSubmit()
+      expect(loadPendingInputs(window.localStorage, key, 'claude')).toEqual([
+        expect.objectContaining({
+          text: 'inspect this', status: 'pending',
+          images: [expect.objectContaining({ name: 'capture.png', size: 4, data: 'iVBORw==', mimeType: 'image/png' })],
+        }),
+      ])
+      root.unmount()
+    })
+    root = createRoot(container)
+    await render()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({
+      prompt: 'inspect this', images: [{ type: 'image', data: 'iVBORw==', mimeType: 'image/png' }],
+    })
+  })
+
+  it.each([false, true])('retains text and images on storage quota failure (busy=%s)', async (busy) => {
+    await render()
+    if (busy) await typeAndSend('first')
+    await pasteImage()
+    const input = await typeDraft('keep this')
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError')
+    })
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe('keep this')
+    expect(container.querySelector('.headless-image-strip')).not.toBeNull()
+    expect(container.textContent).toContain('not saved')
+    expect(run).toHaveBeenCalledTimes(busy ? 1 : 0)
+    expect(steer).not.toHaveBeenCalled()
+    write.mockRestore()
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe('')
+  })
+
+  it.each(['a'.repeat(1_048_577), '亮'.repeat(700_000)])('retains oversized input before dispatch %#', async (text) => {
+    await render()
+    const input = await typeDraft(text)
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe(text)
+    expect(container.textContent).toContain('Input too large')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('keeps all 50 saved inputs and the rejected draft when the queue is full', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    const entries = Array.from({ length: 50 }, (_, i) => ({ id: String(i), text: String(i), status: 'pending' as const }))
+    expect(savePendingInputs(window.localStorage, key, 'claude', entries, { paused: true })).toBe(true)
+    await render()
+    const input = await typeDraft('one too many')
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe('one too many')
+    expect(loadPendingInputs(window.localStorage, key, 'claude').map(({ id }) => id)).toEqual(entries.map(({ id }) => id))
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('blocks a legacy image input when only its attachment name survived', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'legacy', text: 'inspect', status: 'pending', attachmentNames: ['missing.png'] },
+    ])
+    await render()
+    expect(container.textContent).toContain('Reattach files')
+    expect(container.textContent).not.toContain('Retry text only')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('appends rapid submissions before React commits and preserves the snapshot after effects', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    await render()
+    await typeAndSend('first')
+    const input = await typeDraft('second')
+    const read = () => loadPendingInputs(window.localStorage, key, 'claude')
+    let ids: string[] = []
+    await act(async () => {
+      input.form!.requestSubmit()
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'third')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.form!.requestSubmit()
+      expect(read().map(({ text }) => text)).toEqual(['second', 'third'])
+      ids = read().map(({ id }) => id)
+      expect(new Set(ids).size).toBe(2)
+    })
+    expect(read().map(({ id }) => id)).toEqual(ids)
+  })
 
   it('shows turn timing, copies a reply, and sends an edited prompt while preserving the composer draft', async () => {
     const writeText = vi.fn(async () => undefined)
@@ -1853,6 +2461,54 @@ describe('HeadlessBotWorkspace', () => {
     await complete(2)
     expect(container.textContent).not.toContain('Queued messages')
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Send')
+  })
+
+  it.each([
+    [false, 'completed', 0],
+    [true, 'completed', 1],
+    [true, 'idle', 1],
+    [true, 'cancelled', 1],
+    [true, 'failed', 0],
+  ] as const)('shows the restored Bot queue hint only while a follow-up is waiting (queued=%s, status=%s)', async (queued, status, sends) => {
+    const hint = '上一次任务仍在运行，队列将在它结束后继续发送。'
+    const job: HeadlessJob = {
+      id: 'restored-job', pluginId: 'codex', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'restored output',
+    }
+    const active = vi.fn(async (): Promise<HeadlessActiveTurn[]> => [{ projectId: 'project-a', state: 'running', job }])
+    let emit!: (job: HeadlessJob) => void
+    const headless = window.prime?.headless
+    if (!headless) throw new Error('Missing headless test bridge')
+    Object.assign(headless, {
+      active,
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    await act(async () => root.render(
+      <I18nProvider preference="zh-CN">
+        <HeadlessBotWorkspace projectId="project-a" cwd="/repo" choice="codex" role={job.role} botConversationId="conversation-1" />
+      </I18nProvider>,
+    ))
+    expect(container.textContent).toContain('restored output')
+    if (queued) {
+      await typeAndSend('follow-up')
+      const current = container.querySelector('.headless-bot-message:last-of-type')
+      expect(current?.querySelector('[role="status"]:last-child')?.textContent).toBe(hint)
+      expect(container.querySelector('.headless-bot-workspace__composer')?.textContent).not.toContain(hint)
+    } else {
+      expect(container.textContent).not.toContain(hint)
+    }
+    expect(run).not.toHaveBeenCalled()
+
+    active.mockResolvedValue([])
+    await act(async () => emit({
+      ...job, status, text: 'restored output finished', resume: 'resume-1',
+      error: status === 'failed' ? 'network disconnected' : undefined,
+    }))
+    expect(container.textContent).toContain('finished')
+    expect(container.textContent).not.toContain(hint)
+    expect(run).toHaveBeenCalledTimes(sends)
+    if (sends) expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'follow-up', resume: 'resume-1' })
+    if (status === 'failed') expect(container.querySelector('.headless-bot-workspace__queue-paused')).not.toBeNull()
   })
 
   it('waits for a turn left running after reopening, then sends the queued follow-up', async () => {

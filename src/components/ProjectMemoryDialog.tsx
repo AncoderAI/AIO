@@ -7,7 +7,7 @@ import './ProjectMemoryDialog.css'
 type Page = { path: string; excerpt: string; updatedAt: number }
 type Revision = { version: number; updatedAt: number; content: string | null }
 type Results<T> = { items: T[]; hasMore: boolean }
-type Filter = { action: 'list' | 'search'; value: string; offset: number }
+type Filter = { action: 'list' | 'search' | 'deleted'; value: string; offset: number }
 type Editor = {
   path: string
   content: string
@@ -34,21 +34,51 @@ type Settings = {
   lastTokens: number
 }
 
+// Keep one project and only the first ten excerpts in renderer memory.
+type Preview = { id: string; rows?: Results<Page>; pending?: Promise<Results<Page>>; loaded: number }
+let preview: Preview | undefined
+
+function cachedPage(id: string) {
+  return preview?.id === id && Date.now() - preview.loaded < 30_000 ? preview.rows : undefined
+}
+
+function firstPage(id: string) {
+  if (preview?.id !== id) preview = { id, loaded: 0 }
+  const slot = preview
+  if (!slot.pending) {
+    slot.pending = request<Results<Page>>(id, { action: 'list', offset: 0 })
+      .then(rows => {
+        slot.loaded = Date.now()
+        slot.rows = rows
+        return rows
+      }).finally(() => { slot.pending = undefined })
+  }
+  return slot.pending
+}
+
+export function prewarmMemory(id?: string) {
+  if (id && !cachedPage(id)) void firstPage(id).catch(() => {})
+}
+
 function request<T>(id: string, data: Record<string, unknown>): Promise<T> {
+  if (preview?.id === id && ['put', 'restore', 'sync', 'delete'].includes(String(data.action))) preview = undefined
   const projects = window.prime?.projects
   if (!projects?.memory) return Promise.reject(new Error('项目记忆接口不可用 / Project memory unavailable'))
   return projects.memory(id, data) as Promise<T>
 }
 
-function MemorySettings({ id, label }: { id: string; label(zh: string, en: string): string }) {
+function MemorySettings({ id, label, page = false }: { page?: boolean; id: string; label(zh: string, en: string): string }) {
+  const [retry, setRetry] = useState(0)
   const [expanded, setExpanded] = useState(false)
+  const loadSettings = page || expanded
   const [settings, setSettings] = useState<Settings>()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
-    if (!expanded) return
+    if (!loadSettings) return
+    setError('')
     let active = true
     request<Settings>(id, { action: 'settings' })
       .then((result) => {
@@ -60,20 +90,16 @@ function MemorySettings({ id, label }: { id: string; label(zh: string, en: strin
     return () => {
       active = false
     }
-  }, [expanded, id])
+  }, [loadSettings, id, retry])
 
-  async function configure(form: HTMLFormElement) {
-    const data = new FormData(form)
+  async function configure(values: Pick<Settings, 'enabled' | 'managerBudget' | 'botBudget' | 'strategy'>) {
     setSaving(true)
     setError('')
     setSaved(false)
     try {
       const result = await request<Settings>(id, {
         action: 'configure',
-        enabled: data.has('enabled'),
-        managerBudget: Number(data.get('managerBudget')),
-        botBudget: Number(data.get('botBudget')),
-        strategy: data.get('strategy'),
+        ...values,
       })
       setSettings(result)
       setSaved(true)
@@ -86,13 +112,30 @@ function MemorySettings({ id, label }: { id: string; label(zh: string, en: strin
 
   return (
     <div className="project-memory__settings">
+      {page && (
+        <div className="memory-page__toggle">
+          <div>
+            <strong>{label('启用项目记忆', 'Enable project memory')}</strong>
+            <p>{label('自动提取并召回项目约定。关闭后仍可查看和编辑已有记忆。', 'Automatically capture and recall project decisions. Existing notes remain available when off.')}</p>
+          </div>
+          {settings ? (
+            <button type="button" role="switch" aria-label={label('启用项目记忆', 'Enable project memory')}
+              aria-checked={settings.enabled} disabled={saving}
+              onClick={() => void configure({ enabled: !settings.enabled, managerBudget: settings.managerBudget,
+                botBudget: settings.botBudget, strategy: settings.strategy })}>
+              <span />
+            </button>
+          ) : error ? <button type="button" className="button" onClick={() => setRetry(n => n + 1)}>{label('重试', 'Retry')}</button>
+            : <span role="status">{label('读取中…', 'Loading…')}</span>}
+        </div>
+      )}
       <button
         className="button"
         type="button"
         aria-expanded={expanded}
-        disabled={saving}
+        disabled={saving || (page && !settings)}
         onClick={() => {
-          setSettings(undefined)
+          if (!page) setSettings(undefined)
           setError('')
           setSaved(false)
           setExpanded(!expanded)
@@ -113,15 +156,23 @@ function MemorySettings({ id, label }: { id: string; label(zh: string, en: strin
           onChange={() => setSaved(false)}
           onSubmit={(event) => {
             event.preventDefault()
-            void configure(event.currentTarget)
+            const data = new FormData(event.currentTarget)
+            void configure({
+              enabled: page ? settings.enabled : data.has('enabled'),
+              managerBudget: Number(data.get('managerBudget')),
+              botBudget: Number(data.get('botBudget')),
+              strategy: data.get('strategy') as Settings['strategy'],
+            })
           }}
         >
           <fieldset disabled={saving}>
+            {!page && <>
             <label className="project-memory__bar">
               <input type="checkbox" name="enabled" defaultChecked={settings.enabled} />
               {label('自动召回与提取', 'Automatic recall and extraction')}
             </label>
             <p>{label('关闭后仍可手动管理记忆。', 'You can still manage memory manually when this is off.')}</p>
+            </>}
             <div className="project-memory__budgets">
               {(['managerBudget', 'botBudget'] as const).map((name) => (
                 <label key={name} className="field">
@@ -164,7 +215,7 @@ function MemorySettings({ id, label }: { id: string; label(zh: string, en: strin
   )
 }
 
-export function ProjectMemoryDialog({ project, onClose }: { project: ProjectRecord; onClose(): void }) {
+export function ProjectMemoryDialog({ project, onClose }: { project: ProjectRecord; onClose?(): void }) {
   const { locale } = useI18n()
   const label = (zh: string, en: string) => (locale.startsWith('zh') ? zh : en)
   const [input, setInput] = useState('')
@@ -177,8 +228,19 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
     path: string
     offset: number
   } | null>(null)
-  const [pages, setPages] = useState<Results<Page>>()
+  const [pages, setPages] = useState<Results<Page> | undefined>(() => onClose ? undefined : cachedPage(project.id))
   const [revisions, setRevisions] = useState<HistoryResults>()
+  const [selectedVersion, setSelectedVersion] = useState<number>()
+  const [revisionText, setRevisionText] = useState<string>()
+  useEffect(() => {
+    setRevisionText(undefined)
+    if (!history || !selectedVersion || onClose) return
+    let active = true
+    request<{ content: string }>(project.id, { action: 'revision', path: history.path, version: selectedVersion })
+      .then(row => { if (active) setRevisionText(row.content) })
+      .catch(reason => { if (active) setError(String(reason)) })
+    return () => { active = false }
+  }, [history, selectedVersion, project.id, onClose])
   const [completed, setCompleted] = useState('')
   const [editor, setEditor] = useState<Editor | null>(null)
   const [directory, setDirectory] = useState('')
@@ -198,24 +260,27 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
   useEffect(() => {
     if (editor) return
     let active = true
-    setBusy(true)
+    const { action, value, offset } = filter
+    const initial = !onClose && !history && action === 'list' && !value && !offset
+    const cached = initial ? cachedPage(project.id) : undefined
+    setBusy(!cached)
     setError('')
     setRevisions(undefined)
-    setPages(undefined)
-    const { action, value, offset } = filter
+    setSelectedVersion(undefined)
+    setPages(cached)
     const load = history
       ? request<HistoryResults>(project.id, {
-          action: 'history',
+          action: onClose ? 'history' : 'versions',
           ...history,
         }).then((data) => {
           checkedVersion(data.currentVersion, 0)
           if (active) setRevisions(data)
         })
-      : request<Results<Page>>(project.id, {
+      : (initial ? firstPage(project.id) : request<Results<Page>>(project.id, {
           action,
           offset,
           ...(action === 'search' ? { query: value } : value ? { path: value } : {}),
-        }).then((data) => {
+        })).then((data) => {
           if (active) setPages(data)
         })
     load
@@ -226,7 +291,7 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
         if (active) setError(String(reason))
       })
       .finally(() => {
-        if (active) setBusy(false)
+        if (active && !cached) setBusy(false)
       })
     return () => {
       active = false
@@ -311,12 +376,7 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
     setHistory({ path, offset: 0 })
   }
 
-  return (
-    <Modal
-      title={`${label('项目记忆', 'Project memory')} · ${project.name}`}
-      closeDisabled={busy}
-      onClose={() => (confirmation ? setConfirmation(null) : leave(onClose))}
-    >
+  const content = (
       <div className="project-memory">
         {confirmation && (
           <div className="project-memory__bar" role="alertdialog" aria-label={confirmation.message}>
@@ -440,14 +500,22 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
                     </strong>
                   </div>
                   {revisions?.items.map((item) => (
-                    <details key={item.version}>
+                    <details key={item.version} {...(!onClose && {
+                      open: selectedVersion === item.version,
+                      onToggle: (event: React.SyntheticEvent<HTMLDetailsElement>) => {
+                        const open = event.currentTarget.open
+                        setSelectedVersion(previous => open ? item.version : previous === item.version ? undefined : previous)
+                      },
+                    })}>
                       <summary>
                         v{item.version} · {new Date(item.updatedAt).toLocaleString(locale)}{' '}
                         {item.content === null && label('已删除', 'Deleted')}
                       </summary>
                       {item.content !== null && (
                         <>
-                          <pre>{item.content}</pre>
+                          {onClose ? <pre>{item.content}</pre> : selectedVersion === item.version && (
+                            <pre>{revisionText ?? (error ? '' : label('读取中…', 'Loading…'))}</pre>
+                          )}
                           <button
                             type="button"
                             className="button"
@@ -478,7 +546,7 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
                 </>
               ) : (
                 <>
-                  <MemorySettings key={project.id} id={project.id} label={label} />
+                  {onClose && <MemorySettings key={project.id} id={project.id} label={label} />}
                   <form
                     className="project-memory__bar"
                     onSubmit={(e) => {
@@ -510,8 +578,13 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
                     <button type="button" className="button" onClick={() => browse('list', '')}>
                       {label('全部页面', 'All pages')}
                     </button>
+                    {!onClose && (
+                      <button type="button" className="button" aria-pressed={filter.action === 'deleted'}
+                        onClick={() => browse('deleted', '')}>{label('已删除', 'Deleted')}</button>
+                    )}
                     <strong>
-                      {filter.action === 'search' ? label('搜索结果', 'Results') : '/'} {filter.value}
+                      {filter.action === 'search' ? label('搜索结果', 'Results') :
+                        filter.action === 'deleted' ? label('已删除页面', 'Deleted pages') : '/'} {filter.value}
                     </strong>
                     <button
                       type="button"
@@ -537,6 +610,7 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
                           setDirectory('')
                           const result = await request<{ directory: string }>(project.id, { action: 'sync' })
                           setDirectory(result.directory)
+                          paginate(0)
                         })
                       }
                     >
@@ -553,15 +627,12 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
                       type="button"
                       key={page.path}
                       className="project-memory__page"
-                      onClick={() =>
-                        void run(async () => {
-                          setEditor(await readPage(page.path))
-                        })
-                      }
+                      onClick={() => filter.action === 'deleted' ? showHistory(page.path) :
+                        void run(async () => { setEditor(await readPage(page.path)) })}
                     >
                       <strong>{page.path}</strong>
                       <time>{new Date(page.updatedAt).toLocaleString(locale)}</time>
-                      <span>{page.excerpt}</span>
+                      <span>{filter.action === 'deleted' ? label('查看历史版本', 'View history') : page.excerpt}</span>
                     </button>
                   ))}
                 </>
@@ -596,6 +667,21 @@ export function ProjectMemoryDialog({ project, onClose }: { project: ProjectReco
           )}
         </fieldset>
       </div>
+  )
+  if (!onClose) return (
+    <section className="memory-page">
+      <h1>{label('项目记忆', 'Project memory')} · {project.name}</h1>
+      <MemorySettings key={project.id} id={project.id} label={label} page />
+      {content}
+    </section>
+  )
+  return (
+    <Modal
+      title={`${label('项目记忆', 'Project memory')} · ${project.name}`}
+      closeDisabled={busy}
+      onClose={() => (confirmation ? setConfirmation(null) : leave(onClose))}
+    >
+      {content}
     </Modal>
   )
 }

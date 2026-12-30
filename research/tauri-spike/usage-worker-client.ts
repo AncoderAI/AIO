@@ -47,9 +47,9 @@ export function createUsageWorker(entry: string, idleMs = 10_000) {
   }
 
   return {
-    async query(query?: UsageQuery) {
+    async query(query?: UsageQuery, scope?: import('./project-bot/usage').UsageScope) {
       if (closed) throw new Error('Workbench closed')
-      const pageSize = query?.refresh && isDefaultUsageView(query) ? query.pageSize ?? 50 : undefined
+      const pageSize = !scope && query?.refresh && isDefaultUsageView(query) ? query.pageSize ?? 50 : undefined
       if (pageSize !== undefined) {
         const inFlight = defaultRefreshes.get(pageSize)
         if (inFlight) return inFlight
@@ -60,7 +60,7 @@ export function createUsageWorker(entry: string, idleMs = 10_000) {
       const task = new Promise<UsageResult>((resolve, reject) => {
         pending.set(id, { resolve, reject })
         try {
-          worker.send({ id, query }, (error) => {
+          worker.send({ id, query, scope }, (error) => {
             if (error) stop(worker, error)
           })
         } catch (error) {

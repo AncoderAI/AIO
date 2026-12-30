@@ -24,18 +24,105 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// cli-plugins/diagnostic-tail.ts
+// <define:AIO_PROJECT_TOOLS>
+var init_define_AIO_PROJECT_TOOLS = __esm({
+  "<define:AIO_PROJECT_TOOLS>"() {
+  }
+});
+
+// electron/main/validation.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+var init_validation = __esm({
+  "electron/main/validation.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
+  }
+});
+
+// research/tauri-spike/cli-plugins/claude/command.ts
+function schemaPrefix(input) {
+  let depth = 0;
+  if (input.startsWith("{")) {
+    for (const token of input.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
+      if (token[0] === "{") depth++;
+      if (token[0] !== "}" || --depth !== 0) continue;
+      const schema = input.slice(0, token.index + 1);
+      if (input.length > schema.length && !/\s/.test(input[schema.length])) break;
+      try {
+        JSON.parse(schema);
+      } catch {
+        break;
+      }
+      return schema;
+    }
+  }
+  throw new TypeError("Expected a JSON object for --json-schema");
+}
+function parseClaudeCommand(command) {
+  const flags = [];
+  let prompt = command.trimStart();
+  while (prompt.startsWith("-")) {
+    if (/^--\s/.test(prompt)) {
+      prompt = prompt.slice(3);
+      break;
+    }
+    const match = /^(--agent|--effort|--max-budget-usd|--max-turns|--json-schema)\s+/.exec(prompt);
+    if (!match) throw new TypeError("Unknown or incomplete Claude Code option");
+    const [, flag] = match;
+    prompt = prompt.slice(match[0].length);
+    const value = flag === "--json-schema" ? schemaPrefix(prompt) : /^\S+/.exec(prompt)?.[0] ?? "";
+    const valid = flag === "--agent" ? /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,255}$/.test(value) : flag === "--effort" ? /^(low|medium|high|xhigh|max)$/.test(value) : flag === "--max-turns" ? /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) : flag === "--json-schema" || /^\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)) && Number(value) > 0;
+    if (!valid || flags.includes(flag)) throw new TypeError(`Invalid or duplicate Claude Code option: ${flag}`);
+    flags.push(flag, value);
+    prompt = prompt.slice(value.length).trimStart();
+  }
+  const nativeCommand = /^\/(?:context|list-agents)$|^\/compact(?:\s|$)|^\/goal\s+\S/.test(prompt.trim());
+  if (!nativeCommand && (!flags.length || !prompt.trim() || prompt.trimStart().startsWith("/"))) {
+    throw new TypeError("Expected /context, /list-agents, /compact [instructions], /goal objective, or Claude Code options and a prompt");
+  }
+  return { flags, prompt, nativeCommand };
+}
+function claudeFeatures(operation) {
+  const features = [];
+  let parsed;
+  try {
+    parsed = parseClaudeCommand(operation);
+  } catch {
+    return features;
+  }
+  const { flags, prompt, nativeCommand } = parsed;
+  for (let i = 0; i < flags.length; i += 2) {
+    if (flags[i] === "--agent") features.push("Agent");
+    if (flags[i] === "--effort") features.push(`Thinking \xB7 ${flags[i + 1]}`);
+    if (flags[i] === "--json-schema") features.push("JSON Schema");
+    if (flags[i] === "--max-turns") features.push(`Turns \u2264${flags[i + 1]}`);
+  }
+  if (nativeCommand) {
+    const name = prompt.trim().slice(1).split(/\s/, 1)[0];
+    features.push(name === "goal" ? "Goal" : name);
+  }
+  return features;
+}
+var init_command = __esm({
+  "research/tauri-spike/cli-plugins/claude/command.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
+  }
+});
+
+// research/tauri-spike/cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
   const remaining = limit - tail.length;
   return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
 }
 var init_diagnostic_tail = __esm({
-  "cli-plugins/diagnostic-tail.ts"() {
+  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
-// ../../electron/main/lib/async.ts
+// electron/main/lib/async.ts
 function createAdmissionQueue(options) {
   if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
   if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
@@ -100,11 +187,12 @@ function createAdmissionQueue(options) {
   };
 }
 var init_async = __esm({
-  "../../electron/main/lib/async.ts"() {
+  "electron/main/lib/async.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
-// ../../electron/main/process-utils.ts
+// electron/main/process-utils.ts
 function safeChildEnvironment(extra = {}, options = {}) {
   const env = { ...process.env, ...extra };
   for (const key of [
@@ -123,7 +211,8 @@ function safeChildEnvironment(extra = {}, options = {}) {
 }
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
-  "../../electron/main/process-utils.ts"() {
+  "electron/main/process-utils.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
     PROCESS_QUEUE_LIMIT = 64;
@@ -137,16 +226,7 @@ var init_process_utils = __esm({
   }
 });
 
-// ../../electron/main/validation.ts
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-var init_validation = __esm({
-  "../../electron/main/validation.ts"() {
-  }
-});
-
-// ../../src/lib/coding-activities.ts
+// src/lib/coding-activities.ts
 function fileToolDetails(name, args) {
   if (!args || typeof args !== "object") return {};
   const input = args;
@@ -159,13 +239,14 @@ function fileToolDetails(name, args) {
 }
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
-  "../../src/lib/coding-activities.ts"() {
+  "src/lib/coding-activities.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
 });
 
-// ../../src/lib/terminal-context.ts
+// src/lib/terminal-context.ts
 function splitTerminalContextBlock(text) {
   const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
   const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
@@ -183,7 +264,8 @@ function splitTerminalContextBlock(text) {
 }
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
-  "../../src/lib/terminal-context.ts"() {
+  "src/lib/terminal-context.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
     LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
@@ -193,7 +275,7 @@ var init_terminal_context = __esm({
   }
 });
 
-// ../../src/lib/coding-task-summary.ts
+// src/lib/coding-task-summary.ts
 function summarizeCodingTask(value) {
   const characters = [];
   let pendingSpace = false;
@@ -223,17 +305,19 @@ function summarizeCodingTask(value) {
 }
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
-  "../../src/lib/coding-task-summary.ts"() {
+  "src/lib/coding-task-summary.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
 });
 
-// cli-plugins/claude/coding.ts
+// research/tauri-spike/cli-plugins/claude/coding.ts
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
-  runClaude: () => runClaude
+  runClaude: () => runClaude,
+  runClaudeCommand: () => runClaudeCommand
 });
 function abortError() {
   const error = new Error("Claude Code turn was cancelled");
@@ -269,10 +353,11 @@ async function botSettingsFile() {
   await (0, import_promises.writeFile)(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: "utf8", mode: 384 });
   return path;
 }
-async function commandArgs(turn) {
+async function commandArgs(turn, options) {
   const { nativeId, model } = turn;
   const bot = turn.role === "bot";
-  const tools = bot ? "Read,Glob,Grep,Edit,Write,Bash,Agent,Skill" : "Read,Glob,Grep,Edit,Write,Bash";
+  if (turn.diffReview && (bot || nativeId || options)) throw new Error("Review requires a fresh isolated turn");
+  const tools = turn.diffReview ? "" : bot ? "Read,Glob,Grep,Edit,Write,Bash,Agent,Skill" : "Read,Glob,Grep,Edit,Write,Bash";
   const args = [
     "-p",
     "--input-format",
@@ -282,13 +367,12 @@ async function commandArgs(turn) {
     "--include-partial-messages",
     "--verbose",
     "--permission-mode",
-    "bypassPermissions",
+    turn.diffReview ? "dontAsk" : "bypassPermissions",
     "--permission-prompts",
     "none",
     "--tools",
     tools,
-    "--allowedTools",
-    tools,
+    ...turn.diffReview ? ["--no-session-persistence"] : ["--allowedTools", tools],
     "--strict-mcp-config",
     "--mcp-config",
     '{"mcpServers":{}}'
@@ -300,8 +384,10 @@ async function commandArgs(turn) {
     if (settingsFile) args.push("--settings", settingsFile);
     else args.push("--settings", '{"hooks":{}}');
   } else {
-    args.push("--safe-mode", "--disable-slash-commands");
-    const settings = claudeSettingsPath();
+    args.push("--safe-mode");
+    if (!options?.nativeCommand) args.push("--disable-slash-commands");
+    if (turn.diffReview) args.push("--setting-sources", "", "--settings", '{"hooks":{}}');
+    const settings = turn.diffReview ? void 0 : claudeSettingsPath();
     if (settings) {
       try {
         if ((await (0, import_promises.stat)(settings)).isFile()) args.push("--settings", settings);
@@ -312,6 +398,7 @@ async function commandArgs(turn) {
   }
   if (model) args.push("--model", model);
   if (nativeId) args.push("--resume", nativeId);
+  if (options) args.push(...options.flags);
   return { args, ...settingsFile ? { settingsFile } : {} };
 }
 function boundedError(value) {
@@ -471,18 +558,34 @@ function createClaudeRunner(options = {}) {
     }
   };
 }
-async function runClaude(turn) {
+async function runOnce(turn, options) {
   validateTurn(turn);
-  const connection = await ClaudeConnection.start(turn);
+  const connection = await ClaudeConnection.start(turn, void 0, options);
   try {
     return await connection.run(turn);
   } finally {
     await connection.close();
   }
 }
+async function runClaude(turn) {
+  return runOnce(turn);
+}
+async function runClaudeCommand(turn, command, decorate) {
+  const { flags, prompt, nativeCommand } = parseClaudeCommand(command);
+  const input = nativeCommand ? { ...turn, prompt: prompt.trim(), onSteerReady: void 0 } : { ...turn, prompt: decorate?.(prompt) ?? prompt };
+  const receipt = await runOnce(input, { flags, nativeCommand });
+  if (flags.includes("--json-schema")) {
+    if (!receipt.finalText) throw new Error("Claude Code returned no structured output");
+    JSON.parse(receipt.finalText);
+    return { ...receipt, text: receipt.finalText };
+  }
+  return receipt;
+}
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
-  "cli-plugins/claude/coding.ts"() {
+  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
+    init_command();
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
     import_promises = require("node:fs/promises");
@@ -592,8 +695,8 @@ var init_coding = __esm({
       _sessionId;
       closed = false;
       lastUsed = Date.now();
-      static async start(turn, onLaunch) {
-        const command = await commandArgs(turn);
+      static async start(turn, onLaunch, options) {
+        const command = await commandArgs(turn, options);
         if (turn.signal.aborted) {
           if (command.settingsFile) await (0, import_promises.unlink)(command.settingsFile).catch(() => void 0);
           throw abortError();
@@ -789,7 +892,7 @@ var init_coding = __esm({
         }
         if (message.type !== "result") return;
         active.resultFailed = message.is_error === true || message.subtype !== "success";
-        active.resultText = typeof message.result === "string" ? message.result : "";
+        active.resultText = !active.resultFailed && message.structured_output != null ? JSON.stringify(message.structured_output) : typeof message.result === "string" ? message.result : "";
         if (Array.isArray(message.errors)) {
           active.resultError = boundedError(message.errors.find((value) => typeof value === "string") ?? "");
         }
@@ -874,7 +977,7 @@ var init_coding = __esm({
   }
 });
 
-// system-proxy.ts
+// research/tauri-spike/system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -930,42 +1033,81 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "system-proxy.ts"() {
+  "research/tauri-spike/system-proxy.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
   }
 });
 
-// cli-plugins/codex/coding.ts
+// research/tauri-spike/cli-plugins/codex/coding.ts
 var coding_exports2 = {};
 __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
   createCodexRunner: () => createCodexRunner,
   listCodexHeadlessModels: () => listCodexHeadlessModels,
-  runCodex: () => runCodex
+  runCodex: () => runCodex,
+  runCodexCommand: () => runCodexCommand
 });
 async function listCodexHeadlessModels(executable, cwd) {
   await Promise.all([requireFile(executable), requireDirectory(cwd)]);
   const client = await spawnClient(executable, cwd, MAX_STDERR_BYTES2);
   try {
-    await client.initialize({ signal: new AbortController().signal });
-    return await client.listModels();
+    const turn = { signal: new AbortController().signal };
+    await client.initialize(turn);
+    return await client.listModels(turn);
   } finally {
     await client.dispose();
   }
 }
 async function runCodex(turn) {
+  return runOnce2(turn);
+}
+async function runCodexCommand(turn, command, decorate) {
+  if (turn.nativeId !== void 0 && !/^[\w-]{1,256}$/.test(turn.nativeId)) {
+    throw new CodexAdapterError("invalid-input", "Codex commands require an existing session");
+  }
+  const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s+(\S[\s\S]*)$/.exec(command);
+  if (think) {
+    const [, codexReasoningEffort, body] = think;
+    return runOnce2({ ...turn, codexReasoningEffort, prompt: decorate ? decorate(body) : body }, turn.nativeId ? "think" : void 0);
+  }
+  if (!turn.nativeId) throw new CodexAdapterError("invalid-input", "Codex queries require an existing session");
+  if (command === "thread/read" || command === "skills/list" || command === "model/list" || command === "experimentalFeature/list" || command === "account/rateLimits/read") {
+    return runOnce2({ ...turn, prompt: command }, command);
+  }
+  throw new CodexAdapterError("invalid-input", "Use /codex think <level> <prompt> or a supported Codex query");
+}
+function rateWindow(value) {
+  if (!value || !Number.isFinite(value.usedPercent)) return null;
+  return {
+    usedPercent: value.usedPercent,
+    windowDurationMins: Number.isFinite(value.windowDurationMins) ? value.windowDurationMins : null,
+    resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null
+  };
+}
+async function runOnce2(turn, command) {
   validateTurn2(turn);
   if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)]);
   const client = await spawnClient(turn.executable, turn.cwd, MAX_STDERR_BYTES2, turn.environment);
   try {
     await client.initialize(turn);
+    if (command === "think") {
+      if (!turn.nativeId) throw new CodexAdapterError("invalid-input", "Codex thinking requires an existing session");
+      await client.sessionSummary(turn, turn.nativeId, "thread/read");
+    } else if (command && turn.nativeId) {
+      const text = JSON.stringify(await client.sessionSummary(turn, turn.nativeId, command));
+      turn.onDelta(text);
+      return { nativeId: turn.nativeId, text, finalText: text };
+    }
     const nativeId = await client.openThread(turn);
     return await client.runTurn(turn, nativeId);
   } catch (error) {
-    throw normalizeError(error, turn);
+    const failure = normalizeError(error, turn);
+    if (command && failure.code !== "invalid-input") throw new CodexAdapterError(failure.code, "Codex " + command + " failed");
+    throw failure;
   } finally {
     await client.dispose();
   }
@@ -1161,6 +1303,9 @@ function normalizeError(error, turn) {
   if (turn.signal.aborted) return new CodexAdapterError("aborted", abortMessage(turn.signal), { cause: error });
   return new CodexAdapterError("protocol", errorMessage(error), { cause: error });
 }
+function sameDirectory(path, cwd) {
+  return typeof path === "string" && (0, import_node_path4.isAbsolute)(path) && (0, import_node_path4.relative)(cwd, path) === "";
+}
 function pathContains(root, candidate) {
   if (root === candidate) return true;
   const path = (0, import_node_path4.relative)(root, candidate);
@@ -1203,7 +1348,8 @@ async function killWindowsTree(pid) {
 }
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
-  "cli-plugins/codex/coding.ts"() {
+  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
     import_node_path4 = require("node:path");
@@ -1267,6 +1413,9 @@ var init_coding2 = __esm({
       disposed = false;
       initialized = false;
       activeTurn;
+      // Keep settled IDs until turn teardown so replay cannot reopen a decision.
+      approvalCleanup = /* @__PURE__ */ new Map();
+      earlyApprovals = /* @__PURE__ */ new Map();
       abortListener;
       get pid() {
         return this.child.pid;
@@ -1285,12 +1434,61 @@ var init_coding2 = __esm({
         this.notify("initialized", {});
         this.initialized = true;
       }
-      async listModels() {
+      async sessionSummary(turn, threadId, command) {
+        this.phase = "thread";
+        const result = await this.startupRequest(turn, "thread/read", { threadId, includeTurns: false }, REQUEST_TIMEOUT_MS);
+        const thread = result?.thread;
+        if (thread?.id !== threadId || !sameDirectory(thread.cwd, turn.cwd)) {
+          throw new CodexAdapterError("invalid-input", "Codex thread or project does not match the session");
+        }
+        if (command === "thread/read") {
+          return {
+            id: threadId,
+            cwd: turn.cwd,
+            status: readString(thread, ["status", "type"]),
+            createdAt: typeof thread.createdAt === "number" ? thread.createdAt : void 0,
+            updatedAt: typeof thread.updatedAt === "number" ? thread.updatedAt : void 0
+          };
+        }
+        if (command === "model/list") {
+          return (await this.listModels(turn)).map(({ model, isDefault, defaultReasoningEffort }) => ({ model, isDefault, defaultReasoningEffort }));
+        }
+        if (command === "account/rateLimits/read") {
+          const result2 = await this.startupRequest(turn, command, { excludeResetCreditDetails: true }, REQUEST_TIMEOUT_MS);
+          if (!result2?.rateLimits) throw new CodexAdapterError("protocol", "Invalid Codex rate limits");
+          return { primary: rateWindow(result2.rateLimits.primary), secondary: rateWindow(result2.rateLimits.secondary) };
+        }
+        if (command === "experimentalFeature/list") {
+          const features = [];
+          const cursors = /* @__PURE__ */ new Set();
+          let cursor;
+          do {
+            const page = await this.startupRequest(turn, command, { limit: 100, cursor }, REQUEST_TIMEOUT_MS);
+            if (!Array.isArray(page?.data)) throw new CodexAdapterError("protocol", "Invalid Codex features");
+            for (const feature of page.data) {
+              if (typeof feature?.name === "string" && /^[\w.-]{1,128}$/.test(feature.name) && typeof feature.enabled === "boolean") {
+                features.push({ name: feature.name, enabled: feature.enabled });
+              }
+            }
+            cursor = page.nextCursor ?? void 0;
+            if (cursor && (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 100)) {
+              throw new CodexAdapterError("protocol", "Invalid Codex feature cursor");
+            }
+            if (cursor) cursors.add(cursor);
+          } while (cursor);
+          return features;
+        }
+        const catalog = await this.startupRequest(turn, "skills/list", { cwds: [turn.cwd] }, REQUEST_TIMEOUT_MS);
+        const entry = Array.isArray(catalog?.data) && catalog.data.find((item) => sameDirectory(item?.cwd, turn.cwd));
+        if (!entry || !Array.isArray(entry.skills)) throw new CodexAdapterError("protocol", "Invalid Codex skills catalog");
+        return entry.skills.filter((skill) => typeof skill?.name === "string" && typeof skill.enabled === "boolean").map(({ name, enabled }) => ({ name, enabled }));
+      }
+      async listModels(turn) {
         const models = /* @__PURE__ */ new Map();
         const cursors = /* @__PURE__ */ new Set();
         let cursor;
         do {
-          const result = await this.request("model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
+          const result = await this.startupRequest(turn, "model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
           if (!Array.isArray(result?.data)) throw new CodexAdapterError("protocol", "Codex returned an invalid model catalog");
           for (const entry of result.data) {
             if (!entry || entry.hidden === true || typeof entry.model !== "string" || !entry.model.trim()) continue;
@@ -1325,14 +1523,14 @@ var init_coding2 = __esm({
             threadId: turn.nativeId,
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: "never",
-            sandbox: "danger-full-access",
+            approvalPolicy: turn.onApproval ? "on-request" : "never",
+            sandbox: turn.onApproval ? "workspace-write" : "danger-full-access",
             excludeTurns: true
           } : {
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: "never",
-            sandbox: "danger-full-access",
+            approvalPolicy: turn.onApproval ? "on-request" : "never",
+            sandbox: turn.onApproval ? "workspace-write" : "danger-full-access",
             ephemeral: false
           },
           REQUEST_TIMEOUT_MS
@@ -1351,7 +1549,8 @@ var init_coding2 = __esm({
         const onAbort = () => this.fail(new CodexAdapterError("aborted", "Codex " + this.phase + " cancelled: " + abortMessage(turn.signal)));
         turn.signal.addEventListener("abort", onAbort, { once: true });
         try {
-          if (turn.signal.aborted) onAbort();
+          if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
+          if (this.terminalError) throw this.terminalError;
           return await this.request(method, params, timeoutMs);
         } finally {
           turn.signal.removeEventListener("abort", onAbort);
@@ -1383,8 +1582,8 @@ var init_coding2 = __esm({
             model: turn.model,
             effort: turn.codexReasoningEffort,
             cwd: turn.cwd,
-            approvalPolicy: "never",
-            sandboxPolicy: { type: "dangerFullAccess" },
+            approvalPolicy: turn.onApproval ? "on-request" : "never",
+            sandboxPolicy: turn.onApproval ? { type: "workspaceWrite" } : { type: "dangerFullAccess" },
             input: [
               { type: "text", text: turn.prompt, text_elements: [] },
               ...(turn.images ?? []).map((image) => ({
@@ -1396,6 +1595,10 @@ var init_coding2 = __esm({
           const turnId = readString(result, ["turn", "id"]);
           if (!turnId) throw new CodexAdapterError("protocol", "Codex did not return a turn id");
           this.turnId = turnId;
+          for (const [id, request2] of this.earlyApprovals) {
+            this.earlyApprovals.delete(id);
+            this.handleServerRequest(request2);
+          }
           turn.onProgress?.("waiting");
           if (turn.signal.aborted) {
             throw new CodexAdapterError("aborted", "Codex turn cancelled: " + abortMessage(turn.signal));
@@ -1432,6 +1635,9 @@ var init_coding2 = __esm({
           if (this.abortListener) turn.signal.removeEventListener("abort", this.abortListener);
           this.abortListener = void 0;
           this.activeTurn = void 0;
+          for (const cleanup of this.approvalCleanup.values()) cleanup?.();
+          this.approvalCleanup.clear();
+          this.earlyApprovals.clear();
           this.turnId = void 0;
           this.turnCompletion = void 0;
         }
@@ -1523,7 +1729,7 @@ var init_coding2 = __esm({
       }
       handleMessage(message) {
         if (message.id !== void 0 && message.method) {
-          this.denyServerRequest(message);
+          this.handleServerRequest(message);
           return;
         }
         if (typeof message.id === "number") {
@@ -1540,6 +1746,15 @@ var init_coding2 = __esm({
         }
         if (!message.method) return;
         const params = message.params;
+        if (message.method === "serverRequest/resolved" && params?.threadId === this.threadId) {
+          const id = params?.requestId;
+          if (this.activeTurn?.onApproval && this.threadId && (typeof id === "number" || typeof id === "string")) {
+            this.earlyApprovals.delete(id);
+            this.approvalCleanup.get(id)?.();
+            this.approvalCleanup.set(id, void 0);
+          }
+          return;
+        }
         if (message.method === "model/rerouted" && params?.threadId === this.threadId) this.actualModel = void 0;
         if (message.method === "error") {
           if (params?.threadId && params.threadId !== this.threadId || this.turnId && params?.turnId && params.turnId !== this.turnId) return;
@@ -1684,9 +1899,38 @@ var init_coding2 = __esm({
           completion.resolve({ nativeId: this.threadId, text, finalText, ...this.actualModel ? { actualModel: this.actualModel } : {} });
         }
       }
-      denyServerRequest(message) {
+      handleServerRequest(message) {
         const method = message.method ?? "";
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+          const turn = this.activeTurn;
+          const id = message.id;
+          const params = message.params;
+          const command = method === "item/commandExecution/requestApproval";
+          const resource = command ? params?.command : params?.grantRoot;
+          if (id !== void 0 && (this.approvalCleanup.has(id) || this.earlyApprovals.has(id))) return;
+          if (turn?.onApproval && id !== void 0 && !this.turnId && this.threadId && params?.threadId === this.threadId && params.turnId && !turn.signal.aborted && this.earlyApprovals.size < 32) {
+            this.earlyApprovals.set(id, message);
+            return;
+          }
+          if (turn?.onApproval && id !== void 0 && this.turnId && this.threadId && params?.turnId === this.turnId && params.threadId === this.threadId && typeof resource === "string" && resource.trim() && resource.length <= 4096 && !params.additionalPermissions && !params.networkApprovalContext && !turn.signal.aborted) {
+            const valid = () => this.activeTurn === turn && this.turnId === params.turnId && !turn.signal.aborted && this.child.stdin.writable && !!this.approvalCleanup.get(id);
+            const cleanup = turn.onApproval({
+              action: command ? "Run command" : "Allow file changes",
+              resource: command ? JSON.stringify([params.cwd ?? turn.cwd, resource]) : resource,
+              risk: command ? "May execute code and change files" : "May overwrite files in the requested directory",
+              valid,
+              respond: (accept) => {
+                if (!valid()) throw new Error("Native approval expired");
+                this.approvalCleanup.set(id, void 0);
+                this.write({ id, result: { decision: accept ? "accept" : "decline" } });
+              }
+            });
+            this.approvalCleanup.set(id, cleanup);
+            return;
+          }
+          if (turn?.onApproval && id !== void 0 && this.turnId && this.threadId && params?.turnId === this.turnId && params.threadId === this.threadId) {
+            this.approvalCleanup.set(id, void 0);
+          }
           this.write({ id: message.id, result: { decision: "decline" } });
         } else if (method === "execCommandApproval" || method === "applyPatchApproval") {
           this.write({ id: message.id, result: { decision: { denied: { rejection: "AIO does not grant additional sandbox permissions" } } } });
@@ -1726,7 +1970,7 @@ var init_coding2 = __esm({
   }
 });
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1736,14 +1980,24 @@ __export(bot_cli_exports, {
   runBotCli: () => runBotCli
 });
 module.exports = __toCommonJS(bot_cli_exports);
-var import_promises4 = require("node:fs/promises");
-var import_node_http = require("node:http");
+init_define_AIO_PROJECT_TOOLS();
+var import_node_crypto3 = require("node:crypto");
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/named-bot-tasks.ts
+init_define_AIO_PROJECT_TOOLS();
+init_validation();
+
+// research/tauri-spike/cli-plugins/adapters.ts
+init_define_AIO_PROJECT_TOOLS();
+
+// research/tauri-spike/cli-plugins/claude/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
+init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
-// cli-plugins/adapter.ts
+// research/tauri-spike/cli-plugins/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
 function bracketedSubmission(text, bracketedPasteMode) {
@@ -1776,7 +2030,8 @@ function codingCliExecutableCandidates(name, env, platform) {
   return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
 }
 
-// cli-plugins/resource-limits.ts
+// research/tauri-spike/cli-plugins/resource-limits.ts
+init_define_AIO_PROJECT_TOOLS();
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
@@ -1788,9 +2043,18 @@ function codingCliResourceLimits() {
   return readLimits?.() ?? DEFAULT_LIMITS;
 }
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
+  native: {
+    guide: "For exploration use /claude --agent Explore -- work. For hard reasoning use /claude --effort high -- work. Combine with --max-turns N, --max-budget-usd N or --json-schema followed by inline JSON for structured results. Native /claude /goal objective, /claude /context, /claude /list-agents and /claude /compact [instructions] are separate from Team. Do not nest automatic continuations.",
+    queries: ["/context", "/list-agents"],
+    describe: claudeFeatures,
+    async run(turn, command, decorate) {
+      const { runClaudeCommand: runClaudeCommand2 } = await Promise.resolve().then(() => (init_coding(), coding_exports));
+      return runClaudeCommand2(turn, command, decorate);
+    }
+  },
   id: "claude",
   label: "Claude Code",
   headless: {
@@ -1854,11 +2118,26 @@ var claudeAdapter = {
   }
 };
 
-// cli-plugins/codex/adapter.ts
+// research/tauri-spike/cli-plugins/codex/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
 var codexAdapter = {
+  native: {
+    guide: "Use /codex think high <work> for complex diagnosis. Existing session queries: thread/read, skills/list, model/list, experimentalFeature/list, account/rateLimits/read. Prefix each with /codex .",
+    queries: ["thread/read", "skills/list", "model/list", "experimentalFeature/list", "account/rateLimits/read"],
+    describe(command) {
+      const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s/.exec(command);
+      if (think) return [`Thinking \xB7 ${think[1]}`];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) ? [name] : [];
+    },
+    async run(turn, command, decorate) {
+      const { runCodexCommand: runCodexCommand2 } = await Promise.resolve().then(() => (init_coding2(), coding_exports2));
+      return runCodexCommand2(turn, command, decorate);
+    }
+  },
   id: "codex",
   label: "Codex",
   headless: {
@@ -1910,9 +2189,19 @@ var codexAdapter = {
   ]
 };
 
-// cli-plugins/omp/adapter.ts
+// research/tauri-spike/cli-plugins/omp/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
+  native: {
+    guide: "Use /omp goal get or /omp get_subagents for existing task status. Other /omp operations: get_session_stats, get_tree, get_available_commands, get_last_assistant_text, get_available_models, get_available_thinking_levels, compact. Only on explicit request: goal pause, goal drop, steer_subagent ID message, cancel_subagent ID. Child controls require a live unattended session.",
+    queries: ["get_session_stats", "get_available_commands", "get_tree", "get_subagents", "goal get", "get_available_models", "get_available_thinking_levels", "get_last_assistant_text"],
+    describe(command) {
+      if (/^goal (get|pause|drop)$/.test(command)) return [command];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) || ["compact", "steer_subagent", "cancel_subagent"].includes(name) ? [name] : [];
+    }
+  },
   id: "omp",
   label: "OMP",
   headless: { transport: "omp-rpc" },
@@ -1943,12 +2232,16 @@ var ompAdapter = {
   }
 };
 
-// cli-plugins/pi/adapter.ts
+// research/tauri-spike/cli-plugins/pi/adapter.ts
+init_define_AIO_PROJECT_TOOLS();
+var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
 var import_node_path6 = require("node:path");
 init_validation();
 var MAX_RECORD = 32 * 1024 * 1024;
+var HANDSHAKE_TIMEOUT = 15e3;
+var STOP_TIMEOUT = 3e3;
 var TURN_TIMEOUT = 30 * 6e4;
 var PACKAGE = "@earendil-works/pi-coding-agent";
 async function packageEntry(directory) {
@@ -1985,6 +2278,17 @@ async function detectPi() {
   }
 }
 var piAdapter = {
+  native: {
+    guide: "Use /pi think high <work> for complex reasoning. Existing /pi operations: get_session_stats, get_commands, get_tree, get_fork_messages, get_entries [sinceEntryId], get_last_assistant_text, get_available_thinking_levels, get_available_models, compact [instructions], set_session_name <name>.",
+    queries: ["get_session_stats", "get_commands", "get_tree", "get_last_assistant_text", "get_available_thinking_levels", "get_available_models"],
+    describe(command) {
+      const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s/.exec(command);
+      if (think) return [`Thinking \xB7 ${think[1]}`];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) || ["get_entries", "get_fork_messages", "compact", "set_session_name"].includes(name) ? [name] : [];
+    },
+    run: runPi
+  },
   id: "pi",
   label: "PI",
   headless: { transport: "pi-rpc" },
@@ -2002,8 +2306,189 @@ var piAdapter = {
   systemPromptArgs: (prompt) => ["--append-system-prompt", prompt],
   workerArgs: () => []
 };
+var sessionCommands = /* @__PURE__ */ new Set([
+  "get_session_stats",
+  "get_commands",
+  "get_tree",
+  "get_fork_messages",
+  "get_last_assistant_text",
+  "get_available_thinking_levels",
+  "get_available_models",
+  "compact"
+]);
+function modelIds(data) {
+  const models = isRecord(data) && Array.isArray(data.models) ? data.models : [];
+  return models.flatMap((model) => {
+    if (!isRecord(model) || typeof model.provider !== "string" || typeof model.id !== "string" || !/^[\w.-]+$/.test(model.provider) || !/^[\w./:+-]+$/.test(model.id) || model.id.includes("://")) return [];
+    return [`${model.provider}/${model.id}`];
+  });
+}
+function sessionMetadata(data, key) {
+  if (!isRecord(data) || !Array.isArray(data[key])) throw new Error("Invalid PI session metadata");
+  const pending = [...data[key]].reverse();
+  const entries = [];
+  while (pending.length) {
+    const item = pending.pop();
+    if (!isRecord(item)) throw new Error("Invalid PI session entry");
+    const entry = key === "tree" ? item.entry : item;
+    if (!isRecord(entry) || typeof entry.id !== "string") throw new Error("Invalid PI session entry");
+    entries.push({
+      id: entry.id,
+      parentId: typeof entry.parentId === "string" ? entry.parentId : null,
+      type: typeof entry.type === "string" ? entry.type : void 0,
+      timestamp: typeof entry.timestamp === "string" ? entry.timestamp : void 0
+    });
+    if (key === "tree" && Array.isArray(item.children)) {
+      for (let i = item.children.length - 1; i >= 0; i--) pending.push(item.children[i]);
+    }
+  }
+  return { [key]: entries, leafId: typeof data.leafId === "string" ? data.leafId : null };
+}
+async function runPi(turn, command, decorate) {
+  turn.signal.throwIfAborted();
+  const input = command?.trim() ?? "";
+  const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s+([\s\S]+)$/.exec(input);
+  const compact = /^compact(?:\s+([\s\S]+))?$/.exec(input);
+  const rename = /^set_session_name[ \t]+([^\r\n]+)$/.exec(input);
+  const entries = /^get_entries(?:\s+([\w-]+))?$/.exec(input);
+  const operation = rename ? "set_session_name" : entries ? "get_entries" : compact ? "compact" : input;
+  if (command !== void 0 && !think && (!turn.nativeId || !rename && !entries && !sessionCommands.has(operation))) {
+    throw new Error(`Use /pi with an existing session and one of: ${[...sessionCommands, "set_session_name <name>", "get_entries [sinceEntryId]", "think <level> <prompt>"].join(", ")}`);
+  }
+  const prompt = think ? decorate?.(think[2]) ?? think[2] : turn.prompt;
+  const args = ["--mode", "rpc"];
+  if (turn.nativeId) args.push("--session", turn.nativeId);
+  if (turn.model) args.push("--model", turn.model);
+  const launcher = /\.[cm]?js$/i.test(turn.executable);
+  const child = (0, import_node_child_process4.spawn)(launcher ? process.execPath : turn.executable, launcher ? [turn.executable, ...args] : args, {
+    cwd: turn.cwd,
+    env: { ...process.env, ...turn.environment },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  return new Promise((resolve3, reject) => {
+    let nativeId = "";
+    let expected = "state";
+    let text = "";
+    let finalText = "";
+    let runError;
+    let stderr = "";
+    let pending = "";
+    let outcome;
+    let killTimer;
+    let timeout = setTimeout(() => finish(new Error("PI RPC handshake timed out")), HANDSHAKE_TIMEOUT);
+    function finish(error) {
+      if (outcome) return;
+      outcome = { error };
+      clearTimeout(timeout);
+      turn.signal.removeEventListener("abort", abort);
+      child.stdin.end();
+      killTimer = setTimeout(() => child.kill(), STOP_TIMEOUT);
+      killTimer.unref();
+    }
+    function send(id, type, payload = {}) {
+      child.stdin.write(JSON.stringify({ id, type, ...payload }) + "\n");
+    }
+    function sendPrompt() {
+      expected = "prompt";
+      send("prompt", "prompt", { message: prompt, images: turn.images?.map((image) => ({ ...image, type: "image" })) });
+    }
+    function abort() {
+      if (outcome) return;
+      clearTimeout(timeout);
+      timeout = setTimeout(() => finish(new Error("PI run cancelled")), STOP_TIMEOUT);
+      send("clear", "clear_queue");
+    }
+    function receive(record) {
+      if (!isRecord(record) || outcome) return;
+      if (turn.signal.aborted) {
+        if (record.type === "response" && record.id === "clear") send("abort", "abort");
+        if (record.type === "agent_settled") finish(new Error("PI run cancelled"));
+        return;
+      }
+      if (record.type === "response") {
+        if (record.id !== expected) return;
+        if (record.success !== true) {
+          finish(new Error(typeof record.error === "string" ? record.error : "PI rejected an RPC command"));
+          return;
+        }
+        if (record.id === "thinking") return sendPrompt();
+        if (record.id === "operation") {
+          const data = operation === "get_tree" ? sessionMetadata(record.data, "tree") : operation === "get_entries" ? sessionMetadata(record.data, "entries") : operation === "get_available_models" ? { models: modelIds(record.data) } : record.data ?? null;
+          finalText = JSON.stringify(data);
+          finish();
+          return;
+        }
+        if (record.id === "prompt") {
+          if (isRecord(record.data) && record.data.disposition === "handled") finish();
+          return;
+        }
+        if (!isRecord(record.data) || typeof record.data.sessionId !== "string" || !record.data.sessionId || turn.nativeId && record.data.sessionId !== turn.nativeId) {
+          finish(new Error("PI returned an unexpected session identity"));
+          return;
+        }
+        nativeId = record.data.sessionId;
+        clearTimeout(timeout);
+        timeout = setTimeout(() => finish(new Error("PI run timed out")), TURN_TIMEOUT);
+        if (think) {
+          expected = "thinking";
+          send(expected, "set_thinking_level", { level: think[1] });
+        } else if (operation) {
+          expected = "operation";
+          send(expected, operation, rename ? { name: rename[1] } : entries?.[1] ? { since: entries[1] } : compact?.[1] ? { customInstructions: compact[1] } : {});
+        } else sendPrompt();
+      } else if (expected === "prompt" && record.type === "message_update" && isRecord(record.assistantMessageEvent)) {
+        const event = record.assistantMessageEvent;
+        if (event.type === "text_delta" && typeof event.delta === "string") {
+          turn.onDelta(event.delta);
+          text += event.delta;
+        }
+      } else if (expected === "prompt" && record.type === "message_end" && isRecord(record.message) && record.message.role === "assistant") {
+        const message = record.message;
+        runError = message.stopReason === "error" || message.stopReason === "aborted" ? typeof message.errorMessage === "string" ? message.errorMessage : "PI could not complete the turn" : void 0;
+        finalText = Array.isArray(message.content) ? message.content.filter((part) => isRecord(part) && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("") : "";
+      } else if (record.type === "agent_settled" && expected === "prompt") {
+        if (text || finalText) turn.onNativeSession?.(nativeId);
+        finish(runError || record.aborted ? new Error(runError ?? "PI run aborted") : void 0);
+      } else if (record.type === "extension_ui_request" && (record.method === "select" || record.method === "confirm" || record.method === "input" || record.method === "editor")) {
+        finish(new Error("A PI extension requested interactive input"));
+      }
+    }
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      if (outcome) return;
+      try {
+        pending += chunk;
+        const records = pending.split("\n");
+        pending = records.pop();
+        if (pending.length > MAX_RECORD) throw new Error("PI RPC record exceeds the size limit");
+        for (const line of records) {
+          if (line.length > MAX_RECORD) throw new Error("PI RPC record exceeds the size limit");
+          if (line.trim()) receive(JSON.parse(line));
+        }
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-400);
+    });
+    child.stdin.on("error", (error) => finish(error));
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      const result = outcome;
+      finish();
+      clearTimeout(killTimer);
+      if ((!result || result.error) && operation === "get_available_models" && !turn.signal.aborted) reject(new Error("PI could not list models"));
+      else if (!result || result.error) reject(result?.error ?? new Error(stderr.trim() || `PI exited before completing the request (${code})`));
+      else resolve3({ nativeId, text: text || finalText, finalText });
+    });
+    turn.signal.addEventListener("abort", abort, { once: true });
+    if (turn.signal.aborted) abort();
+    else send("state", "get_state");
+  });
+}
 
-// cli-plugins/adapters.ts
+// research/tauri-spike/cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
   ["omp", ompAdapter],
   ["claude", claudeAdapter],
@@ -2014,10 +2499,36 @@ var CODING_CLI_IDS = [...ADAPTERS.keys()];
 function isTerminalAgent(value) {
   return typeof value === "string" && ADAPTERS.has(value);
 }
+function codingCliAdapter(value) {
+  if (!isTerminalAgent(value)) throw new TypeError("Invalid terminal agent");
+  return ADAPTERS.get(value);
+}
+var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
-// project-bot-commands.ts
+// research/tauri-spike/git-ancestry.ts
+init_define_AIO_PROJECT_TOOLS();
+
+// research/tauri-spike/named-bot-workspace.ts
+init_define_AIO_PROJECT_TOOLS();
+init_process_utils();
+
+// research/tauri-spike/named-bot-tasks.ts
+function isContinuationId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+}
+var MAX_RESULT_BYTES = 1024 * 1024;
+var MAX_WAIT_MS = 24 * 60 * 6e4;
+
+// research/tauri-spike/bot-cli.ts
+var import_promises4 = require("node:fs/promises");
+var import_node_http = require("node:http");
+
+// research/tauri-spike/project-bot/commands.ts
+init_define_AIO_PROJECT_TOOLS();
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
+  "project-overview",
+  "project-context",
   "project-status",
   "project-board",
   "project-sessions",
@@ -2036,7 +2547,8 @@ function projectBotQuery(command, params) {
   const before = params.get("before") ?? void 0;
   const offset = params.get("offset") ?? void 0;
   const limit = params.get("limit") ?? void 0;
-  const allowed = command === "project-status" ? [] : command === "project-changes" ? ["since", "limit"] : command === "project-read" ? ["id", "before", "limit"] : ["offset", "limit"];
+  const snapshot = params.get("snapshot");
+  const allowed = command === "project-status" || command === "project-context" ? [] : command === "project-changes" ? ["since", "limit"] : command === "project-overview" ? ["offset", "limit", "snapshot"] : command === "project-read" ? ["id", "before", "limit"] : ["offset", "limit"];
   if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1)) {
     throw new TypeError("Invalid Project Bot query options");
   }
@@ -2051,11 +2563,33 @@ function projectBotQuery(command, params) {
     throw new TypeError("--limit must be between 1 and 50");
   }
   const since = params.get("since");
+  if (snapshot !== null && !/^[a-f0-9]{64}$/.test(snapshot)) throw new TypeError("Invalid --snapshot");
+  if (command === "project-overview" && Number(offset) > 0 && snapshot === null) {
+    throw new TypeError("project-overview requires --snapshot for subsequent pages");
+  }
   if (since !== null && !/^\d{1,15}$/.test(since)) throw new TypeError("Invalid --since cursor");
-  return { id, before, ...since === null ? {} : { since: Number(since) }, offset: Number(offset ?? 0), limit: Number(limit ?? (command === "project-read" ? 8 : 12)) };
+  return {
+    id,
+    before,
+    ...since === null ? {} : { since: Number(since) },
+    ...snapshot === null ? {} : { snapshot },
+    offset: Number(offset ?? 0),
+    limit: Number(limit ?? (command === "project-read" ? 8 : 12))
+  };
 }
 
-// bot-cli.ts
+// research/tauri-spike/project-bot/management.ts
+init_define_AIO_PROJECT_TOOLS();
+var attachmentId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function projectAttachmentIds(value) {
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !attachmentId.test(id)) || new Set(value.map((id) => id.toLowerCase())).size !== value.length) {
+    throw new TypeError("Expected attachments to be an array of unique UUIDs");
+  }
+  return value;
+}
+
+// research/tauri-spike/bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
 var MAX_BODY_BYTES = 128 * 1024;
@@ -2072,23 +2606,36 @@ Usage:
   aio-bot input-handled <input-id> [--json]
   aio-bot input-next-turn <input-id> [--json]
   aio-bot project-status [--json]
+  aio-bot project-context [--json]
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
+  aio-bot project-overview [--offset <n> --snapshot <snapshot>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
-  aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-send --id <session-id> <prompt>|--stdin [--attachments <json-string-array>] [--depends-on <json>] [--json]
+  aio-bot project-bot-manage|project-task-manage|project-control|project-accept|project-tool --stdin [--json]
   aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
+  aio-bot project-agent-list [--json]
+  aio-bot project-agent-models <omp|claude|codex|grok-build|pi> [--json]
+  aio-bot project-task-plan --stdin [--request-id <id>] [--json]
+  aio-bot project-task-list [--json]
+  aio-bot project-task-wait <task> [--timeout-ms <milliseconds>] [--json]
+  aio-bot project-task-continue <task> <prompt>|--stdin [--depends-on <json>] [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
-  aio-bot task-plan --stdin [--json]
+  aio-bot task-plan --stdin [--request-id <id>] [--json]
+  aio-bot task-team --stdin [--request-id <id>] [--json]
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
-  aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot queue-start <batch-id> <manifest.json> [--json]
   aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
   aio-bot queue-resume <batch-id> [--json]
   aio-bot queue-pause <batch-id> [--json]
+  aio-bot workflow-list [--json]
+  aio-bot workflow-start <omp|claude|codex|grok-build> <prompt>|--stdin [--json]
+  aio-bot workflow-resume <run-id> <continue|retry> <attempt-id> [--json]
 
 Commands operate within the current AIO Bot session.`;
 var MEMORY_HELP = `Usage: aio-bot project-memory <command> [--json]
@@ -2111,6 +2658,15 @@ function hasControlCharacter(value) {
     return code < 32 || code === 127;
   });
 }
+function workflowResumeInput(action, attemptId) {
+  if (action !== "continue" && action !== "retry") {
+    fail("workflow-resume only supports continue or retry; resolve uncertain results in the AIO desktop app");
+  }
+  if (typeof attemptId !== "string" || !/^[\da-f-]{36}$/i.test(attemptId)) {
+    fail("workflow-resume requires a valid attempt id");
+  }
+  return { action, attemptId };
+}
 function parseBotCliArgs(argv) {
   const values = [...argv];
   const jsonIndex = values.indexOf("--json");
@@ -2120,6 +2676,25 @@ function parseBotCliArgs(argv) {
     return values[0] === "project-memory" ? { help: true, topic: "project-memory" } : { help: true };
   }
   const command = values.shift();
+  const dependencies = {};
+  if (command === "project-task-continue" && values.includes("--repository")) {
+    const index = values.indexOf("--repository");
+    if (values.lastIndexOf("--repository") !== index) fail("Duplicate --repository");
+    dependencies.repository = JSON.parse(values[index + 1]);
+    values.splice(index, 2);
+  }
+  if (command === "project-send" || command === "project-task-continue") {
+    const index = values.indexOf("--depends-on");
+    if (index >= 0) {
+      if (values.lastIndexOf("--depends-on") !== index) fail("Duplicate --depends-on");
+      dependencies.dependsOn = JSON.parse(values[index + 1]);
+      values.splice(index, 2);
+    }
+  }
+  if (command === "project-bot-manage" || command === "project-task-manage" || command === "project-control" || command === "project-accept" || command === "project-tool") {
+    if (values.length !== 1 || values[0] !== "--stdin") fail(`${command} requires --stdin`);
+    return { command, json, args: { stdin: true } };
+  }
   if (command === "project-memory") {
     const action = values.shift();
     if (!action || !["list", "search", "read", "put", "delete", "history", "restore", "sync"].includes(action)) {
@@ -2156,11 +2731,17 @@ function parseBotCliArgs(argv) {
     return { command, args, json };
   }
   if (command === "project-send") {
+    const index = values.indexOf("--attachments");
+    if (index >= 0) {
+      if (values.lastIndexOf("--attachments") !== index) fail("Duplicate --attachments");
+      dependencies.attachments = projectAttachmentIds(JSON.parse(values[index + 1]));
+      values.splice(index, 2);
+    }
     const [flag, id, prompt] = values;
     if (values.length !== 3 || flag !== "--id" || !isProjectSessionId(id) || !prompt.trim() || prompt.startsWith("--") && prompt !== "--stdin") {
       fail("project-send requires --id <session-id> and a prompt or --stdin");
     }
-    return { command, args: prompt === "--stdin" ? { id, stdin: true } : { id, prompt }, json };
+    return { command, args: { ...dependencies, id, ...prompt === "--stdin" ? { stdin: true } : { prompt } }, json };
   }
   if (isProjectBotCommand(command)) {
     const params = new URLSearchParams();
@@ -2198,35 +2779,62 @@ function parseBotCliArgs(argv) {
     if (values.length) fail(`${command} accepts one batch id`);
     return { command, args: { batchId }, json };
   }
+  if (command === "workflow-list") {
+    if (values.length) fail("workflow-list accepts no arguments");
+    return { command, args: {}, json };
+  }
+  if (command === "workflow-start") {
+    const agent = values.shift();
+    if (agent !== "omp" && agent !== "claude" && agent !== "codex" && agent !== "grok-build") {
+      fail("workflow-start requires omp, claude, codex, or grok-build");
+    }
+    if (values.length === 1 && values[0] === "--stdin") return { command, args: { agent, stdin: true }, json };
+    const prompt = values.join(" ");
+    if (!prompt || prompt.startsWith("--")) fail("workflow-start requires a prompt or --stdin");
+    return { command, args: { agent, prompt }, json };
+  }
+  if (command === "workflow-resume") {
+    const [id, action, attemptId, ...extra] = values;
+    if (!id || !/^[\da-f-]{36}$/i.test(id)) fail("workflow-resume requires a valid workflow id");
+    const input = workflowResumeInput(action, attemptId);
+    if (extra.length) fail("workflow-resume accepts only a run id, action, and attempt id");
+    return { command, args: { id, ...input }, json };
+  }
   if (command === "list") {
     if (values.length) fail("list does not accept positional arguments");
     return { command, args: {}, json };
   }
-  if (command === "task-list") {
-    if (values.length) fail("task-list does not accept positional arguments");
+  if (command === "task-list" || command === "project-task-list") {
+    if (values.length) fail(`${command} does not accept positional arguments`);
     return { command, args: {}, json };
   }
-  if (command === "task-wait") {
+  if (command === "task-wait" || command === "project-task-wait") {
     const [task, flag, value] = values;
-    if (!task || !TASK_NAME.test(task)) fail("task-wait requires a valid task name");
+    if (!task || !TASK_NAME.test(task)) fail(`${command} requires a valid task name`);
     if (values.length !== 1 && (values.length !== 3 || flag !== "--timeout-ms" || !/^\d+$/.test(value))) {
-      fail("task-wait accepts only --timeout-ms <milliseconds>");
+      fail(`${command} accepts only --timeout-ms <milliseconds>`);
     }
     const timeoutMs = namedTaskWaitTimeout(Number(value ?? 0));
     return { command, args: { task, timeoutMs }, json };
   }
-  if (command === "agent-list") {
-    if (values.length) fail("agent-list accepts no arguments");
+  if (command === "agent-list" || command === "project-agent-list") {
+    if (values.length) fail(`${command} accepts no arguments`);
     return { command, args: {}, json };
   }
-  if (command === "agent-models") {
+  if (command === "agent-models" || command === "project-agent-models") {
     const [agent] = values;
-    if (values.length !== 1 || !isTerminalAgent(agent) && agent !== "grok-build") fail("agent-models requires a supported agent");
+    if (values.length !== 1 || !isTerminalAgent(agent) && agent !== "grok-build") fail(`${command} requires a supported agent`);
     return { command, args: { agent }, json };
   }
-  if (command === "task-plan") {
-    if (values.length !== 1 || values[0] !== "--stdin") fail("task-plan requires a JSON plan on --stdin");
-    return { command, args: { stdin: true }, json };
+  if (command === "task-plan" || command === "task-team" || command === "project-task-plan") {
+    const index = values.indexOf("--request-id");
+    const requestId = values[index + 1];
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf("--request-id") !== index) fail("Invalid --request-id");
+      values.splice(index, 2);
+    }
+    if (values.length !== 1 || values[0] !== "--stdin") fail(`${command} requires a JSON plan on --stdin`);
+    return { command, args: { stdin: true, ...index >= 0 ? { requestId } : {} }, json };
   }
   if (command === "input-list") {
     if (values.length) fail("input-list accepts no arguments");
@@ -2264,21 +2872,28 @@ function parseBotCliArgs(argv) {
     if (stdin ? values.length : !prompt) fail("task-start requires a prompt or --stdin");
     return { command, args: { task, agent, ...stdin ? { stdin: true } : { prompt }, ...model ? { model } : {}, timeoutMs }, json };
   }
-  if (command === "task-continue") {
+  if (command === "task-continue" || command === "project-task-continue") {
+    const index = values.indexOf("--request-id");
+    const requestId = values[index + 1];
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf("--request-id") !== index) fail("Invalid --request-id");
+      values.splice(index, 2);
+    }
+    const id = { ...dependencies, ...index >= 0 ? { requestId } : {} };
     const timeoutIndex = values.indexOf("--timeout-ms");
     let timeoutMs = 0;
     if (timeoutIndex >= 0) {
       const value = values[timeoutIndex + 1];
       timeoutMs = Number(value);
-      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail("task-continue --timeout-ms must be between 0 and 86400000");
+      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail(`${command} --timeout-ms must be between 0 and 86400000`);
       values.splice(timeoutIndex, 2);
     }
     const task = values.shift();
-    if (!task || !TASK_NAME.test(task)) fail("task-continue requires a valid task name");
-    if (values.length === 1 && values[0] === "--stdin") return { command, args: { task, stdin: true, timeoutMs }, json };
+    if (!task || !TASK_NAME.test(task)) fail(`${command} requires a valid task name`);
+    if (values.length === 1 && values[0] === "--stdin") return { command, args: { task, stdin: true, timeoutMs, ...id }, json };
     const prompt = values.join(" ");
-    if (!prompt) fail("task-continue requires a prompt or --stdin");
-    return { command, args: { task, prompt, timeoutMs }, json };
+    if (!prompt) fail(`${command} requires a prompt or --stdin`);
+    return { command, args: { task, prompt, timeoutMs, ...id }, json };
   }
   if (command === "create" || command === "send" || command === "close") {
     fail("Bot delegation is headless only. Use task-start or task-continue");
@@ -2336,7 +2951,7 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
   if (parsed.command === "project-memory" && parsed.args.action === "history") {
     return requestMemoryHistory(baseUrl, token, parsed.args);
   }
-  if (parsed.command === "project-send" || parsed.command === "project-memory") {
+  if (parsed.command === "project-send" || parsed.command === "project-memory" || parsed.command === "project-bot-manage" || parsed.command === "project-task-manage" || parsed.command === "project-control" || parsed.command === "project-accept" || parsed.command === "project-tool") {
     return request(baseUrl, token, `/v1/${parsed.command}`, "POST", parsed.args, 0);
   }
   if (isProjectBotCommand(parsed.command)) {
@@ -2372,30 +2987,101 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
     body = { id: parsed.args.id };
   }
   if (parsed.command === "task-list") path = "/v1/tasks";
-  if (parsed.command === "task-wait") {
-    return waitForCurrentTask(baseUrl, token, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs);
+  if (parsed.command === "project-task-list") path = "/v1/project-tasks";
+  if (parsed.command === "workflow-list") path = "/v1/workflows";
+  if (parsed.command === "workflow-start") {
+    path = "/v1/workflows";
+    method = "POST";
+    body = { agent: parsed.args.agent, prompt: parsed.args.prompt };
+  }
+  if (parsed.command === "workflow-resume") {
+    path = `/v1/workflows/${encodeURIComponent(String(parsed.args.id))}/resume`;
+    method = "POST";
+    body = { action: parsed.args.action, attemptId: parsed.args.attemptId };
+  }
+  if (parsed.command === "task-wait" || parsed.command === "project-task-wait") {
+    const taskPath = parsed.command === "project-task-wait" ? "/v1/project-tasks" : "/v1/tasks";
+    return waitForCurrentTask(baseUrl, token, taskPath, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs);
   }
   if (parsed.command === "agent-list") path = "/v1/agents";
-  if (parsed.command === "agent-models") {
-    return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, "GET", void 0, Math.max(timeoutMs, 3e4));
+  if (parsed.command === "project-agent-list") path = "/v1/project-agents";
+  if (parsed.command === "agent-models" || parsed.command === "project-agent-models") {
+    const agentsPath = parsed.command === "project-agent-models" ? "/v1/project-agents" : "/v1/agents";
+    return request(baseUrl, token, `${agentsPath}/${encodeURIComponent(String(parsed.args.agent))}/models`, "GET", void 0, Math.max(timeoutMs, 3e4));
   }
-  if (parsed.command === "task-plan") {
-    const result = await request(baseUrl, token, "/v1/task-plans", "POST", { tasks: parsed.args.tasks }, Math.max(timeoutMs, 3e4));
+  if (parsed.command === "task-plan" || parsed.command === "task-team" || parsed.command === "project-task-plan") {
+    const plansPath = parsed.command === "project-task-plan" ? "/v1/project-task-plans" : "/v1/task-plans";
+    const requestId = typeof parsed.args.requestId === "string" ? parsed.args.requestId : (0, import_node_crypto3.randomUUID)();
+    const send = () => request(
+      baseUrl,
+      token,
+      plansPath,
+      "POST",
+      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn, repository: parsed.args.repository },
+      Math.max(timeoutMs, 3e4)
+    );
+    const result = await send().catch((error) => {
+      if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+      return send();
+    });
     if (typeof result.id !== "string" || !TASK_NAME.test(result.id) || result.status !== "started" && result.status !== "failed") {
       fail("AIO Bot control returned an invalid dispatch result");
     }
-    return result;
+    if (parsed.command === "task-plan" || parsed.command === "project-task-plan") return result;
+    if (!Array.isArray(result.tasks)) fail("AIO Bot control returned invalid team receipts");
+    const tasks = [];
+    let inputPending = false;
+    for (const receipt of result.tasks) {
+      if (typeof receipt?.task !== "string" || !TASK_NAME.test(receipt.task)) fail("Invalid team task name");
+      let member = receipt;
+      if (!inputPending && receipt.status !== "idle" && receipt.status !== "failed") {
+        try {
+          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt);
+        } catch (error) {
+          tasks.push({
+            ...receipt,
+            waitError: error instanceof Error ? error.message : String(error),
+            resultConfirmed: false,
+            recoveryHint: `Check task-list --json for generation ${receipt.generation}, then run task-wait ${receipt.task} --json for that same generation. Do not redispatch.`
+          });
+          continue;
+        }
+      }
+      if (member.inputPending === true) inputPending = true;
+      tasks.push({ ...member, resultConfirmed: member.status !== "running" && member.unconfirmed !== true });
+    }
+    const nativeSteered = tasks.some((task) => task.nativeSteered === true);
+    const failed = result.status === "failed" || tasks.some((task) => task.status === "failed");
+    const resultsConfirmed = tasks.every((task) => task.resultConfirmed === true);
+    const status = failed ? "failed" : resultsConfirmed ? "completed" : "running";
+    return {
+      ...result,
+      dispatchStatus: result.status,
+      status,
+      tasks,
+      resultsConfirmed,
+      ...inputPending ? { inputPending } : {},
+      ...nativeSteered ? { nativeSteered } : {}
+    };
   }
   if (parsed.command === "task-start") {
-    path = "/v1/tasks";
-    method = "POST";
-    const { timeoutMs: _timeoutMs, ...input } = parsed.args;
-    body = input;
+    const { timeoutMs: waitMs, ...input } = parsed.args;
+    return startNamedTask(baseUrl, token, input, namedTaskWaitTimeout(waitMs), Math.max(timeoutMs, 3e4));
   }
-  if (parsed.command === "task-continue") {
-    path = `/v1/tasks/${encodeURIComponent(String(parsed.args.task))}/input`;
-    method = "POST";
-    body = { prompt: parsed.args.prompt };
+  if (parsed.command === "task-continue" || parsed.command === "project-task-continue") {
+    const taskPath = parsed.command === "project-task-continue" ? "/v1/project-tasks" : "/v1/tasks";
+    return continueTask(
+      baseUrl,
+      token,
+      taskPath,
+      String(parsed.args.task),
+      parsed.args.prompt,
+      parsed.args.requestId,
+      namedTaskWaitTimeout(parsed.args.timeoutMs),
+      timeoutMs,
+      parsed.args.dependsOn,
+      parsed.args.repository
+    );
   }
   if (typeof parsed.args.batchId === "string") {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`;
@@ -2415,12 +3101,6 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
     }
     if (parsed.command === "queue-status" && typeof parsed.args.taskId === "string") path += `?taskId=${encodeURIComponent(parsed.args.taskId)}`;
     if (parsed.command === "queue-wait") return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs));
-  }
-  if (parsed.command === "task-start" || parsed.command === "task-continue") {
-    const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs);
-    const admitted = await request(baseUrl, token, path, method, body, parsed.command === "task-start" ? Math.max(timeoutMs, 3e4) : timeoutMs);
-    const task = String(parsed.args.task);
-    return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs);
   }
   if (parsed.command === "events" && parsed.args.wait === "next") return requestBotEvent(baseUrl, token, path, 0);
   const requestTimeout = parsed.command === "events" && parsed.args.wait === "next" ? 0 : parsed.command === "events" ? Math.max(timeoutMs, Number(parsed.args.wait) + 2e3) : timeoutMs;
@@ -2442,6 +3122,10 @@ function createBotClient(env = process.env) {
     if (!TASK_NAME.test(name)) fail("Named tasks require a valid task name");
     return "/v1/tasks/" + encodeURIComponent(name);
   };
+  const workflowPath = (id) => {
+    if (!/^[\da-f-]{36}$/i.test(id)) fail("Workflows require a valid run id");
+    return "/v1/workflows/" + encodeURIComponent(id);
+  };
   return {
     async create(agent, options = {}) {
       const receipt = await call("/v1/terminals", "POST", { agent, ...options });
@@ -2461,22 +3145,29 @@ function createBotClient(env = process.env) {
     async startTask(options) {
       taskPath(options.task);
       const { timeoutMs = 0, ...input } = options;
+      if (input.requestId !== void 0 && !isContinuationId(input.requestId)) fail("Invalid --request-id");
       namedTaskWaitTimeout(timeoutMs);
-      const admitted = await call("/v1/tasks", "POST", input, 3e4);
-      return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs);
+      return startNamedTask(baseUrl, token, input, timeoutMs, 3e4);
     },
     async continueTask(taskOrOptions, prompt) {
       const task = typeof taskOrOptions === "string" ? taskOrOptions : taskOrOptions.task;
       const turnPrompt = typeof taskOrOptions === "string" ? prompt : taskOrOptions.prompt;
       const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === "string" ? 0 : taskOrOptions.timeoutMs ?? 0);
-      if (typeof turnPrompt !== "string" || !turnPrompt.trim()) fail("Named task continuation requires a prompt");
-      const admitted = await call(taskPath(task) + "/input", "POST", { prompt: turnPrompt });
-      return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs);
+      return continueTask(
+        baseUrl,
+        token,
+        "/v1/tasks",
+        task,
+        turnPrompt,
+        typeof taskOrOptions === "string" ? void 0 : taskOrOptions.requestId,
+        timeoutMs,
+        1e4
+      );
     },
     listTasks: () => call("/v1/tasks"),
     waitTask(task, timeoutMs = 0) {
       taskPath(task);
-      return waitForCurrentTask(baseUrl, token, task, namedTaskWaitTimeout(timeoutMs));
+      return waitForCurrentTask(baseUrl, token, "/v1/tasks", task, namedTaskWaitTimeout(timeoutMs));
     },
     inputList: () => call("/v1/inputs"),
     inputHandled: (id) => call("/v1/inputs/handled", "POST", { id }),
@@ -2488,6 +3179,15 @@ function createBotClient(env = process.env) {
     queueWait(batchId, timeoutMs) {
       if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) fail("Invalid queue wait timeout");
       return waitForQueue(baseUrl, token, queuePath(batchId), timeoutMs);
+    },
+    listWorkflows: () => call("/v1/workflows"),
+    startWorkflow: (input) => call("/v1/workflows", "POST", input),
+    async resumeWorkflow(id, input) {
+      const body = workflowResumeInput(input?.action, input?.attemptId);
+      if (Reflect.ownKeys(input).some((key) => key !== "action" && key !== "attemptId")) {
+        fail("workflow-resume accepts only action and attemptId");
+      }
+      return call(workflowPath(id) + "/resume", "POST", body);
     }
   };
 }
@@ -2549,18 +3249,42 @@ function requestBotEvent(baseUrl, token, path, timeoutMs) {
     request2.end();
   });
 }
-async function waitForCurrentTask(baseUrl, token, task, timeoutMs, requestTimeoutMs = 1e4) {
-  const summary = await request(baseUrl, token, `/v1/tasks/${encodeURIComponent(task)}`, "GET", void 0, requestTimeoutMs);
+async function waitForCurrentTask(baseUrl, token, tasksPath, task, timeoutMs, requestTimeoutMs = 1e4) {
+  const summary = await request(baseUrl, token, `${tasksPath}/${encodeURIComponent(task)}`, "GET", void 0, requestTimeoutMs);
   if (summary.task !== task) fail("AIO Bot control returned a different named task");
   if (summary.status === "idle" || summary.status === "failed") return summary;
-  return waitForNamedTask(baseUrl, token, task, summary, timeoutMs);
+  return waitForNamedTask(baseUrl, token, task, summary, timeoutMs, tasksPath);
 }
-async function waitForNamedTask(baseUrl, token, task, admitted, timeoutMs = 0) {
+async function continueTask(baseUrl, token, tasksPath, task, prompt, requestId = (0, import_node_crypto3.randomUUID)(), waitMs, timeoutMs, dependsOn, repository) {
+  if (!TASK_NAME.test(task)) fail("Named tasks require a valid task name");
+  if (typeof prompt !== "string" || !prompt.trim()) fail("Named task continuation requires a prompt");
+  if (!isContinuationId(requestId)) fail("Invalid --request-id");
+  const path = `${tasksPath}/${encodeURIComponent(task)}/input`;
+  const send = () => request(baseUrl, token, path, "POST", { prompt, requestId, dependsOn, repository }, timeoutMs);
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+    return send();
+  });
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation) && Number(admitted.generation) > 0 && (admitted.status === "idle" || admitted.status === "failed")) return admitted;
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs, tasksPath);
+}
+async function startNamedTask(baseUrl, token, input, waitMs, timeoutMs) {
+  const body = { ...input, requestId: input.requestId ?? (0, import_node_crypto3.randomUUID)() };
+  const send = () => request(baseUrl, token, "/v1/tasks", "POST", body, timeoutMs);
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+    return send();
+  });
+  const task = String(input.task);
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation) && Number(admitted.generation) > 0 && (admitted.status === "idle" || admitted.status === "failed")) return admitted;
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs);
+}
+async function waitForNamedTask(baseUrl, token, task, admitted, timeoutMs = 0, tasksPath = "/v1/tasks") {
   const generation = admitted.generation;
   if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== "running") {
     fail("AIO Bot control returned an invalid named task receipt");
   }
-  const path = `/v1/tasks/${encodeURIComponent(task)}`;
+  const path = `${tasksPath}/${encodeURIComponent(task)}`;
   namedTaskWaitTimeout(timeoutMs);
   const summary = await requestBotEvent(
     baseUrl,
@@ -2634,18 +3358,32 @@ async function runBotCli(argv, env, stdin = process.stdin) {
     }
     if (!value.trim()) fail(`No ${parsed.command === "report" ? "report summary" : "task text"} on stdin`);
     delete parsed.args.stdin;
-    if (parsed.command === "task-plan") {
+    if (parsed.command === "project-bot-manage" || parsed.command === "project-task-manage" || parsed.command === "project-control" || parsed.command === "project-accept" || parsed.command === "project-tool") {
+      const input = JSON.parse(value);
+      if (!input || typeof input !== "object" || Array.isArray(input)) fail("Expected a management JSON object");
+      if (parsed.command === "project-bot-manage" && "attachments" in input) {
+        if (input.action !== "create") fail("Only Bot creation accepts attachments");
+        projectAttachmentIds(input.attachments);
+      }
+      parsed.args = input;
+    } else if (parsed.command === "task-plan" || parsed.command === "task-team" || parsed.command === "project-task-plan") {
       let plan;
+      const invalidPlan = `${parsed.command} stdin must contain a JSON object with a tasks array`;
       try {
         plan = JSON.parse(value);
       } catch {
-        fail("task-plan stdin must contain a JSON object with a tasks array");
+        fail(invalidPlan);
       }
       if (!plan || typeof plan !== "object" || !("tasks" in plan) || !Array.isArray(plan.tasks)) {
-        fail("task-plan stdin must contain a JSON object with a tasks array");
+        fail(invalidPlan);
       }
+      if (parsed.command === "project-task-plan" && Reflect.ownKeys(plan).some((key) => key !== "tasks" && key !== "dependsOn" && key !== "repository")) {
+        fail("project-task-plan stdin only accepts a tasks array and optional dependsOn and repository");
+      }
+      if (parsed.command === "project-task-plan" && "repository" in plan) parsed.args.repository = plan.repository;
+      if (parsed.command === "project-task-plan" && "dependsOn" in plan) parsed.args.dependsOn = plan.dependsOn;
       parsed.args.tasks = plan.tasks;
-    } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-send") parsed.args.prompt = value;
+    } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-task-continue" || parsed.command === "project-send" || parsed.command === "workflow-start") parsed.args.prompt = value;
     else {
       if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_BODY_BYTES) {
         fail("Report summary exceeds the request limit after JSON encoding");

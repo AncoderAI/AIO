@@ -53,3 +53,11 @@ it('rejects a non-text reply from an isolated fork', async () => {
   reply({ type: 'info', value: 'ready' })
   expect(await predictClaudeInput(context, 'hello', 5, signal)).toBeUndefined()
 })
+
+it('preserves long multiline drafts and plain text replies', async () => {
+  const draft = '先检查这些测试。'.repeat(300)
+  const value = '再看 https://example.org/docs。\n检查 App.tsx。'.repeat(60)
+  const stdin = reply({ type: 'text', value })
+  expect(await predictClaudeInput(context, draft, draft.length, signal)).toBe(value)
+  expect(stdin.read().toString()).toContain(draft)
+})

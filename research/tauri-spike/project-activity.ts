@@ -4,7 +4,7 @@ const maxProjects = 128
 const maxChanges = 256
 const stateToken = /^[\w.:-]{1,64}$/
 
-type Change = { cursor: number; kind: string; id: string; status: string }
+type Change = { cursor: number; kind: string; id: string; status: string; version?: string }
 
 /** Independent, non-consuming project history. Only identifiers and state codes belong here. */
 export class ProjectActivity {
@@ -16,7 +16,7 @@ export class ProjectActivity {
     this.cursorFloor = origin
   }
 
-  record(ownerProjectId: string, kind: string, id: string, status: string) {
+  record(ownerProjectId: string, kind: string, id: string, status: string, version?: string) {
     if (!ownerProjectId || ownerProjectId.length > 512 || !stateToken.test(kind) || !stateToken.test(status)) return
     if (!id || id.length > 512 || /[\r\n]/.test(id)) return
 
@@ -25,7 +25,7 @@ export class ProjectActivity {
     for (let i = history.length - 1; i >= 0; i--) {
       const previous = history[i]
       if (previous.kind !== kind || previous.id !== id) continue
-      if (previous.status === status) return
+      if (previous.status === status && previous.version === version) return
       break
     }
 
@@ -39,7 +39,7 @@ export class ProjectActivity {
       }
     }
     const cursor = (history.at(-1)?.cursor ?? this.cursorFloor) + 1
-    history.push({ cursor, kind, id, status })
+    history.push({ cursor, kind, id, status, ...(version ? { version } : {}) })
     if (history.length > maxChanges) history.shift()
     this.projects.set(ownerProjectId, history)
   }

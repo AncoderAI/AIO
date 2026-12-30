@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -43,10 +43,10 @@ describe('parseVerifyCommand', () => {
 describe('runVerifyCommand', () => {
   it('reports pass/fail from the real exit code, never through a shell', async () => {
     const dir = tempDir('prime-work-verify-')
-    const pass = scriptFile(dir, 'pass.sh', 'exit 0\n')
-    const fail = scriptFile(dir, 'fail.sh', 'echo boom 1>&2\nexit 1\n')
-    expect((await runVerifyCommand(dir, [pass], 5_000)).ok).toBe(true)
-    const failed = await runVerifyCommand(dir, [fail], 5_000)
+    const pass = verifyScript(dir, 'pass.cjs', 'process.exit(0)')
+    const fail = verifyScript(dir, 'fail.cjs', 'console.error("boom"); process.exit(1)')
+    expect((await runVerifyCommand(dir, parseVerifyCommand(pass), 5_000)).ok).toBe(true)
+    const failed = await runVerifyCommand(dir, parseVerifyCommand(fail), 5_000)
     expect(failed.ok).toBe(false)
     expect(failed.output).toContain('boom')
   })
@@ -114,11 +114,9 @@ describe('readPlanProgress', () => {
   })
 })
 
-function scriptFile(dir: string, name: string, body: string): string {
-  const path = join(dir, name)
-  writeFileSync(path, `#!/bin/sh\n${body}`)
-  chmodSync(path, 0o755)
-  return path
+function verifyScript(dir: string, name: string, body: string): string {
+  writeFileSync(join(dir, name), body)
+  return `"${process.execPath}" "${name}"`
 }
 
 function fakeRuntime(cwd: string, overrides: Partial<RuntimeInfo> = {}): RuntimeInfo {
@@ -151,11 +149,12 @@ function fakeGit(overrides: Partial<{
   }
 }
 
+const verificationWaitMs = process.platform === 'win32' ? 25_000 : 10_000
 async function waitForFinished(service: LongRunService): Promise<LongRunSessionSnapshot> {
   let latest: LongRunSessionSnapshot | undefined
   const unsubscribe = service.onDidChange((snapshot) => { latest = snapshot })
   try {
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + verificationWaitMs
     latest = await service.get() ?? latest
     while (latest?.stopReason === undefined) {
       if (Date.now() >= deadline) throw new Error('Timed out waiting for condition')
@@ -172,7 +171,7 @@ async function waitForFinished(service: LongRunService): Promise<LongRunSessionS
 // "what's currently running"), so this is the only race-free way to observe
 // a terminal snapshot from outside the service.
 async function waitForStop(service: LongRunService, sessionFile: string): Promise<LongRunSessionSnapshot> {
-  await waitUntil(() => service.getForSession(sessionFile)?.stopReason !== undefined, 10_000)
+  await waitUntil(() => service.getForSession(sessionFile)?.stopReason !== undefined, verificationWaitMs)
   return service.getForSession(sessionFile)!
 }
 
@@ -181,7 +180,7 @@ describe('LongRunService stop conditions', () => {
     const cwd = tempDir('prime-work-longrun-complete-')
     mkdirSync(join(cwd, '.ancoder'))
     writeFileSync(join(cwd, '.ancoder', 'plan.md'), '- [x] only item\n')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
       runPromptToCompletion: async () => fakeRuntime(cwd),
@@ -207,7 +206,7 @@ describe('LongRunService stop conditions', () => {
 
   it('stops on the iteration budget when maxIterations is reached', async () => {
     const cwd = tempDir('prime-work-longrun-budget-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
       runPromptToCompletion: async () => fakeRuntime(cwd),
@@ -230,7 +229,7 @@ describe('LongRunService stop conditions', () => {
 
   it('stops after repeated iterations with no commits and no working-tree changes', async () => {
     const cwd = tempDir('prime-work-longrun-noprogress-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
       runPromptToCompletion: async () => fakeRuntime(cwd),
@@ -253,7 +252,7 @@ describe('LongRunService stop conditions', () => {
 
   it('stops after the same verification failure repeats', async () => {
     const cwd = tempDir('prime-work-longrun-sameerror-')
-    const fail = scriptFile(cwd, 'verify.sh', 'echo "type error on line 12" 1>&2\nexit 1\n')
+    const fail = verifyScript(cwd, 'fail.cjs', 'console.error("type error on line 12"); process.exit(1)')
     let commits = 0
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
@@ -277,7 +276,7 @@ describe('LongRunService stop conditions', () => {
 
   it('stops after several iterations that only touch test files', async () => {
     const cwd = tempDir('prime-work-longrun-testonly-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     let commits = 0
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
@@ -301,7 +300,7 @@ describe('LongRunService stop conditions', () => {
 
   it('stops as a runtime failure after repeated prompt failures', async () => {
     const cwd = tempDir('prime-work-longrun-runtimefail-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
       runPromptToCompletion: async () => { throw new Error('RPC command prompt timed out') },
@@ -323,7 +322,7 @@ describe('LongRunService stop conditions', () => {
 
   it('stops as user-stopped when stop() is called while a prompt is in flight', async () => {
     const cwd = tempDir('prime-work-longrun-userstop-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     let calls = 0
     let service!: LongRunService
     const manager: FakeManager = {
@@ -352,7 +351,7 @@ describe('LongRunService stop conditions', () => {
 
   it('refuses a second task while one is already running', async () => {
     const cwd = tempDir('prime-work-longrun-single-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
       runPromptToCompletion: () => new Promise(() => undefined), // never resolves: keeps the first task "active"
@@ -373,7 +372,7 @@ describe('LongRunService stop conditions', () => {
 
   it('refuses to start in a worktree with no commits yet', async () => {
     const cwd = tempDir('prime-work-longrun-nocommits-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
       runPromptToCompletion: async () => fakeRuntime(cwd),
@@ -393,7 +392,7 @@ describe('LongRunService stop conditions', () => {
 
   it('reports the running session by its OMP session file path until it stops', async () => {
     const cwd = tempDir('prime-work-longrun-lookup-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const sessionFile = join(cwd, 'omp-session.jsonl')
     let releasePrompt: (() => void) | undefined
     const manager: FakeManager = {
@@ -537,7 +536,7 @@ describe('LongRunService fresh runtime loop', () => {
     const cwd = tempDir('prime-work-longrun-fresh-')
     const playbook = join(cwd, 'playbook.md')
     writeFileSync(playbook, 'follow the playbook\n')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const starts: Array<{ raw: { cwd?: string; model?: string }; extras: { noTitle?: boolean; evictIdle?: boolean; appendSystemPromptPath?: string } | undefined }> = []
     const stops: string[] = []
     let n = 0
@@ -576,7 +575,7 @@ describe('LongRunService fresh runtime loop', () => {
 
   it('heals a single runtime crash and stops after two consecutive failures', async () => {
     const cwd = tempDir('prime-work-longrun-heal-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     let startCalls = 0
     const manager: FakeManager = {
       startUnattended: async () => {
@@ -599,7 +598,7 @@ describe('LongRunService fresh runtime loop', () => {
     expect(startCalls).toBeGreaterThan(1)
 
     const cwd2 = tempDir('prime-work-longrun-doublefail-')
-    const pass2 = scriptFile(cwd2, 'verify.sh', 'exit 0\n')
+    const pass2 = verifyScript(cwd2, 'pass.cjs', 'process.exit(0)')
     const failing: FakeManager = {
       startUnattended: async () => { throw new Error('spawn failed') },
       runPromptToCompletion: async () => fakeRuntime(cwd2),
@@ -615,7 +614,7 @@ describe('LongRunService fresh runtime loop', () => {
 
   it('stops on the spend cap after summing the iteration session file', async () => {
     const cwd = tempDir('prime-work-longrun-cost-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const sessionFile = join(cwd, 'session.jsonl')
     const manager: FakeManager = {
       startUnattended: async () => {
@@ -648,7 +647,7 @@ describe('LongRunService fresh runtime loop', () => {
   // it — let the read above race a half-written or stale file.
   it('publishes a terminal snapshot only once its durable status landed', async () => {
     const cwd = tempDir('prime-work-longrun-durable-order-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const sessionFile = join(cwd, 'session.jsonl')
     const readStatus = (): { stopReason?: string; costUsd?: number } => JSON.parse(readFileSync(join(cwd, '.ancoder', 'status.json'), 'utf8'))
     const manager: FakeManager = {
@@ -696,7 +695,7 @@ describe('LongRunService fresh runtime loop', () => {
 
   it('does not stop on spend when the model has no pricing', async () => {
     const cwd = tempDir('prime-work-longrun-unpriced-cap-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const sessionFile = join(cwd, 'session.jsonl')
     const manager: FakeManager = {
       startUnattended: async () => {
@@ -720,7 +719,7 @@ describe('LongRunService fresh runtime loop', () => {
 
   it('restores an unfinished status.json as interrupted and continues from disk settings', async () => {
     const cwd = tempDir('prime-work-longrun-restore-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const pointerPath = join(cwd, 'long-run-active.json')
     const sessionFile = join(cwd, 'session.jsonl')
     mkdirSync(join(cwd, '.ancoder'))
@@ -771,7 +770,7 @@ describe('LongRunService fresh runtime loop', () => {
 
   it('discards a longrun/ worktree and refuses any other branch', async () => {
     const cwd = tempDir('prime-work-longrun-discard-')
-    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pass = verifyScript(cwd, 'pass.cjs', 'process.exit(0)')
     const removed: Array<{ cwd: unknown; path: unknown }> = []
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd),
@@ -801,7 +800,7 @@ describe('LongRunService fresh runtime loop', () => {
     }
     const blockedGit = fakeGit({ branch: async () => 'main' })
     const blocked = new LongRunService(blockedManager as never, blockedGit as never)
-    await blocked.start({ cwd: other, prompt: 'stay', verifyCommand: scriptFile(other, 'verify.sh', 'exit 0\n'), budgetMs: 5 * 60_000, maxIterations: 1 })
+    await blocked.start({ cwd: other, prompt: 'stay', verifyCommand: verifyScript(other, 'pass.cjs', 'process.exit(0)'), budgetMs: 5 * 60_000, maxIterations: 1 })
     const stayed = await waitForFinished(blocked)
     await expect(blocked.discard(stayed.runId)).rejects.toThrow(/longrun\//)
   })

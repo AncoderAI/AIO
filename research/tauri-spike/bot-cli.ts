@@ -1,13 +1,17 @@
+import { randomUUID } from 'node:crypto'
+import { isContinuationId } from './named-bot-tasks'
 import { open } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { Readable } from 'node:stream'
 import { isTerminalAgent } from './cli-plugins/adapters'
 import type { BotQueueAgent } from './bot-task-queue'
 import type { NamedBotTaskAgent } from './named-bot-tasks'
-import { isProjectBotCommand, isProjectSessionId, projectBotQuery } from './project-bot-commands'
-import type { ProjectBotCommand } from './project-bot-commands'
+import { isProjectBotCommand, isProjectSessionId, projectBotQuery } from './project-bot/commands'
+import { projectAttachmentIds } from './project-bot/management'
+import type { ProjectBotCommand } from './project-bot/commands'
 
-type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
+type ProjectTaskCommand = 'project-agent-list' | 'project-agent-models' | 'project-task-plan' | 'project-task-list' | 'project-task-wait' | 'project-task-continue'
+type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-team' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | ProjectTaskCommand | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause' | 'workflow-list' | 'workflow-start' | 'workflow-resume'
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
@@ -17,7 +21,7 @@ const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const TASK_NAME = BATCH_ID
 
 interface ParsedCommand {
-  command: BotCommand | ProjectBotCommand | 'project-send' | 'project-memory'
+  command: BotCommand | ProjectBotCommand | 'project-send' | 'project-memory' | 'project-bot-manage' | 'project-task-manage' | 'project-control' | 'project-accept' | 'project-tool'
   args: Record<string, unknown>
   json: boolean
 }
@@ -32,23 +36,36 @@ Usage:
   aio-bot input-handled <input-id> [--json]
   aio-bot input-next-turn <input-id> [--json]
   aio-bot project-status [--json]
+  aio-bot project-context [--json]
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
+  aio-bot project-overview [--offset <n> --snapshot <snapshot>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
-  aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-send --id <session-id> <prompt>|--stdin [--attachments <json-string-array>] [--depends-on <json>] [--json]
+  aio-bot project-bot-manage|project-task-manage|project-control|project-accept|project-tool --stdin [--json]
   aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
+  aio-bot project-agent-list [--json]
+  aio-bot project-agent-models <omp|claude|codex|grok-build|pi> [--json]
+  aio-bot project-task-plan --stdin [--request-id <id>] [--json]
+  aio-bot project-task-list [--json]
+  aio-bot project-task-wait <task> [--timeout-ms <milliseconds>] [--json]
+  aio-bot project-task-continue <task> <prompt>|--stdin [--depends-on <json>] [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
-  aio-bot task-plan --stdin [--json]
+  aio-bot task-plan --stdin [--request-id <id>] [--json]
+  aio-bot task-team --stdin [--request-id <id>] [--json]
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
-  aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot queue-start <batch-id> <manifest.json> [--json]
   aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
   aio-bot queue-resume <batch-id> [--json]
   aio-bot queue-pause <batch-id> [--json]
+  aio-bot workflow-list [--json]
+  aio-bot workflow-start <omp|claude|codex|grok-build> <prompt>|--stdin [--json]
+  aio-bot workflow-resume <run-id> <continue|retry> <attempt-id> [--json]
 
 Commands operate within the current AIO Bot session.`
 
@@ -75,6 +92,16 @@ function hasControlCharacter(value: string): boolean {
   })
 }
 
+function workflowResumeInput(action: unknown, attemptId: unknown) {
+  if (action !== 'continue' && action !== 'retry') {
+    fail('workflow-resume only supports continue or retry; resolve uncertain results in the AIO desktop app')
+  }
+  if (typeof attemptId !== 'string' || !/^[\da-f-]{36}$/i.test(attemptId)) {
+    fail('workflow-resume requires a valid attempt id')
+  }
+  return { action, attemptId }
+}
+
 export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; topic?: 'project-memory' } {
   const values = [...argv]
   const jsonIndex = values.indexOf('--json')
@@ -84,6 +111,25 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     return values[0] === 'project-memory' ? { help: true, topic: 'project-memory' } : { help: true }
   }
   const command = values.shift()
+  const dependencies: Record<string, unknown> = {}
+  if (command === 'project-task-continue' && values.includes('--repository')) {
+    const index = values.indexOf('--repository')
+    if (values.lastIndexOf('--repository') !== index) fail('Duplicate --repository')
+    dependencies.repository = JSON.parse(values[index + 1])
+    values.splice(index, 2)
+  }
+  if (command === 'project-send' || command === 'project-task-continue') {
+    const index = values.indexOf('--depends-on')
+    if (index >= 0) {
+      if (values.lastIndexOf('--depends-on') !== index) fail('Duplicate --depends-on')
+      dependencies.dependsOn = JSON.parse(values[index + 1])
+      values.splice(index, 2)
+    }
+  }
+  if (command === 'project-bot-manage' || command === 'project-task-manage' || command === 'project-control' || command === 'project-accept' || command === 'project-tool') {
+    if (values.length !== 1 || values[0] !== '--stdin') fail(`${command} requires --stdin`)
+    return { command, json, args: { stdin: true } }
+  }
   if (command === 'project-memory') {
     const action = values.shift()
     if (!action || !['list', 'search', 'read', 'put', 'delete', 'history', 'restore', 'sync'].includes(action)) {
@@ -124,12 +170,18 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     return { command, args, json }
   }
   if (command === 'project-send') {
+    const index = values.indexOf('--attachments')
+    if (index >= 0) {
+      if (values.lastIndexOf('--attachments') !== index) fail('Duplicate --attachments')
+      dependencies.attachments = projectAttachmentIds(JSON.parse(values[index + 1]))
+      values.splice(index, 2)
+    }
     const [flag, id, prompt] = values
     if (values.length !== 3 || flag !== '--id' || !isProjectSessionId(id)
       || !prompt.trim() || (prompt.startsWith('--') && prompt !== '--stdin')) {
       fail('project-send requires --id <session-id> and a prompt or --stdin')
     }
-    return { command, args: prompt === '--stdin' ? { id, stdin: true } : { id, prompt }, json }
+    return { command, args: { ...dependencies, id, ...(prompt === '--stdin' ? { stdin: true } : { prompt }) }, json }
   }
   if (isProjectBotCommand(command)) {
     const params = new URLSearchParams()
@@ -167,35 +219,62 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     if (values.length) fail(`${command} accepts one batch id`)
     return { command, args: { batchId }, json }
   }
+  if (command === 'workflow-list') {
+    if (values.length) fail('workflow-list accepts no arguments')
+    return { command, args: {}, json }
+  }
+  if (command === 'workflow-start') {
+    const agent = values.shift()
+    if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex' && agent !== 'grok-build') {
+      fail('workflow-start requires omp, claude, codex, or grok-build')
+    }
+    if (values.length === 1 && values[0] === '--stdin') return { command, args: { agent, stdin: true }, json }
+    const prompt = values.join(' ')
+    if (!prompt || prompt.startsWith('--')) fail('workflow-start requires a prompt or --stdin')
+    return { command, args: { agent, prompt }, json }
+  }
+  if (command === 'workflow-resume') {
+    const [id, action, attemptId, ...extra] = values
+    if (!id || !/^[\da-f-]{36}$/i.test(id)) fail('workflow-resume requires a valid workflow id')
+    const input = workflowResumeInput(action, attemptId)
+    if (extra.length) fail('workflow-resume accepts only a run id, action, and attempt id')
+    return { command, args: { id, ...input }, json }
+  }
   if (command === 'list') {
     if (values.length) fail('list does not accept positional arguments')
     return { command, args: {}, json }
   }
-  if (command === 'task-list') {
-    if (values.length) fail('task-list does not accept positional arguments')
+  if (command === 'task-list' || command === 'project-task-list') {
+    if (values.length) fail(`${command} does not accept positional arguments`)
     return { command, args: {}, json }
   }
-  if (command === 'task-wait') {
+  if (command === 'task-wait' || command === 'project-task-wait') {
     const [task, flag, value] = values
-    if (!task || !TASK_NAME.test(task)) fail('task-wait requires a valid task name')
+    if (!task || !TASK_NAME.test(task)) fail(`${command} requires a valid task name`)
     if (values.length !== 1 && (values.length !== 3 || flag !== '--timeout-ms' || !/^\d+$/.test(value))) {
-      fail('task-wait accepts only --timeout-ms <milliseconds>')
+      fail(`${command} accepts only --timeout-ms <milliseconds>`)
     }
     const timeoutMs = namedTaskWaitTimeout(Number(value ?? 0))
     return { command, args: { task, timeoutMs }, json }
   }
-  if (command === 'agent-list') {
-    if (values.length) fail('agent-list accepts no arguments')
+  if (command === 'agent-list' || command === 'project-agent-list') {
+    if (values.length) fail(`${command} accepts no arguments`)
     return { command, args: {}, json }
   }
-  if (command === 'agent-models') {
+  if (command === 'agent-models' || command === 'project-agent-models') {
     const [agent] = values
-    if (values.length !== 1 || (!isTerminalAgent(agent) && agent !== 'grok-build')) fail('agent-models requires a supported agent')
+    if (values.length !== 1 || (!isTerminalAgent(agent) && agent !== 'grok-build')) fail(`${command} requires a supported agent`)
     return { command, args: { agent }, json }
   }
-  if (command === 'task-plan') {
-    if (values.length !== 1 || values[0] !== '--stdin') fail('task-plan requires a JSON plan on --stdin')
-    return { command, args: { stdin: true }, json }
+  if (command === 'task-plan' || command === 'task-team' || command === 'project-task-plan') {
+    const index = values.indexOf('--request-id')
+    const requestId = values[index + 1]
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf('--request-id') !== index) fail('Invalid --request-id')
+      values.splice(index, 2)
+    }
+    if (values.length !== 1 || values[0] !== '--stdin') fail(`${command} requires a JSON plan on --stdin`)
+    return { command, args: { stdin: true, ...(index >= 0 ? { requestId } : {}) }, json }
   }
   if (command === 'input-list') {
     if (values.length) fail('input-list accepts no arguments')
@@ -233,21 +312,28 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     if (stdin ? values.length : !prompt) fail('task-start requires a prompt or --stdin')
     return { command, args: { task, agent, ...(stdin ? { stdin: true } : { prompt }), ...(model ? { model } : {}), timeoutMs }, json }
   }
-  if (command === 'task-continue') {
+  if (command === 'task-continue' || command === 'project-task-continue') {
+    const index = values.indexOf('--request-id')
+    const requestId = values[index + 1]
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf('--request-id') !== index) fail('Invalid --request-id')
+      values.splice(index, 2)
+    }
+    const id = { ...dependencies, ...(index >= 0 ? { requestId } : {}) }
     const timeoutIndex = values.indexOf('--timeout-ms')
     let timeoutMs = 0
     if (timeoutIndex >= 0) {
       const value = values[timeoutIndex + 1]
       timeoutMs = Number(value)
-      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail('task-continue --timeout-ms must be between 0 and 86400000')
+      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail(`${command} --timeout-ms must be between 0 and 86400000`)
       values.splice(timeoutIndex, 2)
     }
     const task = values.shift()
-    if (!task || !TASK_NAME.test(task)) fail('task-continue requires a valid task name')
-    if (values.length === 1 && values[0] === '--stdin') return { command, args: { task, stdin: true, timeoutMs }, json }
+    if (!task || !TASK_NAME.test(task)) fail(`${command} requires a valid task name`)
+    if (values.length === 1 && values[0] === '--stdin') return { command, args: { task, stdin: true, timeoutMs, ...id }, json }
     const prompt = values.join(' ')
-    if (!prompt) fail('task-continue requires a prompt or --stdin')
-    return { command, args: { task, prompt, timeoutMs }, json }
+    if (!prompt) fail(`${command} requires a prompt or --stdin`)
+    return { command, args: { task, prompt, timeoutMs, ...id }, json }
   }
   if (command === 'create' || command === 'send' || command === 'close') {
     fail('Bot delegation is headless only. Use task-start or task-continue')
@@ -306,7 +392,8 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'project-memory' && parsed.args.action === 'history') {
     return requestMemoryHistory(baseUrl, token, parsed.args)
   }
-  if (parsed.command === 'project-send' || parsed.command === 'project-memory') {
+  if (parsed.command === 'project-send' || parsed.command === 'project-memory'
+    || parsed.command === 'project-bot-manage' || parsed.command === 'project-task-manage' || parsed.command === 'project-control' || parsed.command === 'project-accept' || parsed.command === 'project-tool') {
     return request(baseUrl, token, `/v1/${parsed.command}`, 'POST', parsed.args, 0)
   }
   if (isProjectBotCommand(parsed.command)) {
@@ -328,27 +415,78 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     body = { id: parsed.args.id }
   }
   if (parsed.command === 'task-list') path = '/v1/tasks'
-  if (parsed.command === 'task-wait') {
-    return waitForCurrentTask(baseUrl, token, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs)
+  if (parsed.command === 'project-task-list') path = '/v1/project-tasks'
+  if (parsed.command === 'workflow-list') path = '/v1/workflows'
+  if (parsed.command === 'workflow-start') {
+    path = '/v1/workflows'; method = 'POST'; body = { agent: parsed.args.agent, prompt: parsed.args.prompt }
+  }
+  if (parsed.command === 'workflow-resume') {
+    path = `/v1/workflows/${encodeURIComponent(String(parsed.args.id))}/resume`; method = 'POST'
+    body = { action: parsed.args.action, attemptId: parsed.args.attemptId }
+  }
+  if (parsed.command === 'task-wait' || parsed.command === 'project-task-wait') {
+    const taskPath = parsed.command === 'project-task-wait' ? '/v1/project-tasks' : '/v1/tasks'
+    return waitForCurrentTask(baseUrl, token, taskPath, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs)
   }
   if (parsed.command === 'agent-list') path = '/v1/agents'
-  if (parsed.command === 'agent-models') {
-    return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, 'GET', undefined, Math.max(timeoutMs, 30_000))
+  if (parsed.command === 'project-agent-list') path = '/v1/project-agents'
+  if (parsed.command === 'agent-models' || parsed.command === 'project-agent-models') {
+    const agentsPath = parsed.command === 'project-agent-models' ? '/v1/project-agents' : '/v1/agents'
+    return request(baseUrl, token, `${agentsPath}/${encodeURIComponent(String(parsed.args.agent))}/models`, 'GET', undefined, Math.max(timeoutMs, 30_000))
   }
-  if (parsed.command === 'task-plan') {
-    const result = await request(baseUrl, token, '/v1/task-plans', 'POST', { tasks: parsed.args.tasks }, Math.max(timeoutMs, 30_000))
+  if (parsed.command === 'task-plan' || parsed.command === 'task-team' || parsed.command === 'project-task-plan') {
+    const plansPath = parsed.command === 'project-task-plan' ? '/v1/project-task-plans' : '/v1/task-plans'
+    const requestId = typeof parsed.args.requestId === 'string' ? parsed.args.requestId : randomUUID()
+    const send = () => request(baseUrl, token, plansPath, 'POST',
+      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn, repository: parsed.args.repository }, Math.max(timeoutMs, 30_000))
+    const result = await send().catch((error) => {
+      if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
+      return send()
+    })
     if (typeof result.id !== 'string' || !TASK_NAME.test(result.id)
       || (result.status !== 'started' && result.status !== 'failed')) {
       fail('AIO Bot control returned an invalid dispatch result')
     }
-    return result
+    if (parsed.command === 'task-plan' || parsed.command === 'project-task-plan') return result
+    if (!Array.isArray(result.tasks)) fail('AIO Bot control returned invalid team receipts')
+    // Members run concurrently, but the parent can yield its capacity lease only once at a time.
+    const tasks: Record<string, unknown>[] = []
+    let inputPending = false
+    for (const receipt of result.tasks) {
+      if (typeof receipt?.task !== 'string' || !TASK_NAME.test(receipt.task)) fail('Invalid team task name')
+      let member: Record<string, unknown> = receipt
+      if (!inputPending && receipt.status !== 'idle' && receipt.status !== 'failed') {
+        try {
+          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt)
+        } catch (error) {
+          tasks.push({
+            ...receipt,
+            waitError: error instanceof Error ? error.message : String(error),
+            resultConfirmed: false,
+            recoveryHint: `Check task-list --json for generation ${receipt.generation}, then run task-wait ${receipt.task} --json for that same generation. Do not redispatch.`,
+          })
+          continue
+        }
+      }
+      if (member.inputPending === true) inputPending = true
+      tasks.push({ ...member, resultConfirmed: member.status !== 'running' && member.unconfirmed !== true })
+    }
+    const nativeSteered = tasks.some((task) => task.nativeSteered === true)
+    const failed = result.status === 'failed' || tasks.some((task) => task.status === 'failed')
+    const resultsConfirmed = tasks.every((task) => task.resultConfirmed === true)
+    const status = failed ? 'failed' : resultsConfirmed ? 'completed' : 'running'
+    return { ...result, dispatchStatus: result.status, status, tasks, resultsConfirmed,
+      ...(inputPending ? { inputPending } : {}), ...(nativeSteered ? { nativeSteered } : {}) }
   }
   if (parsed.command === 'task-start') {
-    path = '/v1/tasks'; method = 'POST'
-    const { timeoutMs: _timeoutMs, ...input } = parsed.args
-    body = input
+    const { timeoutMs: waitMs, ...input } = parsed.args
+    return startNamedTask(baseUrl, token, input, namedTaskWaitTimeout(waitMs), Math.max(timeoutMs, 30_000))
   }
-  if (parsed.command === 'task-continue') { path = `/v1/tasks/${encodeURIComponent(String(parsed.args.task))}/input`; method = 'POST'; body = { prompt: parsed.args.prompt } }
+  if (parsed.command === 'task-continue' || parsed.command === 'project-task-continue') {
+    const taskPath = parsed.command === 'project-task-continue' ? '/v1/project-tasks' : '/v1/tasks'
+    return continueTask(baseUrl, token, taskPath, String(parsed.args.task), parsed.args.prompt, parsed.args.requestId,
+      namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs, parsed.args.dependsOn, parsed.args.repository)
+  }
   if (typeof parsed.args.batchId === 'string') {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`
     if (parsed.command === 'queue-start') { method = 'POST'; body = await readQueueManifest(String(parsed.args.manifestPath)) }
@@ -356,12 +494,6 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     if (parsed.command === 'queue-pause') { path += '/pause'; method = 'POST'; body = {} }
     if (parsed.command === 'queue-status' && typeof parsed.args.taskId === 'string') path += `?taskId=${encodeURIComponent(parsed.args.taskId)}`
     if (parsed.command === 'queue-wait') return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs))
-  }
-  if (parsed.command === 'task-start' || parsed.command === 'task-continue') {
-    const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs)
-    const admitted = await request(baseUrl, token, path, method, body, parsed.command === 'task-start' ? Math.max(timeoutMs, 30_000) : timeoutMs)
-    const task = String(parsed.args.task)
-    return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs)
   }
   if (parsed.command === 'events' && parsed.args.wait === 'next') return requestBotEvent(baseUrl, token, path, 0)
   const requestTimeout = parsed.command === 'events' && parsed.args.wait === 'next'
@@ -401,6 +533,10 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     if (!TASK_NAME.test(name)) fail('Named tasks require a valid task name')
     return '/v1/tasks/' + encodeURIComponent(name)
   }
+  const workflowPath = (id: string) => {
+    if (!/^[\da-f-]{36}$/i.test(id)) fail('Workflows require a valid run id')
+    return '/v1/workflows/' + encodeURIComponent(id)
+  }
   return {
     async create(agent: BotQueueAgent, options: { model?: string; initialPrompt?: string; fallbackTask?: string } = {}) {
       const receipt = await call('/v1/terminals', 'POST', { agent, ...options })
@@ -419,25 +555,24 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
       return result.inputPending === true ? [...events, { type: 'input_pending' }] : events
     },
     report: (status: string, summary: string) => call('/v1/events', 'POST', { status, summary }),
-    async startTask(options: { task: string; agent: NamedBotTaskAgent; prompt: string; model?: string; timeoutMs?: number }) {
+    async startTask(options: { task: string; agent: NamedBotTaskAgent; prompt: string; model?: string; timeoutMs?: number; requestId?: string }) {
       taskPath(options.task)
       const { timeoutMs = 0, ...input } = options
+      if (input.requestId !== undefined && !isContinuationId(input.requestId)) fail('Invalid --request-id')
       namedTaskWaitTimeout(timeoutMs)
-      const admitted = await call('/v1/tasks', 'POST', input, 30_000)
-      return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs)
+      return startNamedTask(baseUrl, token, input, timeoutMs, 30_000)
     },
-    async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number }, prompt?: string) {
+    async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number; requestId?: string }, prompt?: string) {
       const task = typeof taskOrOptions === 'string' ? taskOrOptions : taskOrOptions.task
       const turnPrompt = typeof taskOrOptions === 'string' ? prompt : taskOrOptions.prompt
       const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === 'string' ? 0 : taskOrOptions.timeoutMs ?? 0)
-      if (typeof turnPrompt !== 'string' || !turnPrompt.trim()) fail('Named task continuation requires a prompt')
-      const admitted = await call(taskPath(task) + '/input', 'POST', { prompt: turnPrompt })
-      return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs)
+      return continueTask(baseUrl, token, '/v1/tasks', task, turnPrompt,
+        typeof taskOrOptions === 'string' ? undefined : taskOrOptions.requestId, timeoutMs, 10_000)
     },
     listTasks: () => call('/v1/tasks'),
     waitTask(task: string, timeoutMs = 0) {
       taskPath(task)
-      return waitForCurrentTask(baseUrl, token, task, namedTaskWaitTimeout(timeoutMs))
+      return waitForCurrentTask(baseUrl, token, '/v1/tasks', task, namedTaskWaitTimeout(timeoutMs))
     },
     inputList: () => call('/v1/inputs'),
     inputHandled: (id: string) => call('/v1/inputs/handled', 'POST', { id }),
@@ -450,6 +585,15 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     queueWait(batchId: string, timeoutMs: number) {
       if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) fail('Invalid queue wait timeout')
       return waitForQueue(baseUrl, token, queuePath(batchId), timeoutMs)
+    },
+    listWorkflows: () => call('/v1/workflows'),
+    startWorkflow: (input: { agent: BotQueueAgent; prompt: string }) => call('/v1/workflows', 'POST', input),
+    async resumeWorkflow(id: string, input: { action: 'continue' | 'retry'; attemptId: string }) {
+      const body = workflowResumeInput(input?.action, input?.attemptId)
+      if (Reflect.ownKeys(input).some((key) => key !== 'action' && key !== 'attemptId')) {
+        fail('workflow-resume accepts only action and attemptId')
+      }
+      return call(workflowPath(id) + '/resume', 'POST', body)
     },
   }
 }
@@ -513,19 +657,49 @@ export function requestBotEvent(baseUrl: string, token: string, path: string, ti
   })
 }
 
-async function waitForCurrentTask(baseUrl: string, token: string, task: string, timeoutMs: number, requestTimeoutMs = 10_000) {
-  const summary = await request(baseUrl, token, `/v1/tasks/${encodeURIComponent(task)}`, 'GET', undefined, requestTimeoutMs)
+async function waitForCurrentTask(baseUrl: string, token: string, tasksPath: string, task: string, timeoutMs: number, requestTimeoutMs = 10_000) {
+  const summary = await request(baseUrl, token, `${tasksPath}/${encodeURIComponent(task)}`, 'GET', undefined, requestTimeoutMs)
   if (summary.task !== task) fail('AIO Bot control returned a different named task')
   if (summary.status === 'idle' || summary.status === 'failed') return summary
-  return waitForNamedTask(baseUrl, token, task, summary, timeoutMs)
+  return waitForNamedTask(baseUrl, token, task, summary, timeoutMs, tasksPath)
 }
 
-async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0): Promise<Record<string, unknown>> {
+async function continueTask(baseUrl: string, token: string, tasksPath: string, task: string, prompt: unknown,
+  requestId: unknown = randomUUID(), waitMs: number, timeoutMs: number, dependsOn?: unknown, repository?: unknown) {
+  if (!TASK_NAME.test(task)) fail('Named tasks require a valid task name')
+  if (typeof prompt !== 'string' || !prompt.trim()) fail('Named task continuation requires a prompt')
+  if (!isContinuationId(requestId)) fail('Invalid --request-id')
+  const path = `${tasksPath}/${encodeURIComponent(task)}/input`
+  const send = () => request(baseUrl, token, path, 'POST', { prompt, requestId, dependsOn, repository }, timeoutMs)
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
+    return send()
+  })
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation)
+    && Number(admitted.generation) > 0 && (admitted.status === 'idle' || admitted.status === 'failed')) return admitted
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs, tasksPath)
+}
+
+async function startNamedTask(baseUrl: string, token: string, input: Record<string, unknown>, waitMs: number, timeoutMs: number) {
+  const body = { ...input, requestId: input.requestId ?? randomUUID() }
+  const send = () => request(baseUrl, token, '/v1/tasks', 'POST', body, timeoutMs)
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
+    return send()
+  })
+  const task = String(input.task)
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation)
+    && Number(admitted.generation) > 0 && (admitted.status === 'idle' || admitted.status === 'failed')) return admitted
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs)
+}
+
+async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0,
+  tasksPath = '/v1/tasks'): Promise<Record<string, unknown>> {
   const generation = admitted.generation
   if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== 'running') {
     fail('AIO Bot control returned an invalid named task receipt')
   }
-  const path = `/v1/tasks/${encodeURIComponent(task)}`
+  const path = `${tasksPath}/${encodeURIComponent(task)}`
   namedTaskWaitTimeout(timeoutMs)
   const summary = await requestBotEvent(
     baseUrl, token, `${path}?generation=${generation}&waitMs=${timeoutMs}`, timeoutMs === 0 ? 0 : timeoutMs + 2_000,
@@ -600,14 +774,29 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
     }
     if (!value.trim()) fail(`No ${parsed.command === 'report' ? 'report summary' : 'task text'} on stdin`)
     delete parsed.args.stdin
-    if (parsed.command === 'task-plan') {
-      let plan: unknown
-      try { plan = JSON.parse(value) } catch { fail('task-plan stdin must contain a JSON object with a tasks array') }
-      if (!plan || typeof plan !== 'object' || !('tasks' in plan) || !Array.isArray(plan.tasks)) {
-        fail('task-plan stdin must contain a JSON object with a tasks array')
+    if (parsed.command === 'project-bot-manage' || parsed.command === 'project-task-manage' || parsed.command === 'project-control' || parsed.command === 'project-accept' || parsed.command === 'project-tool') {
+      const input = JSON.parse(value)
+      if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Expected a management JSON object')
+      if (parsed.command === 'project-bot-manage' && 'attachments' in input) {
+        if (input.action !== 'create') fail('Only Bot creation accepts attachments')
+        projectAttachmentIds(input.attachments)
       }
+      parsed.args = input
+    } else if (parsed.command === 'task-plan' || parsed.command === 'task-team' || parsed.command === 'project-task-plan') {
+      let plan: unknown
+      const invalidPlan = `${parsed.command} stdin must contain a JSON object with a tasks array`
+      try { plan = JSON.parse(value) } catch { fail(invalidPlan) }
+      if (!plan || typeof plan !== 'object' || !('tasks' in plan) || !Array.isArray(plan.tasks)) {
+        fail(invalidPlan)
+      }
+      if (parsed.command === 'project-task-plan' && Reflect.ownKeys(plan).some((key) => key !== 'tasks' && key !== 'dependsOn' && key !== 'repository')) {
+        fail('project-task-plan stdin only accepts a tasks array and optional dependsOn and repository')
+      }
+      if (parsed.command === 'project-task-plan' && 'repository' in plan) parsed.args.repository = plan.repository
+      if (parsed.command === 'project-task-plan' && 'dependsOn' in plan) parsed.args.dependsOn = plan.dependsOn
       parsed.args.tasks = plan.tasks
-    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-send') parsed.args.prompt = value
+    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-task-continue' || parsed.command === 'project-send'
+      || parsed.command === 'workflow-start') parsed.args.prompt = value
     else {
       if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_BODY_BYTES) {
         fail('Report summary exceeds the request limit after JSON encoding')

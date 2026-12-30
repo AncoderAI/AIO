@@ -64,8 +64,8 @@ describe('AIO Bot CLI', () => {
         '/v1/tasks', '/v1/tasks/settings-fix?generation=1&waitMs=0', '/v1/tasks/settings-fix/input',
         '/v1/tasks/settings-fix?generation=2&waitMs=0', '/v1/tasks',
       ])
-      expect(calls[0]?.body).toEqual({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.' })
-      expect(calls[2]?.body).toEqual({ prompt: 'Add regression coverage.' })
+      expect(calls[0]?.body).toEqual({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.', requestId: expect.any(String) })
+      expect(calls[2]?.body).toEqual({ prompt: 'Add regression coverage.', requestId: expect.any(String) })
       await expect(bot.continueTask({ task: 'settings-fix', prompt: '' })).rejects.toThrow(/requires a prompt/)
       await expect(bot.continueTask('../foreign', 'test')).rejects.toThrow(/valid task name/)
     })
@@ -104,6 +104,47 @@ describe('AIO Bot CLI', () => {
     expect(() => parseBotCliArgs(['agent-models', 'shell'])).toThrow(/supported agent/)
   })
 
+  it('routes the six Project Bot Agent commands only through project-scoped APIs', async () => {
+    const agents = { agents: [{ id: 'codex', ready: true }] }
+    const models = { models: [{ id: 'gpt-5.6-sol' }] }
+    const task = { task: 'inspect', agent: 'codex', prompt: 'Inspect the project' }
+    const plan = { id: 'project-plan-1', status: 'started', tasks: [{ task: 'inspect', generation: 1, status: 'running' }] }
+    const tasks = { tasks: [{ task: 'inspect', agent: 'codex' }] }
+    const running = { task: 'inspect', generation: 1, status: 'running' }
+    const firstResult = { task: 'inspect', generation: 1, status: 'idle', lastResult: 'inspected' }
+    const continued = { task: 'inspect', generation: 2, status: 'running' }
+    const secondResult = { task: 'inspect', generation: 2, status: 'idle', lastResult: 'verified' }
+    await withJsonSequence([
+      agents, models, plan, tasks, running, firstResult, continued, secondResult,
+    ], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'project-fixture' }
+      await expect(runBotCli(['project-agent-list', '--json'], env)).resolves.toBe(JSON.stringify(agents))
+      await expect(runBotCli(['project-agent-models', 'codex', '--json'], env)).resolves.toBe(JSON.stringify(models))
+      await expect(runBotCli(['project-task-plan', '--stdin', '--json'], env,
+        Readable.from([JSON.stringify({ tasks: [task] })]))).resolves.toBe(JSON.stringify(plan))
+      await expect(runBotCli(['project-task-list', '--json'], env)).resolves.toBe(JSON.stringify(tasks))
+      await expect(runBotCli(['project-task-wait', 'inspect', '--json'], env)).resolves.toBe(JSON.stringify(firstResult))
+      await expect(runBotCli(['project-task-continue', 'inspect', 'Verify', '--request-id', 'turn-2', '--json'], env))
+        .resolves.toBe(JSON.stringify(secondResult))
+
+      expect(calls).toEqual([
+        { url: '/v1/project-agents', method: 'GET' },
+        { url: '/v1/project-agents/codex/models', method: 'GET' },
+        { url: '/v1/project-task-plans', method: 'POST', body: { tasks: [task], requestId: expect.any(String) } },
+        { url: '/v1/project-tasks', method: 'GET' },
+        { url: '/v1/project-tasks/inspect', method: 'GET' },
+        { url: '/v1/project-tasks/inspect?generation=1&waitMs=0', method: 'GET' },
+        { url: '/v1/project-tasks/inspect/input', method: 'POST', body: { prompt: 'Verify', requestId: 'turn-2' } },
+        { url: '/v1/project-tasks/inspect?generation=2&waitMs=0', method: 'GET' },
+      ])
+      expect(calls.every(({ url }) => !/^\/v1\/(agents|task-plans|tasks)(?:\/|$)/.test(url))).toBe(true)
+    })
+    await expect(runBotCli(['project-task-plan', '--stdin'], {
+      AIO_BOT_API_URL: 'http://127.0.0.1:1', AIO_BOT_CAPABILITY: 'project-fixture',
+    }, Readable.from([JSON.stringify({ tasks: [task], projectId: 'foreign' })])))
+      .rejects.toThrow(/only accepts a tasks array/)
+  })
+
   it('submits a named dispatch plan once and returns the started task', async () => {
     const task = { task: 'inspect', agent: 'pi', prompt: 'Inspect the project' }
     const started = { id: 'plan-1', status: 'started', tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }] }
@@ -112,7 +153,7 @@ describe('AIO Bot CLI', () => {
       expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks: [task] })]))))
         .toEqual(started)
       expect(calls).toEqual([
-        { url: '/v1/task-plans', method: 'POST', body: { tasks: [task] } },
+        { url: '/v1/task-plans', method: 'POST', body: { tasks: [task], requestId: expect.any(String) } },
       ])
     })
   })
@@ -126,7 +167,7 @@ describe('AIO Bot CLI', () => {
       const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
       expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks })]))))
         .toEqual(failed)
-      expect(calls).toEqual([{ url: '/v1/task-plans', method: 'POST', body: { tasks } }])
+      expect(calls).toEqual([{ url: '/v1/task-plans', method: 'POST', body: { tasks, requestId: expect.any(String) } }])
     })
   })
 
@@ -156,12 +197,80 @@ describe('AIO Bot CLI', () => {
       await requestBotControl(baseUrl, 'secret', start)
       await requestBotControl(baseUrl, 'secret', continuation)
       expect(calls[0]).toMatchObject({ url: '/v1/tasks', body: {
-        task: 'settings-fix', agent: 'pi', prompt: 'Inspect state.\nImplement the fix.',
+        task: 'settings-fix', agent: 'pi', prompt: 'Inspect state.\nImplement the fix.', requestId: expect.any(String),
       } })
       expect(calls[1]?.url).toBe('/v1/tasks/settings-fix?generation=1&waitMs=0')
       expect(calls[2]).toMatchObject({ url: '/v1/tasks/settings-fix/input', body: { prompt: 'Add tests' } })
       expect(calls[3]?.url).toBe('/v1/tasks/settings-fix?generation=2&waitMs=0')
     })
+  })
+
+  it('reuses a dispatch request ID on plan transport failure and honors an explicit ID', async () => {
+    const calls: unknown[] = []
+    const tasks = [{ task: 'inspect', agent: 'pi', prompt: 'Inspect' }]
+    await withEventServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => { body += chunk })
+      req.on('end', () => {
+        calls.push(JSON.parse(body))
+        if (calls.length === 1) return req.socket.destroy()
+        res.end(JSON.stringify({
+          id: 'fixed-plan', status: 'started',
+          tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }],
+        }))
+      })
+    }, async (baseUrl) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'test' }
+      await runBotCli(['task-plan', '--stdin', '--request-id', 'fixed-plan', '--json'], env,
+        Readable.from([JSON.stringify({ tasks })]))
+      expect(calls).toEqual([
+        { tasks, requestId: 'fixed-plan' }, { tasks, requestId: 'fixed-plan' },
+      ])
+      await expect(runBotCli(['task-plan', '--stdin', '--request-id', 'bad id', '--json'], env,
+        Readable.from([JSON.stringify({ tasks })]))).rejects.toThrow(/request-id/)
+      expect(calls).toHaveLength(2)
+    })
+    expect(() => parseBotCliArgs(['task-plan', '--stdin', '--request-id'])).toThrow(/request-id/)
+  })
+
+  it('accepts and validates a dispatch request ID when starting a single named task', async () => {
+    await withJsonSequence([
+      { task: 'fixed', status: 'running', generation: 1 },
+      { task: 'fixed', status: 'idle', generation: 1, lastResult: 'done' },
+    ], async (baseUrl, calls) => {
+      const bot = createBotClient({ AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' })
+      await expect(bot.startTask({ task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'bad id' }))
+        .rejects.toThrow(/request-id/)
+      await expect(bot.startTask({ task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'start-1' }))
+        .resolves.toMatchObject({ task: 'fixed', status: 'idle', lastResult: 'done' })
+      expect(calls).toEqual([
+        { url: '/v1/tasks', method: 'POST', body: { task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'start-1' } },
+        { url: '/v1/tasks/fixed?generation=1&waitMs=0', method: 'GET' },
+      ])
+    })
+  })
+
+  it('reuses a continuation ID on transport failure and never retries a conflict', async () => {
+    const calls: unknown[] = []
+    await withEventServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => { body += chunk })
+      req.on('end', () => {
+        calls.push(JSON.parse(body))
+        if (calls.length === 1) return req.socket.destroy()
+        if (calls.length === 2) return res.end(JSON.stringify({ task: 'demo', generation: 2, status: 'idle', replayed: true }))
+        res.writeHead(409).end(JSON.stringify({ error: 'conflict' }))
+      })
+    }, async (baseUrl) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'test' }
+      await runBotCli(['task-continue', 'demo', 'check', '--json'], env)
+      expect(calls[0]).toEqual({ prompt: 'check', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/) })
+      expect(calls[1]).toEqual(calls[0])
+      await expect(runBotCli(['task-continue', 'demo', '--request-id', 'fixed', 'check'], env)).rejects.toThrow('conflict')
+      expect(calls[2]).toEqual({ prompt: 'check', requestId: 'fixed' })
+      expect(calls).toHaveLength(3)
+    })
+    expect(() => parseBotCliArgs(['task-continue', 'demo', 'check', '--request-id', 'bad id'])).toThrow(/request-id/)
   })
 
   it('parses queue commands and rejects invalid batch ids and wait bounds', () => {
@@ -174,6 +283,62 @@ describe('AIO Bot CLI', () => {
     expect(parseBotCliArgs(['queue-wait', 'batch-1', '--timeout-ms', '0'])).toMatchObject({
       command: 'queue-wait', args: { batchId: 'batch-1', timeoutMs: 0 },
     })
+  })
+
+  it('parses workflow commands and sends the attempt cursor on resume', async () => {
+    const runId = '11111111-1111-4111-8111-111111111111'
+    const attemptId = '22222222-2222-4222-8222-222222222222'
+    expect(parseBotCliArgs(['workflow-list', '--json'])).toEqual({ command: 'workflow-list', args: {}, json: true })
+    expect(parseBotCliArgs(['workflow-start', 'codex', 'Implement', 'and', 'test'])).toEqual({
+      command: 'workflow-start', args: { agent: 'codex', prompt: 'Implement and test' }, json: false,
+    })
+    expect(() => parseBotCliArgs(['workflow-resume', runId, 'confirm', attemptId])).toThrow(/desktop app/)
+    expect(() => parseBotCliArgs(['workflow-resume', runId, 'retry', attemptId, 'Verified'])).toThrow(/only a run id/)
+    expect(() => parseBotCliArgs(['workflow-resume', runId, 'continue', 'invalid'])).toThrow(/attempt id/)
+
+    const parsed = parseBotCliArgs(['workflow-resume', runId, 'retry', attemptId, '--json'])
+    if ('help' in parsed) throw new Error('Unexpected help')
+    await withJsonSequence([{ id: runId, status: 'running' }], async (baseUrl, calls) => {
+      await requestBotControl(baseUrl, 'secret', parsed)
+      expect(calls).toEqual([{
+        url: `/v1/workflows/${runId}/resume`, method: 'POST',
+        body: { action: 'retry', attemptId },
+      }])
+    })
+  })
+
+  it('limits script workflow resumes to continue or retry with an attempt id', async () => {
+    const runId = '11111111-1111-4111-8111-111111111111'
+    const attemptId = '22222222-2222-4222-8222-222222222222'
+    await withJsonSequence([{}, {}], async (baseUrl, calls) => {
+      const bot = createBotClient({ AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' })
+      // @ts-expect-error JavaScript callers can still request desktop-only confirmation.
+      await expect(bot.resumeWorkflow(runId, { action: 'confirm', attemptId })).rejects.toThrow(/desktop app/)
+      for (const extra of [{ summary: '' }, { verified: false }, { confirm: true }]) {
+        await expect(bot.resumeWorkflow(runId, { action: 'retry', attemptId, ...extra }))
+          .rejects.toThrow(/only action and attemptId/)
+      }
+      await expect(bot.resumeWorkflow(runId, { action: 'continue', attemptId: 'bad' })).rejects.toThrow(/attempt id/)
+      expect(calls).toEqual([])
+
+      await bot.resumeWorkflow(runId, { action: 'continue', attemptId })
+      await bot.resumeWorkflow(runId, { action: 'retry', attemptId })
+      expect(calls).toEqual(['continue', 'retry'].map((action) => ({
+        url: `/v1/workflows/${runId}/resume`, method: 'POST', body: { action, attemptId },
+      })))
+    })
+  })
+
+  it('accepts exact multiline workflow input from stdin', async () => {
+    const prompt = '第一行\n第二行 $(never-run)'
+    const fetchMock = vi.fn(async (_url: URL, init: RequestInit) => Response.json({ id: 'run', body: init.body }))
+    vi.stubGlobal('fetch', fetchMock)
+    await runBotCli(
+      ['workflow-start', 'omp', '--stdin', '--json'],
+      { AIO_BOT_API_URL: 'http://127.0.0.1:12345', AIO_BOT_CAPABILITY: 'fixture' },
+      Readable.from([prompt]),
+    )
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toEqual({ agent: 'omp', prompt })
   })
 
   it('waits for the terminal queue event in one request', async () => {

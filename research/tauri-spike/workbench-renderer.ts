@@ -1,4 +1,5 @@
 import { runHeadlessTask } from '../../src/lib/headless-task'
+import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
@@ -48,9 +49,12 @@ const domainNames: Record<DesktopDomain, string> = {
   settings: 'settings',
   browser: 'browser',
   diagnostics: 'diagnostics',
+  workflows: 'workflows',
+  projectTools: 'project-tools',
 }
 
 const eventMethods = new Map<string, string>([
+  ['projects.onTrashProgress', 'projects:trash-progress'],
   ['headless.onEvent', 'headless:event'],
   ['headless.onBotResultsChanged', 'headless:bot-results-changed'],
   ['app.onOpenSettings', 'app:open-settings'],
@@ -180,19 +184,74 @@ function subscribe(eventName: string, callback: (payload: unknown) => void, noti
 
 function domainApi(domain: DesktopDomain): object {
   const wireDomain = domainNames[domain]
+  let cached: { key: string; cursor: number; rows: Map<string, BotRecoveryResult> } | undefined
+  let revision = 0
+  let readingProject: string | undefined
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'headless' && property === 'decideProjectApproval') {
+        return (...args: unknown[]) => request('headless:decide-project-approval', args).catch(error => {
+          // A lost reply may already have consumed the approval. Force a full read.
+          if (readingProject === args[0]) {
+            revision++
+            cached = undefined
+          }
+          throw error
+        })
+      }
+      if (domain === 'headless' && property === 'projectBotDefaults') {
+        return (...args: unknown[]) => request('headless:project-bot-defaults', args)
+      }
+      if (domain === 'headless' && property === 'projectDependencies') {
+        return (project: string, cwd: string, conversation: string) =>
+          request('headless:list-bot-results', [project, cwd, conversation, 0, 0, 'dependencies'])
+      }
       if (domain === 'headless' && property === 'listBotResults') {
         return async (projectId: string, cwd: string, conversationId: string) => {
-          const results = new Map<string, BotRecoveryResult>()
+          const key = JSON.stringify([projectId, cwd, conversationId])
+          readingProject = projectId
+          const version = ++revision
+          if (cached?.key !== key) cached = undefined
+          let since = cached?.cursor ?? 0
+          const results = new Map(cached?.rows)
           let offset = 0
+          let restarts = 0
+          let cursor: number | undefined
+          let activeIds: string[] | undefined
           while (true) {
-            const page = await request<{ rows: BotRecoveryResult[]; next?: number }>(
-              'headless:list-bot-results', [projectId, cwd, conversationId, offset],
+            const args = [projectId, cwd, conversationId, offset]
+            if (conversationId === projectBotConversationId(projectId)) args.push(since)
+            const page = await request<{ rows: BotRecoveryResult[]; next?: number; cursor?: number; reset?: boolean; activeIds?: string[] }>(
+              'headless:list-bot-results', args,
             )
-            for (const row of page.rows) results.set(row.id, row)
-            if (page.next === undefined) return [...results.values()]
+            if (version !== revision && page.cursor !== undefined) throw new Error('Bot result request superseded')
+            if (!offset) {
+              cursor = page.cursor
+              activeIds = page.activeIds
+              if (page.reset || cursor === undefined) results.clear()
+              else if (page.activeIds) {
+                const retained = new Set(page.activeIds)
+                for (const [id, row] of results) if (!retained.has(row.id)) results.delete(id)
+              }
+            }
+            // Grants and global history eviction can change membership without advancing this project's cursor.
+            const moved = cursor !== page.cursor || activeIds?.length !== page.activeIds?.length
+              || activeIds?.some((id, index) => id !== page.activeIds?.[index])
+            if (!moved) for (const row of page.rows) mergeBotResult(results, row)
+            const received = activeIds && page.next === undefined
+              ? new Set([...results.values()].map(row => row.id)) : undefined
+            if (moved || (received && activeIds?.some(id => !received.has(id)))) {
+              if (++restarts > 3) throw new Error('Bot results changed during pagination. Retry to refresh.')
+              offset = 0
+              since = 0
+              results.clear()
+              continue
+            }
+            if (page.next === undefined) {
+              if (version === revision && cursor !== undefined) cached = { key, cursor, rows: results }
+              return [...results.values()]
+            }
             if (page.next <= offset) throw new Error('Invalid bot result offset')
             offset = page.next
           }
