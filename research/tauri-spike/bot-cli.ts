@@ -444,20 +444,32 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     if (!Array.isArray(result.tasks)) fail('AIO Bot control returned invalid team receipts')
     // Members run concurrently, but the parent can yield its capacity lease only once at a time.
     const tasks: Record<string, unknown>[] = []
+    let inputPending = false
     for (const receipt of result.tasks) {
       if (typeof receipt?.task !== 'string' || !TASK_NAME.test(receipt.task)) fail('Invalid team task name')
-      try {
-        tasks.push(receipt.status === 'idle' || receipt.status === 'failed'
-          ? receipt
-          : await waitForNamedTask(baseUrl, token, receipt.task, receipt))
-      } catch (error) {
-        tasks.push({ ...receipt, status: 'failed', error: error instanceof Error ? error.message : String(error) })
+      let member: Record<string, unknown> = receipt
+      if (!inputPending && receipt.status !== 'idle' && receipt.status !== 'failed') {
+        try {
+          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt)
+        } catch (error) {
+          tasks.push({
+            ...receipt,
+            waitError: error instanceof Error ? error.message : String(error),
+            resultConfirmed: false,
+            recoveryHint: `Check task-list --json for generation ${receipt.generation}, then run task-wait ${receipt.task} --json for that same generation. Do not redispatch.`,
+          })
+          continue
+        }
       }
+      if (member.inputPending === true) inputPending = true
+      tasks.push({ ...member, resultConfirmed: member.status !== 'running' && member.unconfirmed !== true })
     }
-    const inputPending = tasks.some((task) => task.inputPending === true)
+    const nativeSteered = tasks.some((task) => task.nativeSteered === true)
     const failed = result.status === 'failed' || tasks.some((task) => task.status === 'failed')
-    const status = failed ? 'failed' : tasks.some((task) => task.status === 'running') ? 'running' : 'completed'
-    return { ...result, dispatchStatus: result.status, status, tasks, ...(inputPending ? { inputPending } : {}) }
+    const resultsConfirmed = tasks.every((task) => task.resultConfirmed === true)
+    const status = failed ? 'failed' : resultsConfirmed ? 'completed' : 'running'
+    return { ...result, dispatchStatus: result.status, status, tasks, resultsConfirmed,
+      ...(inputPending ? { inputPending } : {}), ...(nativeSteered ? { nativeSteered } : {}) }
   }
   if (parsed.command === 'task-start') {
     path = '/v1/tasks'; method = 'POST'

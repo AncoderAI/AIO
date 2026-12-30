@@ -7,7 +7,7 @@ import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatc
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { dispatchFeatures, isContinuationId, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
-import type { CapacityLease } from './adaptive-capacity'
+import { CapacityLeaseYieldConflict, type CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
 import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
 import { assertReplacements } from './project-bot/handoff'
@@ -30,6 +30,8 @@ interface PairingCode {
   timer: NodeJS.Timeout
 }
 
+type InputNotice = { inputPending: true; nativeSteered?: true }
+
 interface BotSession {
   id: string
   ownerId: string
@@ -43,7 +45,7 @@ interface BotSession {
   pairing?: { rootId: string; expires: number; signal: AbortSignal }
   closed: AbortController
   eventReaderActive: boolean
-  inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<() => void>; onHandled(id: string): void }
+  inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<(notice: InputNotice) => void>; onHandled(id: string): void }
   onDispatchSummary?(summary: BotDispatchSummary): void
   withYieldedCapacity?<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T>
 }
@@ -146,22 +148,26 @@ async function waitInScope<T>(
 
 async function waitAtInputCheckpoint<T>(
   session: BotSession, response: ServerResponse, wait: (signal: AbortSignal) => Promise<T>, snapshot: () => Promise<T>,
-): Promise<{ value: T; inputPending?: true }> {
+): Promise<{ value: T; notice?: InputNotice }> {
   const inbox = session.inputs
   if (!inbox) return { value: await waitInScope(session, response, wait, true) }
   if (inbox.offered.size) {
-    return { value: await waitInScope(session, response, snapshot), inputPending: true }
+    return { value: await waitInScope(session, response, snapshot), notice: { inputPending: true } }
   }
   const input = new AbortController()
-  const reason = new Error('A Bot input is ready to read')
-  const wake = () => input.abort(reason)
+  const reason = new Error('A Bot input arrived')
+  let notice: InputNotice | undefined
+  const wake = (next: InputNotice) => {
+    if (!notice || next.nativeSteered) notice = next
+    input.abort(reason)
+  }
   inbox.waiters.add(wake)
   try {
     const value = await waitInScope(session, response, (signal) => wait(AbortSignal.any([signal, input.signal])), true)
-    return { value, ...(input.signal.aborted || inbox.offered.size ? { inputPending: true } : {}) }
+    return { value, notice }
   } catch (error) {
     if (error !== reason) throw error
-    return { value: await waitInScope(session, response, snapshot), inputPending: true }
+    return { value: await waitInScope(session, response, snapshot), notice }
   } finally {
     inbox.waiters.delete(wake)
   }
@@ -450,9 +456,15 @@ export class BotControlService {
     if (inputs.offered.has(id) || inputs.decided.has(id)) return true
     if (inputs.offered.size + inputs.decided.size >= 32) return false
     inputs.offered.set(id, text)
-    for (const wake of inputs.waiters) wake()
-    for (const wake of session.waiters) wake()
+    for (const wake of inputs.waiters) wake({ inputPending: true })
     return true
+  }
+
+  notifySteered(sessionId: string): void {
+    const session = this.sessions.get(sessionId)
+    if (!session?.inputs || session.closed.signal.aborted) return
+    // The provider already owns the input. Only interrupt currently blocked calls.
+    for (const wake of session.inputs.waiters) wake({ inputPending: true, nativeSteered: true })
   }
 
   attach(id: string, terminalId: string): void {
@@ -1256,7 +1268,7 @@ export class BotControlService {
           const generationText = url.searchParams.get('generation')
           const waitText = url.searchParams.get('waitMs')
           let task: NamedBotTaskSummary | undefined
-          let inputPending: true | undefined
+          let notice: InputNotice | undefined
           if (generationText !== null || waitText !== null) {
             if (!generationText || !/^\d+$/.test(generationText) || waitText === null || !/^\d+$/.test(waitText)) {
               throw new TypeError('Named Bot task wait requires generation and waitMs')
@@ -1273,10 +1285,10 @@ export class BotControlService {
                 return current
               })
             task = checkpoint.value
-            inputPending = checkpoint.inputPending
+            notice = checkpoint.notice
           } else task = await namedTasks.get(session.ownerId, taskRoute[1])
           return json(response, task ? 200 : 404, task
-            ? { ...task, ...(inputPending ? { inputPending } : {}) }
+            ? { ...task, ...notice }
             : { error: 'Named Bot task was not found' })
         }
         if (request.method === 'POST' && !taskRoute[1]) {
@@ -1363,18 +1375,18 @@ export class BotControlService {
         const checkpoint = terminalWait
           ? await waitAtInputCheckpoint(session, response, (signal) => queue.waitForTerminal(timeoutMs, signal),
             async () => queue.summary())
-          : { value: waitMs ? await queue.wait(waitMs) : queue.summary(), inputPending: undefined }
+          : { value: waitMs ? await queue.wait(waitMs) : queue.summary() }
         const result = checkpoint.value
         const { tasks, ...summary } = result
         const taskId = url.searchParams.get('taskId')
         if (taskId !== null) {
           const task = tasks.find(({ id }) => id === taskId)
-          return json(response, task ? 200 : 404, task ?? { error: 'Queue task not found' })
+          return json(response, task ? 200 : 404, task ? { ...task, ...checkpoint.notice } : { error: 'Queue task not found' })
         }
         const exceptions = tasks.filter(({ status }) => status === 'failed' || status === 'blocked')
         return json(response, 200, {
           batchId: queueRoute[1], ...summary, total: tasks.length,
-          ...(checkpoint.inputPending ? { inputPending: true } : {}),
+          ...checkpoint.notice,
           exceptions: exceptions.slice(0, 10).map((task) => ({ ...task, summary: task.summary?.slice(0, 500) })),
           omittedExceptions: Math.max(0, exceptions.length - 10),
         })
@@ -1390,6 +1402,7 @@ export class BotControlService {
         }
         session.eventReaderActive = true
         const waitForNext = waitMode === 'next'
+        let notice: InputNotice | undefined
         const waitMs = Math.min(Math.max(Number(url.searchParams.get('waitMs') ?? 0) || 0, 0), 25_000)
         try {
           if (!session.events.length && !session.inputs?.offered.size && (waitForNext || waitMs)) await new Promise<void>((resolve) => {
@@ -1398,16 +1411,22 @@ export class BotControlService {
               if (timer) clearTimeout(timer)
               response.off('close', done)
               session.waiters.delete(done)
+              session.inputs?.waiters.delete(onInput)
               resolve()
+            }
+            const onInput = (next: InputNotice) => {
+              notice = next
+              done()
             }
             if (!waitForNext) timer = setTimeout(done, waitMs)
             response.once('close', done)
             session.waiters.add(done)
+            session.inputs?.waiters.add(onInput)
           })
           if (response.destroyed) return
           session.closed.signal.throwIfAborted()
           return json(response, 200, { events: session.events.splice(0),
-            ...(session.inputs?.offered.size ? { inputPending: true } : {}) })
+            ...(notice ?? (session.inputs?.offered.size ? { inputPending: true } : {})) })
         } finally {
           session.eventReaderActive = false
         }
@@ -1429,6 +1448,12 @@ export class BotControlService {
     } catch (error) {
       if (response.destroyed) return
       if (error instanceof BotScopeClosed) return json(response, 401, { error: error.message })
+      if (error instanceof CapacityLeaseYieldConflict) {
+        return json(response, 409, {
+          code: error.code,
+          error: `${error.message}. Let the current wait finish, then retry waits serially without redispatching tasks.`,
+        })
+      }
       if (error instanceof NamedBotTaskConflict) return json(response, 409, { error: message(error) })
       return json(response, error instanceof SyntaxError || error instanceof TypeError ? 400 : 500, { error: message(error) })
     }

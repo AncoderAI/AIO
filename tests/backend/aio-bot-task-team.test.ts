@@ -28,7 +28,9 @@ async function team(results: Record<string, unknown>[], error?: string,
     waiting = true
     await new Promise((resolve) => setTimeout(resolve, 15))
     waiting = false
-    response.end(JSON.stringify(results[index] ?? {}))
+    const result = results[index] ?? {}
+    if (result.error && !result.status) response.statusCode = 409
+    response.end(JSON.stringify(result))
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
@@ -39,7 +41,8 @@ async function team(results: Record<string, unknown>[], error?: string,
     const output = await runBotCli(['task-team', '--stdin', '--json'], env, Readable.from([body]))
     expect(calls[0]).toBe('POST /v1/task-plans')
     expect(JSON.parse(calls[1]!)).toEqual({ tasks, requestId: expect.any(String) })
-    expect(calls.slice(2).sort()).toEqual(admitted
+    const interrupted = results.findIndex((result) => result.inputPending === true)
+    expect(calls.slice(2)).toEqual((interrupted < 0 ? admitted : admitted.slice(0, interrupted + 1))
       .filter(({ status }) => status !== 'idle' && status !== 'failed')
       .map(({ task, generation }) => `GET /v1/tasks/${task}?generation=${generation}&waitMs=0`))
     return JSON.parse(output)
@@ -49,9 +52,17 @@ async function team(results: Record<string, unknown>[], error?: string,
 }
 
 describe('task-team', () => {
+  it('returns immediately on native input and retains later receipts without waiting', async () => {
+    const pending = { ...receipts[0], inputPending: true, nativeSteered: true }
+    expect(await team([pending], undefined, receipts)).toMatchObject({
+      status: 'running', inputPending: true, nativeSteered: true, resultsConfirmed: false,
+      tasks: [{ ...pending, resultConfirmed: false }, { ...receipts[1], resultConfirmed: false }],
+    })
+  })
+
   it('dispatches once and joins each admitted generation in plan order', async () => {
     const results = [done, { ...receipts[1], status: 'idle', result: 'reviewed' }]
-    expect(await team(results)).toMatchObject({ id: 'plan-1', status: 'completed', tasks: results })
+    expect(await team(results)).toMatchObject({ id: 'plan-1', status: 'completed', resultsConfirmed: true, tasks: results })
   })
 
   it('joins only started members after partial dispatch failure', async () => {
@@ -67,14 +78,37 @@ describe('task-team', () => {
 
   it('preserves completed results and surfaces pending input', async () => {
     const pending = { ...receipts[1], inputPending: true }
-    expect(await team([done, pending])).toMatchObject({ status: 'running', inputPending: true, tasks: [done, pending] })
+    expect(await team([done, pending])).toMatchObject({
+      status: 'running', inputPending: true, resultsConfirmed: false, tasks: [done, { ...pending, resultConfirmed: false }],
+    })
+  })
+
+  it('keeps the admitted generation and recovery commands after a lease conflict without redispatch', async () => {
+    const waitError = 'Capacity lease is already yielded'
+    const output = await team([done, { error: waitError }])
+    expect(output).toMatchObject({
+      status: 'running', dispatchStatus: 'started', resultsConfirmed: false,
+      tasks: [
+        { ...done, resultConfirmed: true },
+        { ...receipts[1], waitError, resultConfirmed: false, recoveryHint: expect.stringContaining('task-wait review --json') },
+      ],
+    })
+    expect(output.tasks[1].recoveryHint).toContain('task-list --json')
+    expect(output.tasks[1]).not.toHaveProperty('error')
+  })
+
+  it('keeps host uncertainty distinct from a confirmed execution failure', async () => {
+    const failed = { ...receipts[0], status: 'failed', error: 'interrupted', unconfirmed: true }
+    expect(await team([failed])).toMatchObject({
+      status: 'failed', resultsConfirmed: false, tasks: [{ ...failed, resultConfirmed: false }],
+    })
   })
 
   it('preserves sibling results when a wait returns the wrong generation', async () => {
     expect(await team([{ ...done, generation: 99 }, { ...receipts[1], status: 'failed', error: 'review failed' }]))
       .toMatchObject({ status: 'failed', tasks: [
-        { task: 'inspect', status: 'failed', error: expect.stringContaining('changed') },
-        { task: 'review', status: 'failed', error: 'review failed' },
+        { ...receipts[0], resultConfirmed: false, waitError: expect.stringContaining('changed') },
+        { task: 'review', status: 'failed', resultConfirmed: true, error: 'review failed' },
       ] })
   })
 

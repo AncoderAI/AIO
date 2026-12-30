@@ -86,6 +86,18 @@ with the same plan in place of `task-plan`. It dispatches once and waits
 for started members. Inspect each receipt and resume waiting on unfinished
 names after input. Never resubmit the whole team after a partial failure.
 
+Across all terminals and shells sharing one capacity lease, designate one
+waiter. Serialize blocking waits, including task-team, task-start,
+task-continue and task-wait. Use `task-list --json` for progress while a
+wait is active. A lease conflict, timeout or `waitError` leaves execution
+uncertain. Keep the original receipt. After the active wait ends, check
+the name and generation with `task-list --json`, collect each matching
+result with `task-wait <original-name> --json` in sequence and verify the
+returned generation. Stop and reconcile any mismatch. Never start, rename,
+continue or replay work to recover a result. Check `resultConfirmed` on
+each team member separately from its execution status. A confirmed failure
+is still a failure.
+
 For bounded repetition, start a named task with a prompt beginning
 with `/loop N <work>` or `/goal N <objective and checks>` (1–100 rounds).
 Loop runs consecutive turns in the same native session. For a delay between
@@ -127,6 +139,11 @@ continuing. Check the original worktree and native history for an interrupted
 turn whose final result is unknown.
 
 ## Follow-up input while working
+
+Deliver each input to the native session once. If native delivery already
+occurred, use the input record for tracking only. Never echo it via send,
+task-continue or another terminal. If delivery is uncertain, check the
+original session before taking further action.
 
 Run `input-list --json` with the same AIO Bot command before dispatching work, after lengthy operations, and before the final reply. Decide for each input based on the user's intent. If it clarifies or extends the current request, incorporate it and call `input-handled <id> --json` only once the work addresses it. If it requests an independent deliverable or its relationship is unclear, call `input-next-turn <id> --json` and finish the current request. AIO automatically starts another turn for anything not handled. Never replace an unfinished request with a later input.
 

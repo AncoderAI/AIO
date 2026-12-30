@@ -76,6 +76,7 @@ export interface HeadlessServiceDependencies {
   /** Override the follow-up inbox timeout (tests use a short value). */
   followUpInboxTimeoutMs?: number
   offerBotInput?(botId: string, inputId: string, text: string): boolean
+  notifyBotSteered?(botId: string): void
   authorizeBotIdentity?(options: HeadlessStartOptions, cwd: string): Promise<void>
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string, projectId: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string, projectId: string): Promise<string | undefined>
@@ -648,12 +649,18 @@ export class HeadlessService {
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
     const images = validatePromptImages(imageInput)
-    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt, images)
-    if (images?.length) return false
-    if (active.codingSessionId && this.dependencies.steerCoding) {
-      return this.dependencies.steerCoding(active.codingSessionId, prompt)
+    let accepted: boolean
+    if (active.ompRuntimeId && this.dependencies.steerOmp) {
+      accepted = await this.dependencies.steerOmp(active.ompRuntimeId, prompt, images)
+    } else if (!images?.length && active.codingSessionId && this.dependencies.steerCoding) {
+      accepted = await this.dependencies.steerCoding(active.codingSessionId, prompt)
+    } else return false
+    if (accepted && active.botId && this.active.get(id) === active && job.status === 'running') {
+      // Native delivery is final even if notifying the blocked tool fails.
+      try { this.dependencies.notifyBotSteered?.(active.botId) }
+      catch (error) { this.diagnostic(`[headless-service] steer notification failed: ${errorMessage(error)}`) }
     }
-    return false
+    return accepted
   }
 
   onCodingSession(session: CodingSession): void {

@@ -2282,6 +2282,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolveBotConversationId: (pluginId, conversationId, cwd, projectId) => botConversations.findConversation(pluginId, conversationId, cwd, projectId),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
+    notifyBotSteered: (id) => context.botControl?.notifySteered(id),
     prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity, turn) => {
       const projectBot = conversationId === projectBotConversationId(projectId)
       const memory = await prepareProjectMemory(context, projectId, projectBot, turn?.prompt ?? '',
