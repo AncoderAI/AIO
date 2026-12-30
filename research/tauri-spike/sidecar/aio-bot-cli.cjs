@@ -2502,6 +2502,9 @@ function codingCliAdapter(value) {
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
+// research/tauri-spike/git-ancestry.ts
+init_define_AIO_PROJECT_TOOLS();
+
 // research/tauri-spike/named-bot-workspace.ts
 init_define_AIO_PROJECT_TOOLS();
 init_process_utils();

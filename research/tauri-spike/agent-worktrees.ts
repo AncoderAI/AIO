@@ -17,6 +17,7 @@ import { WORKTREE_NO_COMMITS_MESSAGE } from '../../src/lib/errors'
 import { errorMessage, isRecord } from '../../electron/main/validation'
 import { runProcess, userGitPushEnvironment } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
+import { assertGitAncestor } from './git-ancestry'
 import { hasGitOperation, hasProtectedIndexEntries } from './worktree-removal-safety'
 
 interface AgentWorktreeState {
@@ -614,10 +615,9 @@ export class AgentWorktreeManager {
       if (!commitId.test(linked.head) || /^0+$/.test(linked.head)) throw new Error('The session branch has no commit')
       if (stored.restoringHead && stored.restoringHead !== linked.head) throw new Error('The recovering session branch moved')
       if (stored.role === 'bot' && linked.head !== stored.baseCommit) {
-        const result = await runWorktreeGit(repositoryPath, ['merge-base', '--is-ancestor', stored.baseCommit, linked.head], {
-          timeoutMs: 10_000, maxBytes: 64 * 1024,
-        })
-        if (result.code !== 0 || result.timedOut) throw new Error('The linked session branch is unrelated to its recorded base commit')
+        await assertGitAncestor(stored.baseCommit, linked.head,
+          'The linked session branch is unrelated to its recorded base commit',
+          args => runWorktreeGit(repositoryPath, args, { timeoutMs: 10_000, maxBytes: 64 * 1024 }))
       }
       if (stored.residueToken) await this.restoreResidue(stored, repositoryPath)
       if (stored.restoringHead) {
