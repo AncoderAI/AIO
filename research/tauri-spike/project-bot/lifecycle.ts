@@ -1,9 +1,15 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 
-import type { HeadlessJob, HeadlessProvider, HeadlessSessionSummary, HeadlessStartOptions } from '../../../src/types/api'
+import {
+  type HeadlessJob, type HeadlessProvider, type HeadlessSessionSummary, type HeadlessStartOptions,
+  isHeadlessProvider as validProvider,
+} from '../../../src/types/api'
 import type { ProjectBotManagement } from './management'
+import { writeProjectState } from './state'
+
+export { writeProjectState } from './state'
 
 interface ProjectBotRecord {
   id: string
@@ -45,9 +51,7 @@ export interface ProjectBotLifecycleSummary extends Omit<ProjectBotRecord, 'owne
   generation: string
 }
 
-export function validProvider(value: unknown): value is HeadlessProvider {
-  return value === 'omp' || value === 'claude' || value === 'codex' || value === 'grok-build' || value === 'pi'
-}
+export { validProvider }
 
 function record(value: unknown): ProjectBotRecord | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return
@@ -304,17 +308,5 @@ export class ProjectBotLifecycle {
     })
     this.writes = write.catch(() => undefined)
     await write
-  }
-}
-
-export async function writeProjectState(path: string, next: unknown) {
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.${randomUUID()}.tmp`
-  try {
-    await writeFile(temporary, `${JSON.stringify(next)}\n`, { encoding: 'utf8', mode: 0o600 })
-    await rename(temporary, path)
-  } catch (error) {
-    await rm(temporary, { force: true }).catch(() => undefined)
-    throw error
   }
 }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { metadata, metadataPath, runSkill } from './tools'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 
 type Request = { projectId: string; agentId: string; requestId: string; action: string; nativeId?: string; fingerprint: string }
 type Receipt = { outcome: 'confirmed' | 'rejected'; nativeId?: string; state?: string; nextRunAt?: string }

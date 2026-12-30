@@ -6,7 +6,8 @@ import { botConversationOwnerId, projectBotConversationId } from '../bot-convers
 import type { NamedBotTaskService } from '../named-bot-tasks'
 import type { ProjectActivity } from '../project-activity'
 import { projectTaskOwner } from './agent-access'
-import { validProvider, writeProjectState } from './lifecycle'
+import { isHeadlessProvider as validProvider } from '../../../src/types/api'
+import { writeProjectState } from './state'
 import { isProjectSessionId } from './commands'
 import { projectBotOverview, projectReceiptGroups } from '../../../src/lib/project-bot'
 

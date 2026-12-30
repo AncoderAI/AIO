@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
 import type { ProjectBotManagement } from './management'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 import { ProjectDirectoryBusy } from './isolation'
 
 export type ProjectControlScope = { projectId: string; cwd: string; ownerId: string }

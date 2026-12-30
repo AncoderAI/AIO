@@ -12,6 +12,7 @@ import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
+import { isHeadlessProvider } from '@/types/api'
 import type { AgentWorktreeRecord, AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, SkillRecord, TerminalAgent, TranscriptMessage } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
@@ -82,10 +83,6 @@ const TABS_STORAGE_KEY = 'aio.headless-workspace-tabs.v1'
 
 function storedText(value: unknown, max = 4096): string | undefined {
   return typeof value === 'string' && value.length > 0 && value.length <= max ? value : undefined
-}
-
-function isHeadlessProvider(value: unknown): value is HeadlessProvider {
-  return value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi' || value === 'grok-build'
 }
 
 function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab | undefined {

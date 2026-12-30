@@ -1,7 +1,7 @@
 import type { BotRecoveryResult } from '../../../src/types/api'
 import { projectBotOverview } from '../../../src/lib/project-bot'
 import { metadata, metadataPath, runSkill } from './tools'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 import { checkProjectDependencies } from './context'
 
 type Edge = { task: string; parents: string[] }

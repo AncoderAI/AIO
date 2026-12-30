@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { relative } from 'node:path'
-import { writeProjectState } from './lifecycle'
+import { writeProjectState } from './state'
 import { metadata, runSkill } from './tools'
 
 type Target = { repositoryId: string; worktreeId: string; branch: string; cwd: string; projectId: string }

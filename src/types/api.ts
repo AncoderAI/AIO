@@ -578,9 +578,15 @@ export interface GitCommitDetails { hash: string; subject: string; body: string;
 export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
-export type TerminalAgent = 'omp' | 'claude' | 'codex' | 'pi'
+const TERMINAL_AGENTS = ['omp', 'claude', 'codex', 'pi'] as const
+export type TerminalAgent = (typeof TERMINAL_AGENTS)[number]
 export type CodingCliPluginId = TerminalAgent
-export type HeadlessProvider = CodingCliPluginId | 'grok-build'
+export const HEADLESS_PROVIDERS = [...TERMINAL_AGENTS, 'grok-build'] as const
+export type HeadlessProvider = (typeof HEADLESS_PROVIDERS)[number]
+
+export function isHeadlessProvider(value: unknown): value is HeadlessProvider {
+  return HEADLESS_PROVIDERS.some(id => id === value)
+}
 
 export interface GrokBuildModel {
   id: string
