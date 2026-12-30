@@ -585,18 +585,19 @@ function projectInitialization(context: ServiceContext, projectId: string, cwd: 
 }
 
 async function executorDefaults(context: ServiceContext, projectId: string, cwd: string, agent: HeadlessProvider,
-  model: string | undefined, signal: AbortSignal) {
+  model: string | undefined, signal: AbortSignal, catalogProjectId = projectId) {
   if (!(await readProjectPolicy(metadataPath(context.appDataPath, projectId, 'policy')))?.policy.executor) return {}
   const { selection } = await policyFor(context, projectId, cwd, {
     action: 'resolve', role: 'executor', changes: { agent, ...(model !== undefined ? { model } : {}) },
-  }, signal)
+  }, signal, catalogProjectId)
   return { model: selection.model, reasoningEffort: parseCodexReasoningEffort(agent, selection.reasoningEffort) }
 }
 
-function policyFor(context: ServiceContext, projectId: string, cwd: string, data: Record<string, unknown>, signal: AbortSignal) {
+function policyFor(context: ServiceContext, projectId: string, cwd: string, data: Record<string, unknown>,
+  signal: AbortSignal, catalogProjectId = projectId) {
   return projectPolicy(metadataPath(context.appDataPath, projectId, 'policy'), cwd, data, {
     agents: () => dispatchAgents(context),
-    models: agent => dispatchModels(context, agent, cwd, projectId),
+    models: agent => dispatchModels(context, agent, cwd, catalogProjectId),
   }, signal, async () => { await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId)) })
 }
 
@@ -2674,6 +2675,13 @@ After context compaction or a restart, use task-list --json to find your existin
     },
   }), {
     acquireProjectDirectory: (cwd, signal) => projectDirectoryIsolation.acquire(cwd, signal),
+    checkProjectModel: async (agent, model, cwd, projectId, effort) => {
+      const matches = (await dispatchModels(context, agent, cwd, projectId)).filter(row => row.id === model)
+      if (matches.length !== 1) throw new Error('model_unavailable')
+      if (effort && !matches[0].supportedReasoningEfforts?.some(level => level.reasoningEffort === effort)) {
+        throw new Error('effort_unsupported')
+      }
+    },
     requireReady: agent => agent === 'grok-build' ? context.grokBuild.requireReady() : context.codingPlugins.requireReady(agent),
     onResultsChanged: task => projectResults.taskChanged(task, projectIdForTaskOwner(task.ownerId, context.store.getProjects())),
     reconcile: async (input) => {
@@ -2802,7 +2810,8 @@ After context compaction or a restart, use task-list --json to find your existin
     sendProjectBot: ({ attachments, ...scope }, id, prompt, signal, ids) => sendExistingBot(
       context, scope, id, prompt, signal, projectBotLifecycle, projectDirectoryIsolation, (attachments ?? new ProjectAttachments()).select(ids),
     ),
-    executorDefaults: (projectId, cwd, agent, model, signal) => executorDefaults(context, projectId, cwd, agent, model, signal),
+    executorDefaults: (projectId, cwd, agent, model, signal, catalogProjectId) =>
+      executorDefaults(context, projectId, cwd, agent, model, signal, catalogProjectId),
     recoveryPrompt: (rows, task, cwd, signal, projectId, ownerId) =>
       recoveryPrompt(rows, task, cwd, signal, { root: appDataPath, projectId, ownerId }),
     projectRepository: async ({ projectId, cwd }, value, signal, task) => {

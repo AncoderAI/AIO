@@ -184,7 +184,9 @@ const runCli = (args, input) => new Promise((resolve, reject) => {
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const message = JSON.parse(line)
   if (message.method === 'initialize') return send({ id: message.id, result: {} })
-  if (message.method === 'model/list') return send({ id: message.id, result: { data: [{ model: 'm-project', isDefault: true }] } })
+  if (message.method === 'model/list') return send({ id: message.id, result: { data: [
+    { model: 'm-project', isDefault: true }, { model: 'gpt-6.3-astra', isDefault: false },
+  ] } })
   if (message.method === 'thread/start') {
     threadId = process.env.AIO_BOT_PARENT_TASK ? 'child-thread' : 'main-' + (process.env.AIO_BOT_CONVERSATION_ID || 'unscoped').slice(0, 12)
     if (process.env.AIO_BOT_PARENT_TASK && process.env.AIO_TEST_BLOCK_MODE === 'before-native') {

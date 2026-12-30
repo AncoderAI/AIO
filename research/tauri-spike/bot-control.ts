@@ -98,7 +98,7 @@ export interface BotQueueOptions {
   sendProjectBot?(scope: { projectId: string; cwd: string; attachments?: ProjectAttachments }, id: string, prompt: string, signal: AbortSignal, attachments?: string[]): Promise<unknown>
   projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
-  executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal): Promise<{ model?: string; reasoningEffort?: string }>
+  executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal, catalogProjectId?: string): Promise<{ model?: string; reasoningEffort?: string }>
   recoveryPrompt?(rows: NamedBotTaskSummary[], task: string, cwd: string, signal: AbortSignal, projectId: string, ownerId: string): Promise<string>
   projectRepository?(scope: { projectId: string; cwd: string }, value: unknown, signal: AbortSignal, task?: string): Promise<{ cwd: string; projectId: string } | undefined>
   projectTool?(scope: { projectId: string; cwd: string; ownerId: string }, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
@@ -964,7 +964,8 @@ export class BotControlService {
       session.closed.signal.throwIfAborted()
       const resolved = await Promise.all(pending.map(async choice => {
         const defaults = project && session.projectId
-          ? await this.queueOptions?.executorDefaults?.(session.projectId, session.cwd, choice.agent, choice.model, session.closed.signal)
+          ? await this.queueOptions?.executorDefaults?.(session.projectId, workspace.cwd, choice.agent, choice.model,
+            session.closed.signal, workspace.projectId)
           : undefined
         return { ...choice, codexReasoningEffort: defaults?.reasoningEffort,
           model: choice.model?.trim() ?? defaults?.model ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent) }

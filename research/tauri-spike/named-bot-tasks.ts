@@ -87,6 +87,7 @@ export interface NamedTaskRecoveryProbe {
 }
 
 interface RecoveryOptions {
+  checkProjectModel?(agent: NamedBotTaskAgent, model: string, cwd: string, projectId?: string, effort?: string): Promise<void>
   requireReady?(agent: NamedBotTaskAgent): Promise<unknown>
   onResultsChanged?(task: Pick<StoredNamedBotTask, 'ownerId' | 'projectId' | 'task' | 'generation' | 'status' | 'updatedAt' | 'closed' | 'replaces'>): void
   reconcile?(input: NamedTaskRecoveryProbe): Promise<{ result?: string; error?: string }>
@@ -914,6 +915,10 @@ export class NamedBotTaskService {
         admission.throwIfAborted()
         if (this.recovery.requireReady) {
           await this.recovery.requireReady(task.agent)
+          admission.throwIfAborted()
+        }
+        if (!task.resume && task.ownerId.startsWith('project:') && task.model && this.recovery.checkProjectModel) {
+          await this.recovery.checkProjectModel(task.agent, task.model, task.cwd, task.projectId, task.codexReasoningEffort)
           admission.throwIfAborted()
         }
         if (round > 1) {

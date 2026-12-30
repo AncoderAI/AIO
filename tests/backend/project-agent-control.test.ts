@@ -97,22 +97,25 @@ async function fixture(withDependency = false, linked = false) {
     session.turns.push(turn.prompt)
     return { resume, text: `Recalled ${session.secret}` }
   }
+  const checkProjectModel = vi.fn(async (_agent: string, _model: string, _cwd: string, _projectId?: string) => {})
   const tasks = new NamedBotTaskService(join(root, 'named-tasks.json'), {
     omp: runner,
     claude: runner,
     codex: runner,
     pi: runner,
     'grok-build': runner,
-  }, resolveWorkspace)
+  }, resolveWorkspace, { checkProjectModel })
   taskServices.push(tasks)
   const listModels = vi.fn(async (_agent: string, _cwd: string, _projectId?: string) => [
     { id: 'gpt-project', label: 'Project fixture' },
   ])
   const manageProjectBot = vi.fn(async () => ({ id: 'coding:frontend' }))
   const policy = { model: 'gpt-project', reasoningEffort: 'high' }
+  const executorDefaults = vi.fn(async (_owner: string, _cwd: string, _agent: string, _model: string | undefined,
+    _signal: AbortSignal, _target?: string) => ({ ...policy }))
   const control = new BotControlService(undefined, {
     projectRepository: linked ? async () => workspaces[1] : undefined,
-    executorDefaults: async () => ({ ...policy }),
+    executorDefaults,
     projectTool: async ({ projectId }, data) => ({ projectId, tool: data.tool }),
     projectReceipts: withDependency ? async () => [{
       id: 'build-1', task: 'build', agent: 'codex', source: 'agent', status: 'completed', generation: 1,
@@ -137,11 +140,40 @@ async function fixture(withDependency = false, linked = false) {
   const ordinary = await control.prepare(workspaces[0].cwd, 'alpha', 'ordinary-alpha')
   return {
     alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot, tasks, control, nested,
-    statePath: join(root, 'named-tasks.json'), root, policy,
+    statePath: join(root, 'named-tasks.json'), root, policy, executorDefaults, checkProjectModel,
   }
 }
 
 describe('Project Bot Agent control', () => {
+  it('PB10 fails before the native runner if the selected model disappears after admission', async () => {
+    const { alpha, tasks, runs, checkProjectModel, workspaces } = await fixture()
+    checkProjectModel.mockRejectedValueOnce(new Error('model_unavailable'))
+    const response = await request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify({ tasks: [
+        { task: 'delisted', agent: 'codex', model: 'gpt-project', prompt: 'secret ' + randomUUID() },
+      ] }),
+    })
+    expect(response.status).toBe(202)
+    await tasks.waitForProject('alpha')
+    expect(runs).toHaveLength(0)
+    expect(checkProjectModel).toHaveBeenCalledWith('codex', 'gpt-project', workspaces[0].cwd, 'alpha', 'high')
+  })
+
+  it('PB10 checks the owner preference against the linked catalog before starting', async () => {
+    const { alpha, runs, executorDefaults, workspaces } = await fixture(false, true)
+    executorDefaults.mockImplementation(async (owner, cwd, _agent, _model, _signal, target) => {
+      if (owner === 'alpha' && cwd === workspaces[1].cwd && target === 'beta') throw new TypeError('model_unavailable')
+      return { model: 'gpt-project', reasoningEffort: 'high' }
+    })
+    const response = await request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify({ repository: { version: 1 },
+        tasks: [{ task: 'linked', agent: 'codex', prompt: 'secret ' + randomUUID() }] }),
+    })
+    expect(await response.text()).toContain('model_unavailable')
+    expect(response.ok).toBe(false)
+    expect(runs).toHaveLength(0)
+  })
+
   it('PB08 recovers a completed single dispatch after a lost reply without a second start', async () => {
     const { ordinary, runs, tasks } = await fixture()
     const input = { task: 'inspect', agent: 'codex' as const, prompt: 'secret ' + randomUUID(), requestId: 'pb08-lost' }
