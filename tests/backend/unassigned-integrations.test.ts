@@ -78,6 +78,24 @@ describe('unassigned integrations', () => {
     expect(existsSync(current.cwd)).toBe(true)
   })
 
+  it('refuses a stale release after external removal and leaves the historical branch intact', async () => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    git(current.repository, 'worktree', 'remove', '--', current.cwd)
+    await expect(listUnassignedIntegrations('owner', current.repository, [])).resolves.toEqual([])
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toMatchObject({ status: 'refused' })
+    expect(git(current.repository, 'rev-parse', current.branch)).toBe(current.head)
+    expect(existsSync(current.cwd)).toBe(false)
+  })
+
+  it('rechecks session ownership after the historical list was displayed', async () => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    const assigned = { automation: { integrationBranch: current.branch } } as AgentWorktreeRecord
+    await expect(releaseUnassignedIntegration(entry, current.repository, [assigned])).resolves.toMatchObject({ status: 'refused' })
+    expect(git(current.cwd, 'rev-parse', 'HEAD')).toBe(current.head)
+  })
+
   it.each(['locked', 'changed', 'staged', 'committed'])('rechecks a %s checkout after listing', async state => {
     const current = fixture()
     const [entry] = await listUnassignedIntegrations('owner', current.repository, [])

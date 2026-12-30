@@ -54,6 +54,7 @@ const domainNames: Record<DesktopDomain, string> = {
 }
 
 const eventMethods = new Map<string, string>([
+  ['projects.onTrashProgress', 'projects:trash-progress'],
   ['headless.onEvent', 'headless:event'],
   ['headless.onBotResultsChanged', 'headless:bot-results-changed'],
   ['app.onOpenSettings', 'app:open-settings'],

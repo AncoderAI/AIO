@@ -1687,7 +1687,9 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     }
     case 'projects:clear-agent-worktree-trash': {
       const result: AgentWorktreeTrashClearResult = { removed: [], retained: [] }
-      for (const entry of await context.agentWorktrees.listTrash()) {
+      const entries = await context.agentWorktrees.listTrash()
+      for (const [index, entry] of entries.entries()) {
+        emit({ event: 'projects:trash-progress', payload: { current: index + 1, total: entries.length, branch: entry.branch } })
         if (context.shuttingDown) {
           result.retained.push({ id: entry.id, reason: 'busy' })
           continue

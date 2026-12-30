@@ -5,6 +5,11 @@ import { runWorktreeGit } from '../../electron/main/git'
 const TIMEOUT_MS = 30_000
 const OUTPUT_LIMIT = 4 * 1024 * 1024
 
+export async function hasRemovalBlocker(cwd: string): Promise<boolean> {
+  const [operation, protectedIndex] = await Promise.all([hasGitOperation(cwd), hasProtectedIndexEntries(cwd)])
+  return operation || protectedIndex
+}
+
 /** Returns true when index flags can hide local edits from `git status`. */
 export async function hasProtectedIndexEntries(cwd: string): Promise<boolean> {
   const result = await runWorktreeGit(cwd, ['ls-files', '-v', '-z'], {

@@ -1433,6 +1433,7 @@ export interface PrimeWorkApi {
     restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
     recoverSessionAgentWorktree?(ownerProjectId: string, cwd: string): Promise<AgentWorktreeRecord & { mergeHistory?: string }>
     clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
+    onTrashProgress?(callback: (progress: { current: number; total: number; branch: string }) => void): () => void
     listUnassignedIntegrations?(): Promise<UnassignedIntegration[]>
     releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean | UnassignedIntegrationReleaseResult>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
