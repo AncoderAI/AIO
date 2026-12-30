@@ -258,6 +258,35 @@ describe('BotControlService', () => {
     expect((await post(project.env)).status).toBe(401)
   })
 
+  it('passes explicit attachment choices once and rejects invalid project-send input at both boundaries', async () => {
+    const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot,
+      projectControl: new ProjectBotControl(join(tmpdir(), 'aio-control-' + crypto.randomUUID())) })
+    active.push(service)
+    const { env } = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const id = 'coding:original'
+    const first = crypto.randomUUID().toUpperCase()
+    const args = ['project-send', '--id', id, '--stdin', '--json']
+    const send = (...flags: string[]) => runBotCli([...args, ...flags], env, Readable.from(['hello']))
+    for (const attachments of [null, first, {}, [1], [''], ['file.txt'], [' ' + first], [first, first], [first, first.toLowerCase()]]) {
+      await expect(send('--attachments', JSON.stringify(attachments))).rejects.toThrow(/attachments/)
+      expect((await request(env, '/v1/project-send', {
+        method: 'POST', body: JSON.stringify({ id, prompt: 'hello', attachments }),
+      })).status).toBe(400)
+    }
+    await expect(send('--attachments')).rejects.toThrow()
+    await expect(send('--attachments', '[')).rejects.toThrow()
+    await expect(send('--attachments', '[]', '--attachments', '[]')).rejects.toThrow(/Duplicate/)
+    expect(sendProjectBot).not.toHaveBeenCalled()
+    for (const ids of [[first, crypto.randomUUID()], []]) {
+      await send('--attachments', JSON.stringify(ids))
+      expect(sendProjectBot).toHaveBeenLastCalledWith(expect.anything(), id, 'hello', expect.any(AbortSignal), ids)
+    }
+    sendProjectBot.mockRejectedValueOnce(new Error('unconfirmed'))
+    await expect(send('--attachments', '[]')).rejects.toThrow()
+    expect(sendProjectBot).toHaveBeenCalledTimes(3)
+  })
+
   it('isolates Project Bot queries from ordinary and input-only tokens and revokes pending reads', async () => {
     let finish!: (value: string) => void
     const readProject = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))

@@ -3,6 +3,7 @@ import { type ClaudePredictionContext, predictClaudeInput } from './cli-plugins/
 import { parsePrediction, predictionPrompt, validPredictionId, visibleAnswer } from '../../src/lib/prediction-protocol'
 import { randomUUID } from 'node:crypto'
 import type { CodingActivityDelta, CodingDelta, CodingSession, CodingSessionProvider } from '../../src/types/coding'
+import { projectFiles } from './project-bot/attachments'
 import type { BotDispatchSummary, HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
@@ -69,7 +70,7 @@ export interface HeadlessServiceDependencies {
     inputHandled: (id: string) => void,
     dispatchSummary: (summary: BotDispatchSummary) => void,
     withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>,
-    turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume'>,
+    turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume' | 'images' | 'projectFiles'>,
   ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void }>
   /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
   prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
@@ -204,6 +205,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     cwd: requireString(value.cwd, 'project directory', { min: 1, max: 4096 }),
     prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
     images,
+    projectFiles: projectFiles(value.projectFiles),
     model: value.model === undefined ? undefined : requireString(value.model, 'model', { min: 1, max: 256, trim: true }),
     codexReasoningEffort: parseCodexReasoningEffort(id, value.codexReasoningEffort),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
@@ -403,7 +405,7 @@ export class HeadlessService {
         inputHandled,
         dispatchSummary,
         (task, signal) => job ? this.withYieldedCapacity(job.id, task, signal) : task(),
-        { prompt: options.prompt, pluginId: options.pluginId, resume: options.resume },
+        { prompt: options.prompt, pluginId: options.pluginId, resume: options.resume, images: options.images, projectFiles: options.projectFiles },
       )
         ?? (() => { throw new Error('Headless Bot control is unavailable') })()
     } else if (prepareFollowUp) {

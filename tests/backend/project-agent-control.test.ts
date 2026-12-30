@@ -224,6 +224,30 @@ describe('Project Bot Agent control', () => {
     expect(runs).toHaveLength(0)
   })
 
+  it('accepts only explicit UUID selections on Bot creation and never retries a failed creation', async () => {
+    const { alpha, manageProjectBot } = await fixture()
+    const create = { action: 'create', name: 'review', agent: 'codex', model: 'gpt-project', prompt: 'check', reason: 'review' }
+    const manage = (input: unknown) => runBotCli(['project-bot-manage', '--stdin', '--json'],
+      alpha.env, Readable.from([JSON.stringify(input)]))
+    const id = randomUUID()
+    await expect(manage({ action: 'list', attachments: [] })).rejects.toThrow()
+    for (const attachments of [null, id, [false], [''], ['/file'], [id, id]]) {
+      const input = { ...create, attachments }
+      await expect(manage(input)).rejects.toThrow(/attachments/)
+      const response = await request(alpha.env, '/v1/project-bot-manage', { method: 'POST', body: JSON.stringify(input) })
+      expect(response.status).toBe(400)
+    }
+    expect(manageProjectBot).not.toHaveBeenCalled()
+    for (const attachments of [[id, randomUUID()], []]) {
+      const input = { ...create, attachments, workspace: 'worktree' }
+      await manage(input)
+      expect(manageProjectBot).toHaveBeenLastCalledWith(expect.anything(), input, expect.any(AbortSignal))
+    }
+    manageProjectBot.mockRejectedValueOnce(new Error('unconfirmed'))
+    await expect(manage({ ...create, attachments: [] })).rejects.toThrow()
+    expect(manageProjectBot).toHaveBeenCalledTimes(3)
+  })
+
   it('deduplicates concurrent and repeated project task plans and rejects request ID reuse', async () => {
     const { alpha, runs, tasks } = await fixture()
     const requestId = 'project-plan-pb04'

@@ -1023,6 +1023,8 @@ export interface HeadlessStartOptions {
   cwd: string
   prompt: string
   images?: PromptImage[]
+  /** Project Bot only. Raw base64 without a data URL prefix. */
+  projectFiles?: Array<{ name: string; data: string }>
   model?: string
   codexReasoningEffort?: string
   resume?: string

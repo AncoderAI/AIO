@@ -11,7 +11,8 @@ import { CapacityLeaseYieldConflict, type CapacityLease } from './adaptive-capac
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
 import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
 import { assertReplacements } from './project-bot/handoff'
-import { manageProjectExecutor, type ProjectBotManagement, type ProjectTaskManagement } from './project-bot/management'
+import type { ProjectAttachments } from './project-bot/attachments'
+import { manageProjectExecutor, projectAttachmentIds, type ProjectBotManagement, type ProjectTaskManagement } from './project-bot/management'
 import { checkProjectCredentials, checkProjectDependencies } from './project-bot/context'
 import { assertTakeoverGeneration, projectControlInput, type ProjectBotControl, type ProjectControlTarget } from './project-bot/control'
 import { defaultBotModel } from './bot-model'
@@ -33,6 +34,7 @@ interface PairingCode {
 type InputNotice = { inputPending: true; nativeSteered?: true }
 
 interface BotSession {
+  attachments?: ProjectAttachments
   id: string
   ownerId: string
   token: string
@@ -90,10 +92,10 @@ export interface BotQueueOptions {
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
     & Partial<Pick<NamedBotTaskService, 'findDispatch'>> & Partial<ProjectTaskManagement>
-  manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
+  manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string; attachments?: ProjectAttachments }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
   projectControl?: Pick<ProjectBotControl, 'run' | 'manage' | 'assertDispatch' | 'assertManagement'>
   projectAdmission?(scope: { projectId: string; cwd: string; dispatchId?: string }, tasks: string[], signal: AbortSignal, refs?: unknown): Promise<void>
-  sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+  sendProjectBot?(scope: { projectId: string; cwd: string; attachments?: ProjectAttachments }, id: string, prompt: string, signal: AbortSignal, attachments?: string[]): Promise<unknown>
   projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal): Promise<{ model?: string; reasoningEffort?: string }>
@@ -414,6 +416,7 @@ export class BotControlService {
     options?: {
       inputsOnly?: boolean
       projectBot?: boolean
+      attachments?: ProjectAttachments
       withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
     },
     withYieldedCapacity = options?.withYieldedCapacity,
@@ -427,6 +430,7 @@ export class BotControlService {
     const id = randomUUID()
     const inputsOnly = options?.inputsOnly === true
     const session: BotSession = {
+      attachments: options?.attachments,
       id, ownerId: options?.projectBot && projectId ? projectTaskOwner(projectId, cwd, ownerId ?? id) : ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
@@ -1140,7 +1144,8 @@ export class BotControlService {
               : { kind: 'task' as const, task: data.task as string }
             await control.assertManagement(scope, target, data.generation as string | number)
           }
-          return manageProjectExecutor(this.queueOptions, scope, bot, data, signal)
+          const source = session.attachments && bot && data.action === 'create' ? { ...scope, attachments: session.attachments } : scope
+          return manageProjectExecutor(this.queueOptions, source, bot, data, signal)
         }), bot && data.action === 'create'))
       }
       if (url.pathname === '/v1/project-send') {
@@ -1150,14 +1155,17 @@ export class BotControlService {
         }
         const data = await body(request)
         const { id, prompt } = data
-        if (url.search || Object.keys(data).some(key => !['id', 'prompt', 'dependsOn'].includes(key)) || !isProjectSessionId(id)
+        const attachments = projectAttachmentIds(data.attachments)
+        if (url.search || Object.keys(data).some(key => !['id', 'prompt', 'dependsOn', 'attachments'].includes(key)) || !isProjectSessionId(id)
           || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024) {
           throw new TypeError('Expected a Bot session id and a non-empty prompt')
         }
-        const scope = { projectId: session.projectId, cwd: session.cwd }
+        const scope = { projectId: session.projectId, cwd: session.cwd, ...(session.attachments ? { attachments: session.attachments } : {}) }
         if (!this.queueOptions?.projectControl) return json(response, 403, { error: 'Project control unavailable' })
         return json(response, 202, await waitInScope(session, response, (signal) =>
-          this.projectDispatch(session, { kind: 'bot', id }, () => send(scope, id, prompt, signal), data), true))
+          this.projectDispatch(session, { kind: 'bot', id }, () => attachments === undefined
+            ? send(scope, id, prompt, signal)
+            : send(scope, id, prompt, signal, attachments), data), true))
       }
       const projectCommand = url.pathname.slice('/v1/'.length)
       if (url.pathname.startsWith('/v1/project-') && isProjectBotCommand(projectCommand)) {

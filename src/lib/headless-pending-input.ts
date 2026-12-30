@@ -3,13 +3,20 @@ import type { HeadlessProvider } from '../types/api'
 export type PendingInputStatus = 'pending' | 'uncertain'
 export type PendingInputRole = 'bot' | 'ordinary'
 
+export const MAX_PROJECT_FILE_BYTES = 1024 * 1024
+
+type PendingAttachment = { id: string; name: string; size: number; data: string } & (
+  | { type: 'image'; mimeType: string }
+  | { type: 'file' }
+)
+
 export interface PendingInput {
   id: string
   text: string
   submittedAt?: number
   status: PendingInputStatus
   attachmentNames?: string[]
-  images?: Array<{ id: string; name: string; size: number; type: 'image'; data: string; mimeType: string }>
+  images?: PendingAttachment[]
 }
 
 export interface PendingBotHandoff {
@@ -191,13 +198,14 @@ export function loadPendingInputState(storage: Storage, key: string, provider: s
         submittedAt: typeof candidate.submittedAt === 'number' && Number.isFinite(candidate.submittedAt) ? candidate.submittedAt : undefined,
         ...(Array.isArray(candidate.images) && candidate.images.length > 0 && candidate.images.length <= 8
           && candidate.images.length === candidate.attachmentNames?.length
-          && candidate.images.every((image, index) => image?.type === 'image'
+          && candidate.images.every((image, index) => (image?.type === 'file' || (image?.type === 'image'
+            && typeof image.mimeType === 'string' && /^image\/(png|jpeg|gif|webp)$/i.test(image.mimeType)))
             && typeof image.id === 'string' && typeof image.name === 'string' && image.name === candidate.attachmentNames?.[index]
             && Number.isSafeInteger(image.size) && image.size > 0 && image.size <= 1_350_000
-            && typeof image.mimeType === 'string' && /^image\/(png|jpeg|gif|webp)$/i.test(image.mimeType)
             && typeof image.data === 'string' && image.data.length === Math.ceil(image.size / 3) * 4
-            && /^[A-Za-z0-9+/]+={0,2}$/.test(image.data))
-          && candidate.images.reduce((total, image) => total + image.size, 0) <= 1_350_000
+            && /^[A-Za-z0-9+/]+={0,2}$/.test(image.data) && atob(image.data).length === image.size)
+          && candidate.images.reduce((total, item) => total + (item.type === 'file' ? item.size : 0), 0) <= MAX_PROJECT_FILE_BYTES
+          && candidate.images.reduce((total, item) => total + (item.type === 'image' ? item.size : 0), 0) <= 1_350_000
           ? { images: candidate.images } : {}),
         attachmentNames: Array.isArray(candidate.attachmentNames)
           ? candidate.attachmentNames.filter((name): name is string => typeof name === 'string' && Boolean(name))
