@@ -36,6 +36,7 @@ import { listSubscriptionUsage, readCodexUsage } from './usage/codex-usage'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
+import { WindowsScheduledTasksService } from '../../electron/main/windows-scheduled-tasks'
 import { SessionService } from '../../electron/main/sessions'
 import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
@@ -157,6 +158,7 @@ interface ServiceContext {
   headlessStarts: HeadlessStartRequests
   headlessCapacity: AdaptiveCapacityController
   agentWorktrees: AgentWorktreeManager
+  windowsScheduledTasks: WindowsScheduledTasksService
   worktreeAutomation: SessionWorktreeAutomation
   terminalWorktreeDelivery: TerminalWorktreeDelivery
   settlingWorktreeProjects: Map<string, Promise<void>>
@@ -2182,8 +2184,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     publishText: (runtimeId, update) => headless.onPluginTextUpdate(runtimeId, update),
     botConfigOverlayPath: ompBotConfigOverlayPath,
   })
+  const windowsScheduledTasks = new WindowsScheduledTasksService({
+    enabled: process.platform === 'win32' && !smoke,
+    log: (message) => diagnostic(`[workbench-service] scheduled tasks: ${message}`),
+  })
   const agentWorktrees = new AgentWorktreeManager({
     onChange: (owner, id, state) => projectActivity.record(owner, 'worktree', id, state),
+    onWorktreeRemoved: (cwd) => windowsScheduledTasks.removeForWorktree(cwd),
     statePath: resolve(appDataPath, 'agent-worktrees-v1.json'),
     authorizeOwner: (cwd) => agentWorktreeOwner(context, cwd),
     registerProject: (cwd, id) => addSelectedProject(context, cwd, id),
@@ -2480,7 +2487,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  context = { store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -2568,6 +2575,7 @@ async function main(): Promise<void> {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
+  context.windowsScheduledTasks.start()
   void autoStartGateway({
     smoke: context.smoke,
     gateway: context.gateway,
@@ -3291,6 +3299,7 @@ After context compaction or a restart, use task-list --json to find your existin
     return completed
   }
   context.shuttingDown = true
+  const scheduledTaskCleanup = context.windowsScheduledTasks.shutdown()
   recoveryAbort.abort()
   context.acp?.close()
   if (context.remote) await waitForShutdown('remote sharing', context.remote.service.close(), 750)
@@ -3362,6 +3371,7 @@ After context compaction or a restart, use task-list --json to find your existin
     waitForShutdown('Bot conversation checkpoint', context.botConversations.flush(), 1_200, shutdownDeadline),
     waitForShutdown('launch ledger close', context.launchLedger.close(), 1_200, shutdownDeadline),
     waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),
+    waitForShutdown('scheduled task cleanup', scheduledTaskCleanup, 1_800, shutdownDeadline),
   ])
   const closed = await waitForShutdown('workspace store shutdown', context.store.beginShutdown(), 600, shutdownDeadline)
   if (!writesFinished || !botControlStopped || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
