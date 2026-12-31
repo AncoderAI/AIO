@@ -4,6 +4,7 @@
  * exactly, or webview attach is silently blocked.
  */
 import type { CodingActivity, CodingMessage } from './coding'
+import type { ScheduledTaskRecord } from './scheduled-tasks'
 import type { UsageQuery, UsageResult } from './usage'
 
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
@@ -1362,6 +1363,10 @@ export interface PrimeWorkApi {
   workflows?: import('./workflow').WorkflowsApi
   projectTools?: {
     request(projectId: string, cwd: string, tool: 'acp' | 'remote', action: string, payload: unknown): Promise<unknown>
+  }
+  scheduledTasks?: {
+    /** Every registered Windows Task Scheduler entry. On-demand: slow full enumeration. */
+    list(): Promise<ScheduledTaskRecord[]>
   }
   subscriptions?: { list(): Promise<SubscriptionUsage[]> }
   feishu?: {

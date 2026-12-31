@@ -31,11 +31,17 @@ class FakeHost implements WindowsScheduledTaskHost {
   removed: WindowsScheduledTask[][] = []
   wrapped: { task: WindowsScheduledTask; launcher: string; argumentsLine: string }[] = []
   listCalls = 0
+  registeredCalls = 0
   blockList?: Promise<void>
 
   async list() {
     this.listCalls++
     await this.blockList
+    return this.tasks.map((item) => ({ ...item }))
+  }
+
+  async listRegistered() {
+    this.registeredCalls++
     return this.tasks.map((item) => ({ ...item }))
   }
 
@@ -210,6 +216,64 @@ describe('WindowsScheduledTasksService', () => {
     expect(host.removed.flat().map((item) => item.taskName)).toEqual(['AIO-live'])
   })
 
+  it('lists every registered task with managed, hidden launcher, scheduler hidden, and missing-worktree flags', async () => {
+    const host = new FakeHost()
+    const live = 'D:\\repo\\AIO.worktrees\\live'
+    const gone = 'D:\\repo\\AIO.worktrees\\gone'
+    host.existing.add(live.toLowerCase())
+    host.tasks = [
+      task({
+        taskName: 'AIO-live',
+        workingDirectory: live,
+        execute: launcher,
+        arguments: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -File run.ps1',
+        hidden: true,
+        lastRunTime: '2026-12-31T01:00:00.0000000Z',
+        nextRunTime: '2026-12-31T02:00:00.0000000Z',
+        lastTaskResult: 0,
+        actions: [{ execute: launcher, arguments: '-File run.ps1', workingDirectory: live }],
+        triggers: [{ kind: 'Time', enabled: true, startBoundary: '2026-12-31T00:00:00', interval: 'PT1H', daysInterval: 0, weeksInterval: 0 }],
+      }),
+      task({ taskName: 'AIO-gone', workingDirectory: gone }),
+      task({ taskName: 'Ancoder-Control', execute: 'C:\\Windows\\System32\\cmd.exe', arguments: '/c echo control', workingDirectory: 'C:\\Other' }),
+      task({ taskName: 'Unrelated', execute: 'C:\\Windows\\System32\\cmd.exe', arguments: '/c echo unrelated', workingDirectory: 'C:\\Other' }),
+    ]
+    const service = new WindowsScheduledTasksService({ platform: 'win32', host })
+
+    const listed = await service.listRegistered()
+
+    expect(listed.map((item) => item.taskName)).toEqual(['AIO-live', 'AIO-gone', 'Ancoder-Control', 'Unrelated'])
+    expect(host.registeredCalls).toBe(1)
+    expect(listed[0]).toMatchObject({
+      taskName: 'AIO-live',
+      hidden: true,
+      managed: true,
+      hiddenLauncher: true,
+      missingWorktree: false,
+      lastTaskResult: 0,
+      lastRunTime: '2026-12-31T01:00:00.0000000Z',
+      nextRunTime: '2026-12-31T02:00:00.0000000Z',
+    })
+    expect(listed[0].actions).toHaveLength(1)
+    expect(listed[0].triggers).toEqual([
+      { kind: 'Time', enabled: true, startBoundary: '2026-12-31T00:00:00', interval: 'PT1H', daysInterval: 0, weeksInterval: 0 },
+    ])
+    expect(listed[1]).toMatchObject({ managed: true, hiddenLauncher: false, missingWorktree: true })
+    expect(listed[2]).toMatchObject({
+      taskName: 'Ancoder-Control',
+      hidden: false,
+      managed: false,
+      hiddenLauncher: false,
+      missingWorktree: false,
+      lastRunTime: '',
+      nextRunTime: '',
+      lastTaskResult: 0,
+    })
+    expect(listed[2].actions).toEqual([{ execute: 'C:\\Windows\\System32\\cmd.exe', arguments: '/c echo control', workingDirectory: 'C:\\Other' }])
+    expect(listed[2].triggers).toEqual([])
+    expect(listed[3]).toMatchObject({ managed: false, missingWorktree: false })
+  })
+
   it('does not run on non-Windows platforms', async () => {
     const host = new FakeHost()
     host.tasks = [task({ taskName: 'AIO-live' })]
@@ -218,6 +282,8 @@ describe('WindowsScheduledTasksService', () => {
     await service.removeForWorktree('D:\\repo\\AIO.worktrees\\worktree-a')
     await service.shutdown()
     expect(host.listCalls).toBe(0)
+    expect(await service.listRegistered()).toEqual([])
+    expect(host.registeredCalls).toBe(0)
   })
 })
 

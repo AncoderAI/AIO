@@ -1960,7 +1960,7 @@ export default function App() {
           <IconButton label={t('projectTools.close')} onClick={() => setProjectToolsScope(undefined)}><X size={16} /></IconButton>
         </header>
         <div className="project-tools-panel__scroll">
-          {bridge?.projectTools ? <ProjectTools api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} /> : null}
+          {bridge?.projectTools ? <ProjectTools api={bridge.projectTools} scheduledTasks={bridge.scheduledTasks} projectId={activeProjectId} cwd={activeCwd} /> : null}
           {bridge?.workflows ? <ProjectWorkflows
             pendingStart={workflowScope.pendingStart}
             workflows={bridge.workflows}

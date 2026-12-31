@@ -1065,6 +1065,7 @@ function remoteForProject(context: ServiceContext, projectId: string) {
 async function dispatch(context: ServiceContext, request: WireRequest, startSignal?: AbortSignal): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
+    case 'scheduled-tasks:list': return context.windowsScheduledTasks.listRegistered()
     case 'project-tools:request': {
       const projectId = requireId(first, 'project id')
       const cwd = await authorizedCwd(context, requireString(second, 'workspace', { min: 1, max: 4096 }), projectId)

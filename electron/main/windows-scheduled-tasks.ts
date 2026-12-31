@@ -2,20 +2,25 @@ import { execFile } from 'node:child_process'
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
+import type { ScheduledTaskAction, ScheduledTaskRecord, ScheduledTaskTrigger } from '../../src/types/scheduled-tasks'
 
 const execFileAsync = promisify(execFile)
 
-export interface WindowsScheduledTask {
+export interface WindowsScheduledTask extends ScheduledTaskAction {
   taskName: string
   taskPath: string
   state: string
-  execute: string
-  arguments: string
-  workingDirectory: string
+  hidden?: boolean
+  lastRunTime?: string
+  nextRunTime?: string
+  lastTaskResult?: number
+  actions?: ScheduledTaskAction[]
+  triggers?: ScheduledTaskTrigger[]
 }
 
 export interface WindowsScheduledTaskHost {
   list(): Promise<WindowsScheduledTask[]>
+  listRegistered?(): Promise<WindowsScheduledTask[]>
   remove(tasks: WindowsScheduledTask[]): Promise<void>
   wrap(task: WindowsScheduledTask, launcher: string, argumentsLine: string): Promise<void>
   ensureLauncher(): Promise<string>
@@ -139,6 +144,60 @@ $rows = @(Get-ScheduledTask | ForEach-Object {
   }
 })
 ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress`
+
+const LIST_REGISTERED_TASKS_SCRIPT = `$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$rows = @()
+foreach ($task in @(Get-ScheduledTask)) {
+  $info = $null
+  try { $info = Get-ScheduledTaskInfo -TaskName ([string]$task.TaskName) -TaskPath ([string]$task.TaskPath) -ErrorAction Stop } catch {}
+  $actions = @($task.Actions | Where-Object { $null -ne $_ } | ForEach-Object {
+    [pscustomobject]@{
+      Execute = [string]$_.Execute
+      Arguments = [string]$_.Arguments
+      WorkingDirectory = [string]$_.WorkingDirectory
+    }
+  })
+  $triggers = @($task.Triggers | Where-Object { $null -ne $_ } | ForEach-Object {
+    $typeName = [string]($_.PSObject.TypeNames | Where-Object { $_ -like '*MSFT_Task*Trigger' } | Select-Object -First 1)
+    $kind = ''
+    if ($typeName) { $kind = $typeName -replace '^.*MSFT_Task', '' -replace 'Trigger$', '' }
+    $interval = ''
+    if ($null -ne $_.Repetition) { $interval = [string]$_.Repetition.Interval }
+    [pscustomobject]@{
+      Kind = $kind
+      Enabled = [bool]$_.Enabled
+      StartBoundary = [string]$_.StartBoundary
+      Interval = $interval
+      DaysInterval = if ($_.DaysInterval) { [int]$_.DaysInterval } else { 0 }
+      WeeksInterval = if ($_.WeeksInterval) { [int]$_.WeeksInterval } else { 0 }
+    }
+  })
+  $last = ''
+  $next = ''
+  $result = [long]0
+  if ($info) {
+    if ($info.LastRunTime -and $info.LastRunTime.Year -gt 2000) { $last = $info.LastRunTime.ToString('o') }
+    if ($info.NextRunTime -and $info.NextRunTime.Year -gt 2000 -and $info.NextRunTime.Year -lt 9000) { $next = $info.NextRunTime.ToString('o') }
+    try { $result = [long]$info.LastTaskResult } catch {}
+  }
+  $first = if ($actions.Count -gt 0) { $actions[0] } else { $null }
+  $rows += [pscustomobject]@{
+    TaskName = [string]$task.TaskName
+    TaskPath = [string]$task.TaskPath
+    State = [string]$task.State
+    Hidden = [bool]$task.Settings.Hidden
+    Execute = if ($first) { $first.Execute } else { '' }
+    Arguments = if ($first) { $first.Arguments } else { '' }
+    WorkingDirectory = if ($first) { $first.WorkingDirectory } else { '' }
+    LastRunTime = $last
+    NextRunTime = $next
+    LastTaskResult = $result
+    Actions = @($actions)
+    Triggers = @($triggers)
+  }
+}
+ConvertTo-Json -InputObject @($rows) -Depth 6 -Compress`
 
 const REMOVE_TASKS_SCRIPT = `$ErrorActionPreference = 'Stop'
 $items = ConvertFrom-Json -InputObject $env:AIO_SCHEDULED_TASKS_JSON
@@ -316,25 +375,53 @@ function powershellPath(): string {
   return join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 }
 
+function recordArray(value: unknown): Record<string, unknown>[] {
+  const rows = Array.isArray(value) ? value : value && typeof value === 'object' ? [value] : []
+  return rows.filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
+}
+
+function parseTaskAction(value: Record<string, unknown>): ScheduledTaskAction {
+  return {
+    execute: typeof value.Execute === 'string' ? value.Execute : '',
+    arguments: typeof value.Arguments === 'string' ? value.Arguments : '',
+    workingDirectory: typeof value.WorkingDirectory === 'string' ? value.WorkingDirectory : '',
+  }
+}
+
+function parseTaskTrigger(value: Record<string, unknown>): ScheduledTaskTrigger {
+  return {
+    kind: typeof value.Kind === 'string' ? value.Kind : '',
+    enabled: value.Enabled === true,
+    startBoundary: typeof value.StartBoundary === 'string' ? value.StartBoundary : '',
+    interval: typeof value.Interval === 'string' ? value.Interval : '',
+    daysInterval: typeof value.DaysInterval === 'number' && value.DaysInterval > 0 ? value.DaysInterval : 0,
+    weeksInterval: typeof value.WeeksInterval === 'number' && value.WeeksInterval > 0 ? value.WeeksInterval : 0,
+  }
+}
+
 function parseTaskList(stdout: string): WindowsScheduledTask[] {
   const trimmed = stdout.trim()
   if (!trimmed) return []
   const parsed: unknown = JSON.parse(trimmed)
-  const rows = Array.isArray(parsed) ? parsed : [parsed]
   const tasks: WindowsScheduledTask[] = []
-  for (const row of rows) {
-    if (typeof row !== 'object' || row === null) continue
-    const value = row as Record<string, unknown>
+  for (const value of recordArray(parsed)) {
     const taskName = typeof value.TaskName === 'string' ? value.TaskName : ''
     if (!taskName) continue
-    tasks.push({
+    const task: WindowsScheduledTask = {
       taskName,
       taskPath: typeof value.TaskPath === 'string' && value.TaskPath ? value.TaskPath : '\\',
       state: typeof value.State === 'string' ? value.State : '',
       execute: typeof value.Execute === 'string' ? value.Execute : '',
       arguments: typeof value.Arguments === 'string' ? value.Arguments : '',
       workingDirectory: typeof value.WorkingDirectory === 'string' ? value.WorkingDirectory : '',
-    })
+    }
+    if (typeof value.Hidden === 'boolean') task.hidden = value.Hidden
+    if (typeof value.LastRunTime === 'string') task.lastRunTime = value.LastRunTime
+    if (typeof value.NextRunTime === 'string') task.nextRunTime = value.NextRunTime
+    if (typeof value.LastTaskResult === 'number') task.lastTaskResult = value.LastTaskResult
+    if ('Actions' in value) task.actions = recordArray(value.Actions).map(parseTaskAction)
+    if ('Triggers' in value) task.triggers = recordArray(value.Triggers).map(parseTaskTrigger)
+    tasks.push(task)
   }
   return tasks
 }
@@ -343,10 +430,10 @@ export function createWindowsScheduledTaskHost(localAppData = process.env.LOCALA
   if (!localAppData) throw new Error('LOCALAPPDATA is unavailable')
   const launcherDirectory = join(localAppData, 'AIO', 'hidden-launcher')
   const launcherPath = join(launcherDirectory, 'aio-hidden-launch.exe')
-  const runPowerShell = async (script: string, env: Record<string, string> = {}): Promise<string> => {
+  const runPowerShell = async (script: string, env: Record<string, string> = {}, timeout = 5_000): Promise<string> => {
     const { stdout } = await execFileAsync(powershellPath(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
       encoding: 'utf8',
-      timeout: 5_000,
+      timeout,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
       env: { ...process.env, ...env },
@@ -356,6 +443,9 @@ export function createWindowsScheduledTaskHost(localAppData = process.env.LOCALA
   return {
     async list() {
       return parseTaskList(await runPowerShell(LIST_TASKS_SCRIPT))
+    },
+    async listRegistered() {
+      return parseTaskList(await runPowerShell(LIST_REGISTERED_TASKS_SCRIPT, {}, 30_000))
     },
     async remove(tasks) {
       if (!tasks.length) return
@@ -436,6 +526,35 @@ export class WindowsScheduledTasksService {
   reconcile(): Promise<void> {
     if (!this.enabled || !this.host || this.stopped) return Promise.resolve()
     return this.enqueue(() => this.reconcileNow())
+  }
+
+  /** Lists every registered Task Scheduler entry with details for user inspection. */
+  async listRegistered(): Promise<ScheduledTaskRecord[]> {
+    if (!this.enabled || !this.host || this.stopped) return []
+    const tasks = this.host.listRegistered ? await this.host.listRegistered() : await this.host.list()
+    return Promise.all(tasks.map(async (task) => {
+      const managed = isManagedScheduledTask(task)
+      const actions = task.actions?.length
+        ? task.actions
+        : [{ execute: task.execute, arguments: task.arguments, workingDirectory: task.workingDirectory }]
+      return {
+        taskName: task.taskName,
+        taskPath: task.taskPath,
+        state: task.state,
+        execute: task.execute,
+        arguments: task.arguments,
+        workingDirectory: task.workingDirectory,
+        hidden: task.hidden === true,
+        lastRunTime: task.lastRunTime ?? '',
+        nextRunTime: task.nextRunTime ?? '',
+        lastTaskResult: task.lastTaskResult ?? 0,
+        actions: actions.map((action) => ({ ...action })),
+        triggers: (task.triggers ?? []).map((trigger) => ({ ...trigger })),
+        managed,
+        hiddenLauncher: isScheduledTaskHidden(task),
+        missingWorktree: managed ? await this.referencesMissingWorktree(task) : false,
+      }
+    }))
   }
 
   removeForWorktree(worktreePath: string): Promise<void> {
