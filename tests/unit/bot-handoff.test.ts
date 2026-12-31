@@ -40,6 +40,13 @@ describe('parseBotHandoff', () => {
 })
 
 describe('buildBotHandoffPrompt', () => {
+  it('reconciles existing tasks on a plain continuation without changing the visible request', () => {
+    const prompt = buildBotHandoffPrompt([{ role: 'user', text: '完成测试' }], 'codex', '继续执行')
+    expect(prompt).toContain('task-list --json')
+    expect(botHandoffRequest(prompt)).toBe('继续执行')
+    expect(buildBotHandoffPrompt([], 'codex', '解释一下代码')).not.toContain('task-list --json')
+  })
+
   const user = (text: string) => ({ role: 'user', text })
   const assistant = (text: string) => ({ role: 'assistant', text })
 

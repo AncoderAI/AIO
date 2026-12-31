@@ -1,4 +1,5 @@
 import { agentHandoffRequest, botHandoffRequest } from './bot-handoff'
+import { visiblePrompt } from './prediction-protocol'
 
 export const BOT_INTRO = 'You are the AIO Bot for this workspace.'
 export const AIO_FOLLOW_UP_INTRO = 'You are running as an AIO headless coding agent.'
@@ -16,6 +17,7 @@ export function visibleHeadlessPrompt(text: string): string {
 
 // Retain the handoff context in transcripts for subsequent transfers.
 export function headlessTaskPrompt(text: string): string {
+  text = visiblePrompt(text)
   if (!HEADLESS_PROMPT_INTROS.some((intro) => text.startsWith(intro))) return text
   const index = text.indexOf(BOT_PROMPT_BOUNDARY)
   return index < 0 ? '' : text.slice(index + BOT_PROMPT_BOUNDARY.length)

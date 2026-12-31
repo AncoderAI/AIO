@@ -284,6 +284,21 @@ describe('HeadlessBotWorkspace', () => {
     })
   })
 
+  it('steers new input once during the admitted OMP handoff turn without replaying older input', async () => {
+    await renderHandoff()
+    await typeAndSend('Original goal')
+    await typeAndSend('/handoff omp')
+    await typeAndSend('Before admission')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
+    }))
+    steer.mockClear()
+    steer.mockResolvedValue(true)
+    await typeAndSend('Change the target')
+    expect(steer).toHaveBeenCalledExactlyOnceWith('job-omp-1', 'Change the target')
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
   it('gives a manual handoff priority at the turn boundary and keeps the same tab, draft, queue, and authors', async () => {
     const changed = await renderHandoff()
     await typeAndSend('Original goal')
@@ -307,6 +322,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(moved.prompt).toContain('Codex progress')
     expect(moved.prompt).toContain('/handoff omp continue with the fix')
     expect(moved.prompt).not.toContain('Queued for later')
+    expect(container.textContent).toContain('OMP is running. No text response yet.')
     expect(container.querySelector('[data-testid="headless-bot-input"]')).toBe(input)
     expect(input.value).toBe('Unsent draft')
     expect(container.textContent).not.toContain('[AIO Bot handoff]')

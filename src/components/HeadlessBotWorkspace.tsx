@@ -121,6 +121,8 @@ function ImagePreview({ image, onRemove }: { image: MessageImage; onRemove?(): v
 
 interface QueuedMessage {
   id: number
+  /** Only input submitted after the receiving job started can steer its first turn. */
+  handoffJobId?: string
   persistenceId?: string
   text: string
   images?: DraftImage[]
@@ -1555,6 +1557,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
     const input = {
       id: ++queueSequence.current, persistenceId: crypto.randomUUID(), text, images, submittedAt: Date.now(),
+      ...(handoff?.awaitingFirstTurn && running && !scope?.pendingDelivery && scope?.job?.pluginId === 'omp'
+        ? { handoffJobId: scope.job.id } : {}),
     }
     const target = handoffEnabled && !onRecoverWorktree ? parseBotHandoff(draftText) : undefined
     if (target) {
@@ -1568,7 +1572,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       void startTurn(input, true)
       return
     }
-    const placement = current.handoffRequest || current.handoff?.awaitingFirstTurn
+    const placement = current.handoffRequest || (current.handoff?.awaitingFirstTurn && !input.handoffJobId)
       ? { messages: current.messages, message: input }
       : insertLiveFollowUp(current.messages, input, current.job)
     const prepend = !preparing && current.error && !images?.length && !current.handoffRequest && !current.handoffBlocked
@@ -1931,7 +1935,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     && !scope.queuePaused && !scope.waitingForWorktree && nextMessage
     && scope.queued?.some(({ deliveryUncertain, steered, persistenceId }) =>
       !deliveryUncertain && !steered && !(persistenceId && scope.job?.handledInputIds?.includes(persistenceId)))
-  const runningInputJobId = !writesBlocked && !scope?.queuePaused && !handoffRequest && !handoff?.awaitingFirstTurn && !scope?.handoffBlocked
+  const runningInputJobId = !writesBlocked && !scope?.queuePaused && !handoffRequest && !switchingProvider && !scope?.handoffBlocked
     && busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
   const mayOfferRunningInput = useStableCallback((jobId: string) => jobId === runningInputJobId)
   useEffect(() => {
@@ -1967,6 +1971,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         .then((offered) => { if (!offered) retry(inputId) }, () => retry(inputId))
     }
     for (const message of scope?.queued ?? []) {
+      if (handoff?.awaitingFirstTurn && message.handoffJobId !== runningInputJobId) continue
       const id = message.persistenceId
       if (!id || message.deliveryUncertain || message.images?.length || message.steered) continue
       if (steeredDeliveries.current.get(runningInputJobId)?.has(id) || offers.offered.has(id) || offers.steering.has(id)) continue
@@ -2590,6 +2595,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {locale === 'zh-CN'
           ? `${switchingProvider ? '正在交接给' : '已交接给'} ${agentName(handoff.target)}。`
           : `${switchingProvider ? 'Handing off to' : 'Handed off to'} ${agentName(handoff.target)}.`}
+      </p> : null}
+      {running && scope.job?.pluginId === 'omp' && !scope.job.text.trim() ? <p className="headless-bot-workspace__hint" aria-live="polite">
+        {locale === 'zh-CN' ? 'OMP 正在执行，尚未返回正文。' : 'OMP is running. No text response yet.'}
+        {scope.job.tools?.length ? (locale === 'zh-CN'
+          ? ` 最近调用：${scope.job.tools.at(-1)?.name}`
+          : ` Latest tool: ${scope.job.tools.at(-1)?.name}`) : null}
       </p> : null}
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
       {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}

@@ -148,6 +148,18 @@ export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?
     if (message.role !== 'user' && message.role !== 'assistant') continue
     const raw = message.parts.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')
     const text = message.role === 'user' ? headlessTaskPrompt(raw) : raw
+    // OMP can spend a whole turn calling tools without producing assistant text.
+    // Keep only tool names and outcomes, never raw commands, results or reasoning.
+    const activities = message.role === 'assistant' && !text.trim() && compactLimit === undefined
+      ? message.parts.flatMap((part, i) => {
+        if (part.type !== 'toolCall') return []
+        const result = message.parts[i + 1]
+        if (result?.type !== 'toolResult' || result.streaming) return []
+        return [{
+          id: `omp-${index}-${i}`, kind: 'tool' as const, name: part.name.slice(0, 100),
+          status: result.isError ? 'failed' as const : 'completed' as const,
+        }]
+      }).slice(-50) : []
     const start = messageTime(message.startedAt)
     const end = messageTime(message.completedAt)
     const timestamp = end ?? messageTime(message.timestamp)
@@ -156,7 +168,8 @@ export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?
       ...(timestamp !== undefined ? { timestamp } : {}),
       ...(start !== undefined && end !== undefined ? { durationMs: Math.max(0, end - start) } : {}),
     }
-    if (text) transcript.push(entry)
+    if (activities.length) transcript.push({ ...entry, activities })
+    else if (text) transcript.push(entry)
   }
   return paginateHeadlessMessages(transcript, before, compactLimit)
 }
