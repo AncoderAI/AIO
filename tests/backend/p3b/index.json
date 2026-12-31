@@ -1,0 +1,25 @@
+{
+  "publisher": "aio",
+  "id": "index",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "index",
+      "kind": "query",
+      "entry": "symbols.lookup",
+      "activation": "manual",
+      "permissions": [
+        "symbols.read"
+      ],
+      "provides": [
+        {
+          "name": "symbols",
+          "version": 1
+        }
+      ],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}

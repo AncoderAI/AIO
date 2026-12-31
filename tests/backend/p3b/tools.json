@@ -1,0 +1,42 @@
+{
+  "publisher": "aio",
+  "id": "tools",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "guide",
+      "kind": "skill",
+      "entry": "Use Find symbol to look up a name.",
+      "activation": "manual",
+      "permissions": [
+        "symbols.read"
+      ],
+      "provides": [],
+      "requires": [
+        {
+          "name": "symbols",
+          "version": 1
+        }
+      ],
+      "optional": []
+    },
+    {
+      "id": "find",
+      "kind": "command",
+      "entry": "Find symbol",
+      "activation": "manual",
+      "permissions": [
+        "symbols.read"
+      ],
+      "provides": [],
+      "requires": [
+        {
+          "name": "symbols",
+          "version": 1
+        }
+      ],
+      "optional": []
+    }
+  ]
+}

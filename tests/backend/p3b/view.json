@@ -1,0 +1,25 @@
+{
+  "publisher": "aio",
+  "id": "view",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "list",
+      "kind": "panel",
+      "entry": "Symbol results",
+      "activation": "manual",
+      "permissions": [
+        "symbols.read"
+      ],
+      "provides": [],
+      "requires": [
+        {
+          "name": "symbols",
+          "version": 1
+        }
+      ],
+      "optional": []
+    }
+  ]
+}
