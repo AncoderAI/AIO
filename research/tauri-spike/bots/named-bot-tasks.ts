@@ -1,4 +1,5 @@
 import type { RootAdmission, RootTicket } from '../headless/root-admission'
+import type { RootBudget } from '../headless/root-budget'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
@@ -51,6 +52,7 @@ export interface NamedBotTaskAction {
 }
 
 interface StoredNamedBotTask extends NamedBotTaskSummary {
+  budgetRoot?: RootTicket
   ownerId: string
   dispatchHash?: string
   selectionHash?: string
@@ -85,12 +87,13 @@ export interface NamedTaskRecoveryProbe {
 }
 
 interface RecoveryOptions {
+  budget?: RootBudget
   admission?: RootAdmission
   checkProjectModel?(agent: NamedBotTaskAgent, model: string, cwd: string, projectId?: string, effort?: string): Promise<void>
   requireReady?(agent: NamedBotTaskAgent): Promise<unknown>
   onResultsChanged?(task: Pick<StoredNamedBotTask, 'ownerId' | 'projectId' | 'task' | 'generation' | 'status' | 'updatedAt' | 'closed' | 'replaces'>): void
   reconcile?(input: NamedTaskRecoveryProbe): Promise<{ result?: string; error?: string }>
-  restoreEnvironment?(task: { ownerId: string; task: string; cwd: string; projectId?: string }): {
+  restoreEnvironment?(task: { ownerId: string; task: string; cwd: string; projectId?: string; budgetRoot?: RootTicket }): {
     environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void
   } | Promise<{ environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void }>
   acquireProjectDirectory?(cwd: string, signal: AbortSignal): Promise<() => void>
@@ -118,6 +121,7 @@ export type NamedBotTaskRunner = (turn: NamedBotTaskRun) => Promise<NamedBotTask
 export type NamedBotWorkspaceResolver = (cwd: string, projectId?: string) => Promise<NamedBotWorkspaceIdentity>
 
 export interface StartNamedBotTaskInput {
+  budgetRoot?: RootTicket
   codexReasoningEffort?: string
   admissionSignal?: AbortSignal
   task: string
@@ -136,6 +140,7 @@ export interface StartNamedBotTaskInput {
 }
 
 export interface ContinueNamedBotTaskOptions {
+  budgetRoot?: RootTicket
   beforeStart?(): Promise<void>
   requestId?: string
   admissionSignal?: AbortSignal
@@ -235,6 +240,15 @@ function isStoredOutcome(value: unknown): value is StoredOutcome {
     && (value.error === undefined || typeof value.error === 'string')
 }
 
+function snapshotRoot(value: unknown): RootTicket | undefined {
+  if (value === undefined) return
+  if (!isRecord(value) || typeof value.scope !== 'string' || !value.scope || typeof value.id !== 'string' || !value.id
+    || typeof value.generation !== 'number' || !Number.isSafeInteger(value.generation) || value.generation < 1) {
+    throw new Error('Invalid named task budget root')
+  }
+  return Object.freeze({ scope: value.scope, id: value.id, generation: value.generation })
+}
+
 function parseTask(value: unknown, version: number): StoredNamedBotTask | undefined {
   if (!isRecord(value)
     || typeof value.ownerId !== 'string' || !value.ownerId
@@ -276,6 +290,7 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     || (action.reason !== undefined && typeof action.reason !== 'string')))) return undefined
   return {
     ownerId: value.ownerId, task: value.task, agent: value.agent, cwd: value.cwd,
+    budgetRoot: snapshotRoot(value.budgetRoot),
     projectId: value.projectId, model: value.model, resume: value.resume,
     codexReasoningEffort: typeof value.codexReasoningEffort === 'string' ? value.codexReasoningEffort : undefined,
     dispatchId: value.dispatchId, dispatchHash: value.dispatchHash, replaces: value.replaces,
@@ -337,7 +352,7 @@ function parseWorkspace(value: unknown): NamedBotWorkspaceIdentity | undefined {
 function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
   const { ownerId: _ownerId, dispatchHash: _dispatchHash, resume: _resume, workspace: _workspace, previous: _previous, receipts: _receipts,
     prompt: _prompt, round: _round, interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId,
-    phase: _phase, selectionHash: _selectionHash, ...visible } = task
+    phase: _phase, selectionHash: _selectionHash, budgetRoot: _budgetRoot, ...visible } = task
   return { ...visible }
 }
 
@@ -468,7 +483,12 @@ export class NamedBotTaskService {
           }
           if (task.phase === 'admitted' && task.generation > 1 && task.recoveryId && this.recovery.restoreEnvironment) {
             this.recovery.admission?.check(this.root(task))
-            const capability = await this.recovery.restoreEnvironment(task)
+            if (task.budgetRoot) {
+              this.recovery.admission?.check(task.budgetRoot)
+              if (this.recovery.budget?.admitCli(task.budgetRoot) === undefined) throw new Error('Missing root budget')
+            }
+            const { ownerId, task: name, cwd, projectId, budgetRoot } = task
+            const capability = await this.recovery.restoreEnvironment({ ownerId, task: name, cwd, projectId, budgetRoot })
             if (this.closing || task.generation !== generation || !task.interrupted) {
               capability.release()
               continue
@@ -709,6 +729,7 @@ export class NamedBotTaskService {
     const now = new Date().toISOString()
     const task: StoredNamedBotTask = {
       ownerId, task: input.task, agent: input.agent, cwd, projectId, model: input.model,
+      budgetRoot: snapshotRoot(input.budgetRoot),
       codexReasoningEffort: input.codexReasoningEffort,
       ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
       ...(input.dispatchHash ? { dispatchHash: input.dispatchHash } : {}),
@@ -792,15 +813,21 @@ export class NamedBotTaskService {
     const previousError = task.error
     const previousGeneration = task.generation
     const previousResult = task.lastResult
-    const saved = { workspace: task.workspace, startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted,
+    const saved = { budgetRoot: task.budgetRoot, workspace: task.workspace, startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted,
       unconfirmed: task.unconfirmed, updatedAt: task.updatedAt, recoveryId: task.recoveryId, phase: task.phase,
       continuationBlocked: task.continuationBlocked }
+    // Only recovery may reuse an admitted ticket. A new turn needs its own host authorization.
+    if (task.budgetRoot && !options.budgetRoot) throw new Error('Missing host budget root for continuation')
+    task.budgetRoot = snapshotRoot(options.budgetRoot)
     if (currentWorkspace) task.workspace = currentWorkspace
     if (!resuming) delete task.round
     task.previous.push(outcome(task))
     task.status = 'running'
     task.generation += 1
-    if (requestId && promptHash) (task.receipts ??= []).push({ requestId, promptHash, generation: task.generation })
+    if (requestId && promptHash) {
+      task.receipts ??= []
+      task.receipts.push({ requestId, promptHash, generation: task.generation })
+    }
     task.updatedAt = new Date().toISOString()
     if (!resuming) {
       task.startedAt = task.updatedAt
@@ -886,14 +913,18 @@ export class NamedBotTaskService {
   ): Promise<NamedBotTaskSummary> {
     const key = this.key(task.ownerId, task.task)
     const root = this.root(task)
+    const { budgetRoot } = task
     const controller = new AbortController()
     const admission = admissionSignal ? AbortSignal.any([controller.signal, admissionSignal]) : controller.signal
     const checkRoot = (signal = admission) => {
       signal.throwIfAborted()
       if (task.generation !== root.generation) throw new NamedBotTaskConflict('Named Bot task generation is stale')
       this.recovery.admission?.check(root)
+      if (budgetRoot) this.recovery.admission?.check(budgetRoot)
     }
     let capacityLease: CapacityLease | undefined
+    let unwatch: (() => void) | undefined
+    let expiry: ReturnType<typeof setTimeout> | undefined
     let releaseProjectDirectory: (() => void) | undefined
     this.active.set(key, controller)
     const checkpoint = (resume: string): void => {
@@ -905,6 +936,15 @@ export class NamedBotTaskService {
     }
     try {
       checkRoot()
+      if (budgetRoot) {
+        const deadline = this.recovery.budget?.deadline(budgetRoot)
+        if (deadline === undefined || !this.recovery.admission) throw new Error('Missing root budget')
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) throw new Error('Root deadline reached')
+        unwatch = this.recovery.admission.onStop(budgetRoot, () => controller.abort())
+        expiry = setTimeout(() => controller.abort(), remaining)
+        expiry.unref()
+      }
       if (task.ownerId.startsWith('project:') && this.recovery.acquireProjectDirectory) {
         releaseProjectDirectory = await this.recovery.acquireProjectDirectory(task.cwd, admission)
         admission.throwIfAborted()
@@ -959,8 +999,7 @@ export class NamedBotTaskService {
           await this.persist()
         }
         checkRoot()
-        const result = await this.runners[task.agent]({
-          checkRoot,
+        const payload = {
           ...(task.ownerId.startsWith('project:') ? {
             projectReceipt: { owner: task.ownerId, task: task.task, generation: task.generation },
             codexReasoningEffort: task.codexReasoningEffort,
@@ -968,8 +1007,26 @@ export class NamedBotTaskService {
           agent: task.agent, cwd: task.cwd, projectId: task.projectId, model: task.model,
           prompt: command ? roundPrompt(command, round) : prompt,
           nativeCommand: operation,
-          resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment, signal: controller.signal, onResume: checkpoint,
-        })
+          resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment,
+        }
+        const hooks = { checkRoot, signal: controller.signal, onResume: checkpoint }
+        let turn: NamedBotTaskRun = { ...payload, ...hooks }
+        if (budgetRoot) {
+          const budget = this.recovery.budget
+          if (!budget || !task.recoveryId) throw new Error('Missing root budget or turn identity')
+          const request = {
+            id: task.recoveryId, kind: 'delegate' as const, controlled: false, input: null, output: null,
+            payload: JSON.stringify(payload),
+          }
+          budget.reserve(budgetRoot, request)
+          const permit = budget.claim(budgetRoot, request)
+          // The opaque CLI exposes no token receipt. Only the claimed host step is known.
+          const frozen = JSON.parse(permit.payload) as typeof payload
+          Object.freeze(frozen.environment)
+          if (frozen.projectReceipt) Object.freeze(frozen.projectReceipt)
+          turn = Object.freeze({ ...frozen, ...hooks })
+        }
+        const result = await this.runners[turn.agent](turn)
         // Revoking admission prevents the next turn, but preserves a result already delivered.
         checkRoot(controller.signal)
         if (task.resume && result.resume !== task.resume) throw new Error('The Agent returned a different continuation point for this named Bot task')
@@ -998,6 +1055,8 @@ export class NamedBotTaskService {
       task.interrupted = task.phase === 'round-completed' || (controller.signal.aborted && !(error instanceof GitCheckUnavailableError))
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
+      unwatch?.()
+      clearTimeout(expiry)
       releaseProjectDirectory?.()
       capacityLease?.release()
       this.active.delete(key)

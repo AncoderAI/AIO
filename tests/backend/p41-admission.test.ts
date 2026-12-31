@@ -1,3 +1,4 @@
+import { RootBudget } from '../../research/tauri-spike/headless/root-budget'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -224,3 +225,44 @@ it('keeps a committed stop after an independent host exits without closing the l
     await rm(dir, { recursive: true, force: true })
   }
 }, 20000)
+
+it('enforces the host call limit before dispatch and never trusts CLI evidence from a caller', async () => {
+  const db = new DatabaseSync(':memory:')
+  const budget = new RootBudget(db)
+  const limits = { steps: 1, tokens: 100, durationMs: 60000 }
+  let calls = 0
+  const service = new HeadlessService({
+    admission: new RootAdmission(db), budget,
+    authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+    startCoding: async () => { calls++; throw Error('provider offline') },
+    cancelCoding: () => false, cancelOmp: async () => false, startOmp: async () => assert.fail(),
+    publish: () => {},
+  })
+  try {
+    await assert.rejects(service.start({ ...options, budget: { ...limits, mode: 'strict' }, controlled: true }), /Uncontrolled/)
+    assert.equal(calls, 0)
+    const observed = { ...options, budget: { ...limits, mode: 'observe' } }
+    await assert.rejects(service.start(observed, undefined, undefined, undefined, root), /provider offline/)
+    await assert.rejects(service.start(options, undefined, undefined, undefined, root), /steps/)
+    assert.equal(calls, 1)
+  } finally { db.close() }
+})
+
+it('propagates root cancellation only to live listeners of the matching generation', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    const admission = new RootAdmission(db)
+    const controller = new AbortController()
+    const unrelated = new AbortController()
+    admission.onStop(root, () => controller.abort())
+    admission.onStop({ ...root, scope: 'B' }, () => unrelated.abort())
+    let count = 0
+    const release = admission.onStop(root, () => { count++ })
+    release()
+    admission.stop(root)
+    assert.equal(controller.signal.aborted, true)
+    assert.equal(unrelated.signal.aborted, false)
+    assert.equal(count, 0)
+    assert.throws(() => admission.onStop(root, () => {}), /cancelled/)
+  } finally { db.close() }
+})

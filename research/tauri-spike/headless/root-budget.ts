@@ -69,6 +69,13 @@ export class RootBudget {
     `)
   }
 
+  // Called once by the single host writer, before accepting requests or resuming work.
+  recoverUnsettled() {
+    this.write(() => {
+      this.db.exec('UPDATE root_charges SET uncertain = 1 WHERE claimed = 1 AND actual IS NULL AND uncertain = 0')
+    })
+  }
+
   private write<T>(action: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -85,6 +92,7 @@ export class RootBudget {
     this.write(() => {
       this.admission.check(root)
       if (mode !== 'strict' && mode !== 'observe') throw new Error('Invalid budget mode')
+      if (durationMs > 2147483647) throw new Error('Root duration exceeds host timer range')
       const deadline = count(count(this.now()) + count(durationMs))
       this.db.prepare('INSERT OR IGNORE INTO root_budgets VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(...key(root), mode, count(steps), durationMs, count(tokens), deadline)
@@ -93,6 +101,28 @@ export class RootBudget {
         throw new Error('Root budget already fixed')
       }
     })
+  }
+
+  // Recovery and child turns must consult the original policy even if the caller omits it.
+  deadline(root: RootTicket): number | undefined {
+    const row = this.db.prepare('SELECT deadline FROM root_budgets WHERE scope=? AND root=? AND generation=?')
+      .get(...key(root))
+    return row ? count(Number(row.deadline)) : undefined
+  }
+
+  admitCli(root: RootTicket, limits?: RootLimits) {
+    if (limits !== undefined) {
+      if (!limits || typeof limits !== 'object' || Object.keys(limits).some(k => !['mode', 'steps', 'tokens', 'durationMs'].includes(k))) {
+        throw new TypeError('Invalid root limits')
+      }
+      if (limits.mode === 'strict') throw new Error('Uncontrolled CLI cannot enforce a strict budget')
+      this.open(root, limits)
+    }
+    if (this.deadline(root) === undefined) return
+    const policy = this.check(root)
+    if (policy.mode === 'strict') throw new Error('Uncontrolled CLI cannot enforce a strict budget')
+    if (policy.taken >= policy.steps) throw new Error('Root steps exhausted')
+    return policy.deadline
   }
 
   private policy(root: RootTicket) {
@@ -114,7 +144,7 @@ export class RootBudget {
         MAX(uncertain OR actual > held) AS blocked
       FROM root_charges WHERE scope=? AND root=? AND generation=?
     `).get(...key(root))
-    if (!totals || totals.blocked) throw new Error('Unresolved or excessive usage')
+    if (!totals || totals.blocked || Number(totals.tokens) > policy.tokens) throw new Error('Unresolved or excessive usage')
     return { ...policy, remaining: policy.tokens - Number(totals.tokens), taken: Number(totals.steps) }
   }
 

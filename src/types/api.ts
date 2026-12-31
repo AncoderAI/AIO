@@ -1041,6 +1041,8 @@ export interface BotDispatchSummary {
 }
 
 export interface HeadlessStartOptions {
+  /** Optional limits on this headless turn and its named descendants. Opaque CLIs reject strict mode. */
+  budget?: { mode: 'strict' | 'observe'; steps: number; durationMs: number; tokens: number }
   worktreeMode?: 'optional' | 'managed'
   predictionId?: string
   pluginId: HeadlessProvider
@@ -1117,6 +1119,7 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  budgetWarning?: string
   /** Present on the notification that opens an ordinary Bot created by the coordinator. */
   projectBotCreated?: boolean
   projectBotName?: string

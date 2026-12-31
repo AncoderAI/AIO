@@ -15,6 +15,23 @@ export function freshRoot(scope: string): RootTicket {
 // First-generation starts require no write. Only host-authorized continuations advance.
 export class RootAdmission {
   private readonly db: DatabaseSync
+  private readonly listeners = new Map<string, Set<() => void>>()
+
+  private listenerKey(root: RootTicket) {
+    return JSON.stringify([root.scope, root.id, root.generation])
+  }
+
+  onStop(root: RootTicket, abort: () => void) {
+    this.check(root)
+    const key = this.listenerKey(root)
+    const group = this.listeners.get(key) ?? new Set()
+    group.add(abort)
+    this.listeners.set(key, group)
+    return () => {
+      group.delete(abort)
+      if (!group.size) this.listeners.delete(key)
+    }
+  }
 
   constructor(database: string | DatabaseSync) {
     this.db = typeof database === 'string' ? new DatabaseSync(database) : database
@@ -67,5 +84,10 @@ export class RootAdmission {
       WHERE roots.generation = excluded.generation
     `).run(ticket.scope, ticket.id, ticket.generation)
     if (!result.changes) throw new Error('Root generation is stale')
+    // Notify children only after the stop is durable.
+    const key = this.listenerKey(ticket)
+    const group = this.listeners.get(key)
+    this.listeners.delete(key)
+    for (const abort of group ?? []) abort()
   }
 }

@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite'
+import { RootBudget } from './headless/root-budget'
 import { dispatchProjectTool, isRestrictedTool } from './project-bot/dispatch'
 import { handoff, recoveryPrompt } from './project-bot/handoff'
 import { projectMessage } from './project-bot/messaging'
@@ -159,6 +161,7 @@ interface ServiceContext {
   gateway: LlmGatewayService
   gatewayAgents: GatewayAgentConfig
   pendingBotSessions: Map<string, (job: HeadlessJob) => void>
+  budget: RootBudget
   admission: RootAdmission
   headless: HeadlessService
   feishu: FeishuHost
@@ -1194,6 +1197,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         requestedRoot = root
         context.admission.check(root)
         if (!isHeadlessProvider(first.pluginId) || !officialProviders.version(first.pluginId)) throw new TypeError('Invalid headless plugin')
+        context.budget.admitCli(root, first.budget as HeadlessStartOptions['budget'])
         const options: HeadlessStartOptions = {
           ...(validPredictionId(first.predictionId) ? { predictionId: first.predictionId } : {}),
           pluginId: first.pluginId,
@@ -2238,7 +2242,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     registerProject: (cwd, id) => addSelectedProject(context, cwd, id),
     status: (cwd) => git.status(cwd),
   })
-  const admission = new RootAdmission(resolve(appDataPath, 'root-admission-v1.sqlite3'))
+  const ledger = new DatabaseSync(resolve(appDataPath, 'root-admission-v1.sqlite3'))
+  const admission = new RootAdmission(ledger)
+  const budget = new RootBudget(ledger)
+  budget.recoverUnsettled()
   const headlessRecovery = new HeadlessWorktreeRecovery(resolve(appDataPath, 'headless-worktree-recovery-v1.json'))
   const botConversations = new BotConversationIndex(resolve(appDataPath, 'bot-conversations-v1.json'))
   const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
@@ -2326,7 +2333,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const pendingBotSessions = new Map<string, (job: HeadlessJob) => void>()
   const stagedFiles = new Map<string, Awaited<ReturnType<typeof stageProjectFiles>>>()
   headless = new HeadlessService({
-    admission,
+    admission, budget,
     capacityController: headlessCapacity,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
@@ -2365,14 +2372,14 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
     notifyBotSteered: (id) => context.botControl?.notifySteered(id),
-    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity, turn) => {
+    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity, turn, budgetRoot) => {
       const projectBot = conversationId === projectBotConversationId(projectId)
       const memory = await prepareProjectMemory(context, projectId, projectBot, turn?.prompt ?? '',
         JSON.stringify([projectId, conversationId, turn?.pluginId]), turn?.resume)
       const attachments = projectBot && (turn?.images?.length || turn?.projectFiles?.length)
         ? new ProjectAttachments(turn.images, turn.projectFiles) : undefined
       const bot = await context.botControl?.prepare(
-        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary, { withYieldedCapacity, projectBot, attachments },
+        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary, { withYieldedCapacity, projectBot, attachments, budgetRoot },
       )
       if (!bot) throw new Error('Bot control service is unavailable')
       if (!projectBot && turn?.projectFiles?.length) {
@@ -2533,7 +2540,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { pendingBotSessions, admission, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  context = { pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -2621,7 +2628,7 @@ async function main(): Promise<void> {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
-  const { admission, pendingBotSessions } = context
+  const { admission, pendingBotSessions, budget } = context
   void autoStartGateway({
     smoke: context.smoke,
     gateway: context.gateway,
@@ -2747,7 +2754,7 @@ After context compaction or a restart, use task-list --json to find your existin
       return record
     },
   }), {
-    admission,
+    admission, budget,
     acquireProjectDirectory: (cwd, signal) => projectDirectoryIsolation.acquire(cwd, signal),
     checkProjectModel: async (agent, model, cwd, projectId, effort) => {
       const matches = (await dispatchModels(context, agent, cwd, projectId)).filter(row => row.id === model)

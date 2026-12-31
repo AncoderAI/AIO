@@ -465,6 +465,11 @@ describe('named Bot tasks through a restarted workbench process', () => {
         service.request<Array<{ id: string; bound: boolean; text?: string }>>('plugins:resources', {
           projectId: project.id, projectPath: project.primaryFolder, action, id,
         })
+      await expect(service.request('headless:start', {
+        projectId: owner.id, cwd: owner.primaryFolder, pluginId: 'codex', prompt: 'blocked',
+        budget: { mode: 'strict', steps: 10, tokens: 10000, durationMs: 60000 },
+        controlled: true, input: 0, output: 0,
+      })).rejects.toThrow('Uncontrolled CLI')
       const [item] = await call(owner)
       await expect(call({ ...owner, primaryFolder: other.primaryFolder }, 'bind', item.id)).rejects.toThrow()
       expect((await call(owner, 'bind', item.id))[0].text).toBeTruthy()

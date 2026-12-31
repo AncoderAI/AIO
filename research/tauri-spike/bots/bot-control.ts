@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import type { RootTicket } from '../headless/root-admission'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -35,6 +36,7 @@ interface PairingCode {
 type InputNotice = { inputPending: true; nativeSteered?: true }
 
 interface BotSession {
+  budgetRoot?: RootTicket
   attachments?: ProjectAttachments
   id: string
   ownerId: string
@@ -417,6 +419,7 @@ export class BotControlService {
     inputHandled?: (id: string) => void,
     onDispatchSummary?: (summary: BotDispatchSummary) => void,
     options?: {
+      budgetRoot?: RootTicket
       inputsOnly?: boolean
       projectBot?: boolean
       attachments?: ProjectAttachments
@@ -426,6 +429,7 @@ export class BotControlService {
   ): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
     if (options?.projectBot && (options.inputsOnly || !projectId)) throw new TypeError('Invalid Project Bot scope')
+    const budgetRoot = options?.budgetRoot && Object.freeze({ ...options.budgetRoot })
     await this.start()
     if (this.stopping) throw new Error('Bot control service is stopping')
     const baseUrl = this.baseUrl
@@ -433,6 +437,7 @@ export class BotControlService {
     const id = randomUUID()
     const inputsOnly = options?.inputsOnly === true
     const session: BotSession = {
+      budgetRoot,
       attachments: options?.attachments,
       id, ownerId: options?.projectBot && projectId ? projectTaskOwner(projectId, cwd, ownerId ?? id) : ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
@@ -597,7 +602,7 @@ export class BotControlService {
     return { AIO_BOT_API_URL: this.baseUrl!, AIO_BOT_CAPABILITY: token }
   }
 
-  restoreNamedTaskEnvironment(parent: { ownerId: string; cwd: string; projectId?: string; task: string }): {
+  restoreNamedTaskEnvironment(parent: { ownerId: string; cwd: string; projectId?: string; task: string; budgetRoot?: RootTicket }): {
     environment: Record<string, string>
     release(): void
   } {
@@ -615,7 +620,7 @@ export class BotControlService {
   }
 
   private delegatedNamedTaskEnvironment(
-    parent: Pick<BotSession, 'ownerId' | 'cwd' | 'projectId' | 'onDispatchSummary' | 'pairing'>,
+    parent: Pick<BotSession, 'ownerId' | 'cwd' | 'projectId' | 'onDispatchSummary' | 'pairing' | 'budgetRoot'>,
     task: string,
   ): {
     environment: Record<string, string>
@@ -631,6 +636,7 @@ export class BotControlService {
       id: randomUUID(), ownerId, token, cwd: parent.cwd, projectId: parent.projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       pairing: parent.pairing, onDispatchSummary: parent.onDispatchSummary,
+      budgetRoot: parent.budgetRoot,
     }
     const authorization: BotAuthorization = {
       session, delegatedNamedTasks: true, projectDelegate: parent.ownerId.startsWith('project:'),
@@ -1023,6 +1029,7 @@ export class BotControlService {
             }
             session.closed.signal.throwIfAborted()
             started.push(await namedTasks.start(session.ownerId, target?.cwd ?? session.cwd, target?.projectId ?? session.projectId, {
+              budgetRoot: session.budgetRoot,
               task, agent, model, prompt: input, replaces, environment: {},
               ...(project && replaces ? { replacesGeneration: known.get(replaces)?.generation } : {}), ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
               dispatchId: id, dispatchHash: fingerprint, selectionHash,
@@ -1349,6 +1356,7 @@ export class BotControlService {
           }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
+            budgetRoot: session.budgetRoot,
             task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), replaces, environment: {},
             ...(requestId ? { dispatchId: requestId, dispatchHash: fingerprint } : {}),
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
@@ -1370,6 +1378,7 @@ export class BotControlService {
           const start = (workspace?: { cwd: string; projectId: string }) => {
             const delegated = this.delegatedNamedTaskEnvironment({ ...session, ...workspace }, task)
             return namedTasks.continue(session.ownerId, task, prompt, {
+              budgetRoot: session.budgetRoot,
               requestId,
               beforeStart: agentPath && session.projectId && this.queueOptions?.projectAdmission
                 ? () => this.queueOptions!.projectAdmission!({ projectId: session.projectId!, cwd: session.cwd }, [task], session.closed.signal)

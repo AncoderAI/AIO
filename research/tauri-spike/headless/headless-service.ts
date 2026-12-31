@@ -1,3 +1,4 @@
+import type { RootBudget } from './root-budget'
 import { freshRoot, type RootAdmission, type RootTicket } from './root-admission'
 import { predictCodexInput } from '../cli-plugins/codex/prediction'
 import { type ClaudePredictionContext, predictClaudeInput } from '../cli-plugins/claude/prediction'
@@ -43,6 +44,7 @@ export interface OmpStartReceipt {
 
 export interface HeadlessServiceDependencies {
   admission?: RootAdmission
+  budget?: RootBudget
   maxActiveJobs?: number | (() => number)
   capacityController?: AdaptiveCapacityController
   authorize(projectId: string, cwd: string): Promise<string>
@@ -74,6 +76,7 @@ export interface HeadlessServiceDependencies {
     dispatchSummary: (summary: BotDispatchSummary) => void,
     withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>,
     turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume' | 'images' | 'projectFiles'>,
+    budgetRoot?: RootTicket,
   ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void }>
   /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
   prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
@@ -94,6 +97,7 @@ export interface HeadlessServiceDependencies {
 interface ActiveJob {
   output: LiveText
   root: RootTicket
+  expiry?: ReturnType<typeof setTimeout>
   cancelRequested?: boolean
   ompMessageStart?: number
   ompMessageAbsoluteStart?: number
@@ -205,6 +209,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
   }
   return {
     pluginId: id,
+    budget: value.budget as HeadlessStartOptions['budget'],
     predictionId: validPredictionId(value.predictionId) ? value.predictionId : undefined,
     projectId: requireId(value.projectId, 'project id'),
     cwd: requireString(value.cwd, 'project directory', { min: 1, max: 4096 }),
@@ -334,6 +339,12 @@ export class HeadlessService {
     if (root.scope !== options.projectId) throw new Error('Root scope mismatch')
     if (ticket && !this.dependencies.admission) throw new Error('Root admission unavailable')
     this.dependencies.admission?.check(root)
+    if (options.budget !== undefined && !this.dependencies.budget) throw new Error('Root budget unavailable')
+    const deadline = this.dependencies.budget?.admitCli(root, options.budget)
+    if (deadline !== undefined) {
+      const timeout = AbortSignal.timeout(Math.min(2147483647, Math.max(0, deadline - Date.now())))
+      signal = signal ? AbortSignal.any([signal, timeout]) : timeout
+    }
     if (options.role === 'bot' && !options.resume) options.model ??= defaultBotModel(options.pluginId)
     const projectBotId = options.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? options.botConversationId : undefined
     if (options.botConversationId && options.role !== 'bot') throw new TypeError('Bot conversation id requires the Bot role')
@@ -436,6 +447,7 @@ export class HeadlessService {
         dispatchSummary,
         (task, signal) => job ? this.withYieldedCapacity(job.id, task, signal) : task(),
         { prompt: options.prompt, pluginId: options.pluginId, resume: options.resume, images: options.images, projectFiles: options.projectFiles },
+        ...(this.dependencies.budget?.deadline(root) !== undefined ? [root] : []),
       )
         ?? (() => { throw new Error('Headless Bot control is unavailable') })()
     } else if (prepareFollowUp) {
@@ -499,6 +511,19 @@ export class HeadlessService {
       throwIfAborted(signal)
       this.dependencies.admission?.check(root)
     }
+    const budget = this.dependencies.budget
+    const deadline = budget?.deadline(root)
+    const dispatchCli = () => {
+      checkRoot()
+      if (!budget || deadline === undefined) return
+      const request = {
+        id: job.id, kind: 'model' as const, controlled: false, input: null, output: null,
+        payload: JSON.stringify({ ...options, cwd, prompt }),
+      }
+      budget.reserve(root, request)
+      const permit = budget.claim(root, request)
+      job.budgetWarning = permit.warning ?? undefined
+    }
     this.active.set(job.id, starting)
     const abort = () => {
       starting.cancelRequested = true
@@ -527,7 +552,7 @@ export class HeadlessService {
           bind()
           this.publish(job)
         }
-        checkRoot()
+        dispatchCli()
         const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, inbox?.environment, attach, ...(this.dependencies.admission ? [checkRoot] : []))
         void receipt.done.catch(() => undefined)
         if (!starting.ompRuntimeId) attach(receipt.runtime)
@@ -554,6 +579,7 @@ export class HeadlessService {
           if (job.status === 'idle' && job.resume) inbox?.commitMemory?.(job.resume)
           if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
           const active = this.active.get(job.id)
+          clearTimeout(this.active.get(job.id)?.expiry)
           this.active.delete(job.id)
           active?.capacityLease.release()
           this.ompJobs.delete(receipt.runtime.runtimeId)
@@ -583,7 +609,7 @@ export class HeadlessService {
           }
           if (predictionId) job.prediction = parsePrediction(text, predictionId)
         }
-        checkRoot()
+        dispatchCli()
         const session = await this.dependencies.startCoding(
           options.pluginId, cwd, prompt, options.images, options.model, options.resume,
           Object.assign(attach, options.role === 'bot' ? { headlessJobId: job.id } : {},
@@ -596,6 +622,12 @@ export class HeadlessService {
         )
         if (!admitted) attach(session)
         await botBinding
+      }
+      if (deadline !== undefined && this.active.has(job.id)) {
+        starting.expiry = setTimeout(() => {
+          if (this.active.get(job.id) === starting) void this.cancel(job.id).catch(error => this.diagnostic(errorMessage(error)))
+        }, Math.max(0, deadline - Date.now()))
+        starting.expiry.unref()
       }
       return snapshot(job)
     } catch (error) {
@@ -735,6 +767,7 @@ export class HeadlessService {
     if (job.status !== 'running') {
       if (active?.cancelRequested && this.dependencies.admission) job.status = 'cancelled'
       if (job.status === 'idle') active?.commitMemory?.(session.id)
+      clearTimeout(this.active.get(job.id)?.expiry)
       this.active.delete(job.id)
       active?.capacityLease.release()
       this.codingJobs.delete(session.id)
@@ -842,6 +875,7 @@ export class HeadlessService {
     const active = this.active.get(job.id)
     job.status = 'failed'
     job.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
+    clearTimeout(this.active.get(job.id)?.expiry)
     this.active.delete(job.id)
     active?.capacityLease.release()
     if (active?.ompRuntimeId) this.ompJobs.delete(active.ompRuntimeId)

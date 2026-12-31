@@ -208,3 +208,29 @@ test('disk recovery retains pending costs, single-use claims and the original de
   now = 60100
   assert.throws(() => budget.claim(root, request('queued')), /deadline/)
 })
+
+test('host restart fences unconfirmed sends until a verified receipt arrives', t => {
+  const { root, budget, connect } = fixture(t)
+  const sent = request('started')
+  const queued = request('queued')
+  const digest = budget.reserve(root, sent)
+  budget.claim(root, sent)
+  budget.reserve(root, queued)
+  const next = connect().budget
+  next.recoverUnsettled()
+  assert.throws(() => next.claim(root, queued), /usage/)
+  assert.throws(() => next.reserve(root, request('extra')), /usage/)
+  assert.equal(next.settle(root, sent.id, digest, 2400), true)
+  assert.equal(next.claim(root, queued).id, queued.id)
+})
+
+test('a measured overrun on an opaque call blocks already queued dispatches', t => {
+  const { root, budget } = fixture(t, { ...limits, mode: 'observe' })
+  const sent = { ...request('opaque'), controlled: false, input: null, output: null }
+  const queued = request('queued', 0, 0)
+  const digest = budget.reserve(root, sent)
+  budget.claim(root, sent)
+  budget.reserve(root, queued)
+  budget.settle(root, sent.id, digest, 12000)
+  assert.throws(() => budget.claim(root, queued), /usage/)
+})
