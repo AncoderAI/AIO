@@ -135,7 +135,7 @@ export class PluginService {
     return readSkillDocumentFromDisk(this.authorizeReveal(pathValue))
   }
 
-  async install(sourceValue: unknown): Promise<ProcessOutcome> {
+  async install(sourceValue: unknown, beforeSpawn?: () => Promise<void>): Promise<ProcessOutcome> {
     const agentPath = resolveExecutable(this.agentPath)
     if (!agentPath) return { ok: false, reason: 'blocked', output: `${HARNESSES[this.harness].agentName} executable was not found` }
     const source = validatePackageSource(sourceValue, { allowOmpMarketplaceTarget: true })
@@ -144,7 +144,7 @@ export class PluginService {
     const install = async (): Promise<ProcessOutcome> => {
       const release = await acquireSettingsLock(settingsPath)
       try {
-        return await executeOmpPluginInstall(agentPath, source)
+        return await executeOmpPluginInstall(agentPath, source, beforeSpawn)
       } finally {
         await release()
       }
@@ -226,7 +226,7 @@ export class PluginService {
     return await mutation
   }
 
-  async mutateCapability(inputValue: unknown): Promise<ProcessOutcome> {
+  async mutateCapability(inputValue: unknown, beforeSpawn?: () => Promise<void>): Promise<ProcessOutcome> {
     const input = validateCapabilityMutation(inputValue)
     const safeProjectPath = input.scope === 'project'
       ? await this.authorizeProject(requireString(input.projectPath, 'projectPath', { min: 1, max: 4096 }))
@@ -249,7 +249,7 @@ export class PluginService {
 
         const agentPath = resolveExecutable(this.agentPath)
         if (!agentPath) return { ok: false, reason: 'blocked', output: `${agentName} executable was not found` }
-        return await executeOmpPluginAction(agentPath, input.action === 'remove' ? 'uninstall' : input.action, input.source!, input.scope === 'project')
+        return await executeOmpPluginAction(agentPath, input.action === 'remove' ? 'uninstall' : input.action, input.source!, input.scope === 'project', beforeSpawn, beforeSpawn ? safeProjectPath : undefined)
       } finally {
         await releaseSettings()
       }

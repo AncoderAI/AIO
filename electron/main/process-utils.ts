@@ -482,6 +482,7 @@ export function resolveExecutable(source: ExecutableSource): string | null {
 
 export function runProcess(file: string, args: readonly string[], options: {
   cwd?: string
+  beforeSpawn?: () => Promise<void>
   timeoutMs?: number
   maxBytes?: number
   env?: NodeJS.ProcessEnv
@@ -496,7 +497,7 @@ export function runProcess(file: string, args: readonly string[], options: {
     return Promise.reject(new TypeError(`process input must not exceed ${PROCESS_INPUT_LIMIT} bytes`))
   }
 
-  return processAdmission.run(() => new Promise((resolve, reject) => {
+  const launch = () => new Promise<ProcessResult>((resolve, reject) => {
     const invocation = prepareExecutableSpawn(file, args, options.env ?? safeChildEnvironment())
     const child = spawn(invocation.file, invocation.args, {
       cwd: options.cwd,
@@ -588,5 +589,7 @@ export function runProcess(file: string, args: readonly string[], options: {
       })
     })
     if (options.input !== undefined) child.stdin?.end(options.input)
-  }))
+  })
+  const gate = options.beforeSpawn
+  return processAdmission.run(gate ? () => gate().then(launch) : launch)
 }

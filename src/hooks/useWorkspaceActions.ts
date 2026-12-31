@@ -472,6 +472,15 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error) }
   }
 
+  const pluginOperation: NonNullable<PrimeWorkApi['plugins']['operation']> = async (request) => {
+    const { bridge, activeProject } = getDeps()
+    if (!bridge?.plugins.operation || request.projectPath !== activeProject?.primaryFolder) throw new Error('Plugin context changed')
+    if (request.type === 'start' && request.action !== 'install' && request.scope === 'project' && activeProject) {
+      const project = await grantProject(activeProject)
+      return bridge.plugins.operation({ ...request, projectPath: project.primaryFolder })
+    }
+    return bridge.plugins.operation(request)
+  }
   const installSkill = async (source: string) => {
     const { bridge, reportError, settingsState, t } = getDeps()
     if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.packageInstallDesktopOnly') }
@@ -551,7 +560,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
   return {
     grantProject, persistPanel, toggleSidebar, toggleInspector, toggleTerminal,
     selectProject, selectSession, newSession, navigate, renameSession, setSessionArchived,
-    addProject, removeProject, sendPrompt, stopRuntime, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
+    addProject, removeProject, sendPrompt, stopRuntime, pluginOperation, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
     openBrowser, openChanges,
   }
 }

@@ -1,6 +1,7 @@
 import { AlertTriangle, ArrowLeft, BookOpen, Check, ChevronRight, FileCode2, FileText, GitFork, Globe2, Package, Palette, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Trash2, WandSparkles, X } from 'lucide-react'
 import { type ReactNode, useMemo, useState } from 'react'
-import type { CapabilityMutationInput, ExtensionInstallInput, HarnessId, McpConnectionInput, McpStateInput, PluginWarning, SkillRecord } from '@/types/api'
+import { usePackageOperations } from '@/hooks/usePackageOperations'
+import type { PrimeWorkApi, CapabilityMutationInput, ExtensionInstallInput, HarnessId, McpConnectionInput, McpStateInput, PluginWarning, SkillRecord } from '@/types/api'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { NETWORK_MCP_UNAVAILABLE_DETAIL } from '@/lib/mcp-policy'
 import { EmptyState, Modal } from '@/components/ui'
@@ -36,6 +37,7 @@ function SkillIcon({ skill }: { skill: SkillRecord }) {
 }
 
 interface PluginsPageProps {
+  operation?: PrimeWorkApi['plugins']['operation']
   cliSettings?: ReactNode
   harness: HarnessId
   skills: SkillRecord[]
@@ -55,8 +57,9 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
   const { t } = useI18n()
+  const packages = usePackageOperations(operation, activeProjectPath, onRefresh)
   const onMutateCapability = onMutateCapabilityProp ?? (async () => ({ ok: false, output: t('page.plugins.capabilityUnavailable') }))
   const [tab, setTab] = useState<DirectoryTab>('plugins')
   const [query, setQuery] = useState('')
@@ -102,7 +105,7 @@ export function PluginsPage({ cliSettings, harness, skills, warnings, loading, a
     setResult('')
     try {
       const response = addKind === 'bundle'
-        ? await onInstall(source.trim())
+        ? await (operation ? packages.start(source.trim()) : onInstall(source.trim()))
         : addKind === 'extension'
           ? await onInstallExtension({ source: source.trim(), scope: mcpScope, projectPath: mcpScope === 'project' ? activeProjectPath : undefined })
           : await onConnectMcp({ name: mcpName.trim(), scope: mcpScope, projectPath: mcpScope === 'project' ? activeProjectPath : undefined, type: 'stdio', command: mcpCommand.trim(), args: mcpArgs.split('\n').map((arg) => arg.trim()).filter(Boolean) })
@@ -112,7 +115,8 @@ export function PluginsPage({ cliSettings, harness, skills, warnings, loading, a
         setMcpName('')
         setMcpCommand('')
         setMcpArgs('')
-        if (addKind === 'mcp' || addKind === 'bundle') await onRefresh()
+        if (addKind === 'bundle' && operation) setAddOpen(false)
+        else if (addKind === 'mcp' || addKind === 'bundle') await onRefresh()
       }
     } finally {
       setAdding(false)
@@ -163,7 +167,8 @@ export function PluginsPage({ cliSettings, harness, skills, warnings, loading, a
     setCapabilityUpdating(skill.id)
     setCapabilityAlert('')
     try {
-      const response = await onMutateCapability({
+      const submit = operation && skill.kind === 'package' ? packages.start : onMutateCapability
+      const response = await submit({
         kind: skill.kind === 'mcp' ? 'mcp' : 'package',
         action,
         name: skill.name,
@@ -214,7 +219,7 @@ export function PluginsPage({ cliSettings, harness, skills, warnings, loading, a
         <header className="plugin-header">
           <div><span className="eyebrow">{t('page.plugins.eyebrow', { name: HARNESS_SHORT_NAMES[harness] })}</span><h1>{t('page.plugins.title', { name: HARNESS_SHORT_NAMES[harness] })}</h1><p>{t('page.plugins.subtitle')}</p></div>
           <div>
-            <button type="button" className="button" onClick={() => void onRefresh()}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.plugins.refresh')}</button>
+            <button type="button" className="button" onClick={() => { packages.reload(); void onRefresh() }}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.plugins.refresh')}</button>
             <button type="button" className="button" onClick={() => setFilter('installed')}><Settings2 size={13}/> {t('page.plugins.manage')}</button>
             <button type="button" className="button button--primary" onClick={openAdd}><Plus size={14}/> {t('common.add')}</button>
           </div>
@@ -229,6 +234,7 @@ export function PluginsPage({ cliSettings, harness, skills, warnings, loading, a
             <option value="all">{t('page.plugins.filter.all')}</option><option value="installed">{t('page.plugins.filter.installed')}</option><option value="bundled">{t('page.plugins.filter.bundled')}</option><option value="user">{t('page.plugins.filter.personal')}</option><option value="project">{t('page.plugins.filter.project')}</option><option value="system">{t('page.plugins.filter.system')}</option>
           </select>
         </div>
+        {packages.panel}
         {warnings.map((warning) => (
           <p key={`${warning.scope}:${warning.path}`} className="page-inline-error" role="alert">
             <AlertTriangle size={13} /> {warning.scope === 'project' ? t('page.plugins.filter.project') : t('page.plugins.filter.personal')} {warning.message} ({warning.path})

@@ -393,6 +393,22 @@ export interface McpStateInput {
   enabled: boolean
 }
 
+export type PluginOperationRequest = { projectPath?: string } & (
+  | { type: 'start'; requestKey: string; source: string; action: 'install' }
+  | { type: 'start'; requestKey: string; source: string; action: CapabilityMutationInput['action']; scope: 'user' | 'project'; name: string }
+  | { type: 'list' }
+  | { type: 'get' | 'cancel'; operationId: string }
+  | { type: 'reconcile'; operationId: string; confirmedStopped: true }
+)
+
+export interface PluginReceipt {
+  operationId: string
+  action: 'install' | CapabilityMutationInput['action']
+  status: 'queued' | 'running' | 'cancelRequested' | 'cancelled' | 'succeeded' | 'failed' | 'unknown' | 'reviewed'
+  reason: string | null
+  target: string
+}
+
 export interface CapabilityMutationInput {
   kind: 'package' | 'mcp'
   action: 'enable' | 'disable' | 'remove'
@@ -1549,6 +1565,7 @@ export interface PrimeWorkApi {
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
+    operation?(input: PluginOperationRequest): Promise<PluginReceipt[]>
     importSkills?(input: { files: Array<{ path: string; data: string }> }): Promise<{ installed: string[]; skipped: string[] }>
     setSkillEnabled?(path: string, enabled: boolean, scope?: string): Promise<string>
     list(projectPath?: string, harness?: HarnessId): Promise<PluginCatalog>

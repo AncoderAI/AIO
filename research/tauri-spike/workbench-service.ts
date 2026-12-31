@@ -40,6 +40,8 @@ import { SessionService } from '../../electron/main/sessions'
 import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
+import { PluginOperations } from './integrations/omp/plugin-operations'
+import { userInfo as desktopUser } from 'node:os'
 import { PluginService } from '../../electron/main/plugins'
 import { importSkills } from './skills/skill-import'
 import { aioSkillRoot, discoverAioPlugins, setAioSkillEnabled } from './skills/skill-library'
@@ -131,6 +133,7 @@ interface ServiceContext {
   acp?: AcpService
   remote?: { projectId: string; service: RemoteService }
   plugins: PluginService
+  pluginOperations?: PluginOperations
   store: JsonStateStore
   discovery: HarnessDiscoveryService
   initialDiscovery: Promise<void>
@@ -1936,6 +1939,14 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:import-skills': return importSkills(first, aioSkillRoot())
     case 'plugins:set-skill-enabled': return setAioSkillEnabled(context.plugins, first, second, third)
     case 'plugins:refresh': return context.plugins.refresh()
+    case 'plugins:operation': {
+      if (context.shuttingDown) throw new Error('Workbench is shutting down')
+      context.pluginOperations ??= new PluginOperations(
+        resolve(context.appDataPath, 'plugin-operations.sqlite3'), JSON.stringify([process.env.USERDOMAIN, desktopUser().username, desktopUser().uid]),
+        (path) => authorizedCwd(context, path),
+      )
+      return context.pluginOperations.handle(context.plugins, first)
+    }
     case 'plugins:install': return context.plugins.install(first)
     case 'plugins:install-extension': return context.plugins.installExtension(first)
     case 'plugins:connect-mcp': return context.plugins.connectMcp(first)
@@ -3217,7 +3228,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'headless:list-sessions', 'headless:read-session', 'headless:list-bot-results', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
-  const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
+  const panelReads = new Set(['plugins:operation', 'subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
     'headless:set-prediction-enabled',

@@ -58,15 +58,15 @@ export function validatePackageSource(value: unknown, options: { allowOmpMarketp
   throw new TypeError('Package source must be npm:, git:, a protocol URL, or an existing absolute path')
 }
 
-export async function executeOmpPluginInstall(ompPath: string, source: string): Promise<ProcessOutcome> {
+export async function executeOmpPluginInstall(ompPath: string, source: string, beforeSpawn?: () => Promise<void>): Promise<ProcessOutcome> {
   const target = source.startsWith('npm:') || source.startsWith('git:') ? source.slice(4) : source
-  const result = await runProcess(ompPath, ['plugin', 'install', target, '--json'], { timeoutMs: 10 * 60_000, maxBytes: 8 * 1024 * 1024 })
+  const result = await runProcess(ompPath, ['plugin', 'install', target, '--json'], { ...(beforeSpawn && { beforeSpawn }), timeoutMs: 10 * 60_000, maxBytes: 8 * 1024 * 1024 })
   return processOutcome(result, stripAnsi(`${result.stdout}${result.stderr}`).trim())
 }
 
-export async function executeOmpPluginAction(ompPath: string, action: 'enable' | 'disable' | 'uninstall', source: string, project = false): Promise<ProcessOutcome> {
+export async function executeOmpPluginAction(ompPath: string, action: 'enable' | 'disable' | 'uninstall', source: string, project = false, beforeSpawn?: () => Promise<void>, cwd?: string): Promise<ProcessOutcome> {
   const target = source.startsWith('npm:') || source.startsWith('git:') ? source.slice(4) : source
   const args = ['plugin', action, target, '--json', ...(project ? ['--scope', 'project'] : [])]
-  const result = await runProcess(ompPath, args, { timeoutMs: 10 * 60_000, maxBytes: 8 * 1024 * 1024 })
+  const result = await runProcess(ompPath, args, { ...(beforeSpawn && { beforeSpawn, cwd }), timeoutMs: 10 * 60_000, maxBytes: 8 * 1024 * 1024 })
   return processOutcome(result, stripAnsi(`${result.stdout}${result.stderr}`).trim())
 }

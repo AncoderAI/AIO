@@ -1,10 +1,15 @@
-import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PluginOperations } from '../../research/tauri-spike/integrations/omp/plugin-operations'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PluginService } from '../../electron/main/plugins'
 import { acquireSettingsLock } from '../../electron/main/plugins/mcp'
 import { runProcess } from '../../electron/main/process-utils'
 
-vi.mock('../../electron/main/plugins/mcp', () => ({
+vi.mock('../../electron/main/plugins/mcp', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../electron/main/plugins/mcp')>()),
+  prepareProjectSettingsPath: async (path: string) => ({ path: join(path, 'settings.json') }),
   acquireSettingsLock: vi.fn(),
 }))
 vi.mock('../../electron/main/process-utils', async (importOriginal) => ({
@@ -12,18 +17,21 @@ vi.mock('../../electron/main/process-utils', async (importOriginal) => ({
   runProcess: vi.fn(),
 }))
 
+const spawned = vi.fn()
 const source = 'npm:aio-baseline'
 const bridgeMs = 90_000
 const processMs = 600_000
 const release = vi.fn(async () => {})
 
 function simulateInstall(durationMs: number) {
-  vi.mocked(runProcess).mockImplementationOnce((_file, _args, options) => {
+  vi.mocked(runProcess).mockImplementationOnce(async (_file, _args, options) => {
+    await options?.beforeSpawn?.()
+    spawned()
     const limit = options?.timeoutMs
     if (limit !== processMs) throw new Error('Unexpected OMP install timeout')
     const timedOut = durationMs > limit
     const stdout = timedOut ? '' : 'installed'
-    return new Promise((resolve) => {
+    return new Promise<Awaited<ReturnType<typeof runProcess>>>((resolve) => {
       setTimeout(
         () =>
           resolve({
@@ -70,9 +78,8 @@ describe('P0 OMP plugin installation through plugins:install', () => {
     )
   })
 
-  // P1: replace the lost reply and duplicate execution with a queryable receipt
-  // and one effect per scoped request key. The legacy API takes only a source.
-  it('P0 gap: a 91s success outlives the bridge and an identical retry runs again', async () => {
+  // Legacy callers have no request key. Keep their ProcessOutcome contract.
+  it('legacy: a 91s success outlives the bridge and an identical retry runs again', async () => {
     const service = new PluginService('fake-omp', async (path) => path)
     simulateInstall(91_000)
     simulateInstall(10)
@@ -104,7 +111,7 @@ describe('P0 OMP plugin installation through plugins:install', () => {
     expect(release).toHaveBeenCalledTimes(2)
   })
 
-  it('P0 gap: a process timeout releases the lock and permits replay without reconciliation', async () => {
+  it('legacy: a process timeout releases the lock and permits replay without reconciliation', async () => {
     const service = new PluginService('fake-omp', async (path) => path)
     simulateInstall(processMs + 1)
     const first = service.install(source)
@@ -122,5 +129,118 @@ describe('P0 OMP plugin installation through plugins:install', () => {
     expect(await retry).toEqual({ ok: true, output: 'installed' })
     expect(runProcess).toHaveBeenCalledTimes(2)
     expect(release).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('P1b durable package operations', () => {
+  let directory: string
+  let service: PluginService
+  let ledger: PluginOperations
+  const authorize = vi.fn(async (path: string) => path)
+  const request = { type: 'start', requestKey: 'request-1', source, action: 'install', projectPath: 'A' }
+  const open = (principal = 'desktop') => new PluginOperations(join(directory, 'ops.db'), principal, authorize)
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    directory = mkdtempSync(join(tmpdir(), 'aio-ops-'))
+    authorize.mockImplementation(async (path) => path)
+    service = new PluginService('fake-omp', authorize, { agentDir: directory })
+    ledger = open()
+    vi.mocked(acquireSettingsLock).mockResolvedValue(release)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.resetAllMocks()
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('survives a lost reply, scopes reads and accepts late success after a cancel request', async () => {
+    simulateInstall(91_000)
+    const [first, retry] = await Promise.all([ledger.handle(service, request), ledger.handle(service, request)])
+    const [{ operationId }] = first
+    const get = { type: 'get', operationId, projectPath: 'A' }
+    expect(retry[0].operationId).toBe(operationId)
+    await vi.advanceTimersByTimeAsync(bridgeMs)
+    expect(await ledger.handle(service, get)).toMatchObject([{ status: 'running' }])
+    await expect(ledger.handle(service, { ...request, source: 'npm:other' })).rejects.toThrow(/conflict/)
+    await expect(ledger.handle(service, { ...get, projectPath: 'B' })).rejects.toThrow(/not found/)
+    await expect(open('other').handle(service, get)).rejects.toThrow(/not found/)
+    expect(await ledger.handle(service, { ...get, type: 'cancel' })).toMatchObject([{ status: 'cancelRequested' }])
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await open().handle(service, request)).toMatchObject([{ operationId, status: 'succeeded' }])
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    authorize.mockRejectedValueOnce(new Error('revoked'))
+    await expect(ledger.handle(service, get)).rejects.toThrow('revoked')
+  })
+
+  it('blocks fresh keys after timeout and never replays after restart', async () => {
+    simulateInstall(processMs + 1)
+    const [{ operationId }] = await ledger.handle(service, request)
+    await vi.advanceTimersByTimeAsync(processMs)
+    expect(await open().handle(service, request)).toMatchObject([{ operationId, status: 'unknown', reason: 'timeout' }])
+    await expect(open().handle(service, { ...request, requestKey: 'fresh' })).rejects.toThrow(/pending/)
+    expect(runProcess).toHaveBeenCalledTimes(1)
+  })
+
+  it('requires explicit scoped reconciliation and never redispatches the old key', async () => {
+    simulateInstall(processMs + 1)
+    const [{ operationId }] = await ledger.handle(service, request)
+    const check = { type: 'reconcile', operationId, projectPath: 'A', confirmedStopped: true }
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(ledger.handle(service, check)).rejects.toThrow(/unknown/)
+    await vi.advanceTimersByTimeAsync(processMs)
+    await expect(ledger.handle(service, { ...check, projectPath: 'B' })).rejects.toThrow(/not found/)
+    await expect(ledger.handle(service, { ...check, confirmedStopped: false })).rejects.toThrow(/confirmation/)
+    await expect(ledger.handle(service, check)).resolves.toMatchObject([{ status: 'reviewed' }])
+    expect(await open().handle(service, request)).toMatchObject([{ operationId, status: 'reviewed' }])
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    simulateInstall(1)
+    const [next] = await ledger.handle(service, { ...request, requestKey: 'after-review' })
+    expect(next.operationId).not.toBe(operationId)
+    await vi.advanceTimersByTimeAsync(2)
+    expect(runProcess).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers interrupted work without dispatch and cancels a queued mutation', async () => {
+    simulateInstall(91_000)
+    await ledger.handle(service, request)
+    await vi.advanceTimersByTimeAsync(1)
+    simulateInstall(10)
+    const mutation = { ...request, source: 'npm:second', action: 'disable', scope: 'user', name: 'second' }
+    const [{ operationId }] = await ledger.handle(service, mutation)
+    expect(await ledger.handle(service, { type: 'cancel', projectPath: 'A', operationId }))
+      .toMatchObject([{ status: 'cancelled' }])
+    expect(await open().handle(service, request)).toMatchObject([{ status: 'unknown', reason: 'restart' }])
+    await vi.advanceTimersByTimeAsync(91_000)
+    expect(spawned).toHaveBeenCalledTimes(1)
+    expect(await ledger.handle(service, request)).toMatchObject([{ status: 'succeeded' }])
+    expect(await ledger.handle(service, mutation)).toMatchObject([{ status: 'cancelled' }])
+  })
+
+  it('isolates identical keys by principal and project and rejects unauthorized cancellation', async () => {
+    simulateInstall(10)
+    simulateInstall(10)
+    simulateInstall(10)
+    const [{ operationId }] = await ledger.handle(service, request)
+    await vi.advanceTimersByTimeAsync(10)
+    const other = open('other')
+    await expect(other.handle(service, { type: 'cancel', projectPath: 'A', operationId })).rejects.toThrow(/not found/)
+    const [second] = await other.handle(service, request)
+    await vi.advanceTimersByTimeAsync(10)
+    const [third] = await ledger.handle(service, { ...request, projectPath: 'B' })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(new Set([operationId, second.operationId, third.operationId]).size).toBe(3)
+    expect(spawned).toHaveBeenCalledTimes(3)
+  })
+
+  it('uses canonical project scope and the existing package mutation path', async () => {
+    simulateInstall(10)
+    const mutation = { ...request, action: 'remove', scope: 'project', name: 'example', projectPath: directory }
+    await ledger.handle(service, mutation)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(runProcess).toHaveBeenCalledWith('fake-omp', ['plugin', 'uninstall', 'aio-baseline', '--json', '--scope', 'project'],
+      expect.objectContaining({ cwd: directory }))
+    expect(await ledger.handle(service, { type: 'list', projectPath: directory })).toMatchObject([{ status: 'succeeded' }])
   })
 })
