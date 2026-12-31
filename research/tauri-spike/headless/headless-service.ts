@@ -1,3 +1,4 @@
+import { freshRoot, type RootAdmission, type RootTicket } from './root-admission'
 import { predictCodexInput } from '../cli-plugins/codex/prediction'
 import { type ClaudePredictionContext, predictClaudeInput } from '../cli-plugins/claude/prediction'
 import { parsePrediction, predictionPrompt, validPredictionId, visibleAnswer } from '../../../src/lib/prediction-protocol'
@@ -41,6 +42,7 @@ export interface OmpStartReceipt {
 }
 
 export interface HeadlessServiceDependencies {
+  admission?: RootAdmission
   maxActiveJobs?: number | (() => number)
   capacityController?: AdaptiveCapacityController
   authorize(projectId: string, cwd: string): Promise<string>
@@ -52,7 +54,7 @@ export interface HeadlessServiceDependencies {
     images: readonly PromptImage[] | undefined,
     model: string | undefined,
     resume: string | undefined,
-    onAdmitted: ((session: CodingSession) => void) & { headlessJobId?: string },
+    onAdmitted: ((session: CodingSession) => void) & { headlessJobId?: string; checkRoot?: () => void; stopRoot?: () => void },
     environment?: NodeJS.ProcessEnv,
     executable?: string,
     codexReasoningEffort?: string,
@@ -61,7 +63,7 @@ export interface HeadlessServiceDependencies {
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
   steerCoding?(id: string, prompt: string): Promise<boolean>
-  startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
+  startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void, check?: () => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
   steerOmp?(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean>
   prepareBot?(
@@ -91,6 +93,7 @@ export interface HeadlessServiceDependencies {
 
 interface ActiveJob {
   output: LiveText
+  root: RootTicket
   cancelRequested?: boolean
   ompMessageStart?: number
   ompMessageAbsoluteStart?: number
@@ -233,6 +236,7 @@ export class HeadlessService {
   private readonly jobs = new Map<string, HeadlessJob>()
   private readonly active = new Map<string, ActiveJob>()
   private readonly codingJobs = new Map<string, string>()
+  private readonly pendingRoots = new Set<RootTicket>()
   private readonly pendingSnapshots = new Map<string, NodeJS.Timeout>()
   private readonly ompJobs = new Map<string, string>()
   private readonly activeResumes = new Map<string, string>()
@@ -258,10 +262,22 @@ export class HeadlessService {
     return job ? { id: job.id, projectId: job.projectId, pluginId: job.pluginId, status: job.status } : undefined
   }
 
+  // Cover worktree restoration and the gap between a failed resume and its fallback.
+  trackStart(root: RootTicket): () => void {
+    this.pendingRoots.add(root)
+    return () => { this.pendingRoots.delete(root) }
+  }
+
   async cancelProject(projectId: string): Promise<boolean> {
     const running = [...this.jobs.values()].filter((job) => job.projectId === projectId && job.status === 'running')
+    let pending = false
+    for (const root of this.pendingRoots) {
+      if (root.scope !== projectId || !this.dependencies.admission) continue
+      this.dependencies.admission.stop(root)
+      pending = true
+    }
     const cancelled = await Promise.all(running.map((job) => this.cancel(job.id)))
-    return cancelled.some(Boolean)
+    return pending || cancelled.some(Boolean)
   }
 
   /** Running jobs, optionally scoped to one worktree project. */
@@ -305,13 +321,19 @@ export class HeadlessService {
 
   withYieldedCapacity<T>(jobValue: unknown, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const id = requireId(jobValue, 'headless job id')
-    const lease = this.active.get(id)?.capacityLease
+    const active = this.active.get(id)
+    const lease = active?.capacityLease
+    if (active) this.dependencies.admission?.check(active.root)
     return lease ? lease.runYielded(task, signal) : task()
   }
 
-  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal, recoveryWarning?: string): Promise<HeadlessJob> {
+  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal, recoveryWarning?: string, ticket?: RootTicket): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const options = startOptions(raw)
+    const root = ticket ? { ...ticket } : freshRoot(options.projectId)
+    if (root.scope !== options.projectId) throw new Error('Root scope mismatch')
+    if (ticket && !this.dependencies.admission) throw new Error('Root admission unavailable')
+    this.dependencies.admission?.check(root)
     if (options.role === 'bot' && !options.resume) options.model ??= defaultBotModel(options.pluginId)
     const projectBotId = options.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? options.botConversationId : undefined
     if (options.botConversationId && options.role !== 'bot') throw new TypeError('Bot conversation id requires the Bot role')
@@ -337,6 +359,8 @@ export class HeadlessService {
     }
     if (projectBotId) this.pendingProjectBots.add(projectBotId)
     try {
+      this.dependencies.admission?.check(root)
+      this.pendingRoots.add(root)
       const capacityLease = await this.capacityController.acquire({
         projectId: options.projectId,
         ...(ownerProjectId ? { ownerProjectId } : {}),
@@ -346,12 +370,13 @@ export class HeadlessService {
         if (requestedResumeKey && this.activeResumes.has(requestedResumeKey)) {
           throw new Error('This headless session is already running')
         }
-        return await this.startReserved(options, ownerProjectId, capacityLease, signal, recoveryWarning)
+        return await this.startReserved(options, ownerProjectId, capacityLease, root, signal, recoveryWarning)
       } catch (error) {
         capacityLease.release()
         throw error
       }
     } finally {
+      this.pendingRoots.delete(root)
       if (requestedResumeKey) this.pendingResumes.delete(requestedResumeKey)
       if (projectBotId) this.pendingProjectBots.delete(projectBotId)
     }
@@ -361,10 +386,12 @@ export class HeadlessService {
     options: HeadlessStartOptions,
     ownerProjectId: string | undefined,
     capacityLease: CapacityLease,
+    root: RootTicket,
     signal?: AbortSignal,
     recoveryWarning?: string,
   ): Promise<HeadlessJob> {
     throwIfAborted(signal)
+    this.dependencies.admission?.check(root)
     const [executable, cwd] = await Promise.all([
       this.dependencies.requireReady(options.pluginId),
       this.dependencies.authorize(options.projectId, options.cwd),
@@ -399,6 +426,7 @@ export class HeadlessService {
     // start the next turn.
     let inbox: { id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void } | undefined
     let job!: HeadlessJob
+    this.dependencies.admission?.check(root)
     if (options.role === 'bot') {
       inbox = await this.dependencies.prepareBot?.(
         cwd,
@@ -465,17 +493,23 @@ export class HeadlessService {
       ...(botConversationId ? { botConversationId } : {}),
     }
     this.retain(job)
-    const starting: ActiveJob = { output, capacityLease, botId: inbox?.id, commitMemory: inbox?.commitMemory }
+    const starting: ActiveJob = { root, output, capacityLease, botId: inbox?.id, commitMemory: inbox?.commitMemory }
+    this.pendingRoots.delete(root)
+    const checkRoot = () => {
+      throwIfAborted(signal)
+      this.dependencies.admission?.check(root)
+    }
     this.active.set(job.id, starting)
     const abort = () => {
-      void this.cancel(job.id).catch((error) => this.diagnostic(errorMessage(error)))
+      starting.cancelRequested = true
+      void this.stopProvider(starting).catch((error) => this.diagnostic(errorMessage(error)))
     }
     signal?.addEventListener('abort', abort, { once: true })
     try {
       this.publish(job)
       let botBinding: Promise<void> | undefined
       const bind = () => {
-        if (botConversationId && job.resume) {
+        if (!starting.cancelRequested && botConversationId && job.resume) {
           botBinding = this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
           // Admission can precede the provider receipt. Observe rejection immediately and rethrow at await.
           void botBinding?.catch(() => undefined)
@@ -493,7 +527,8 @@ export class HeadlessService {
           bind()
           this.publish(job)
         }
-        const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, inbox?.environment, attach)
+        checkRoot()
+        const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, inbox?.environment, attach, ...(this.dependencies.admission ? [checkRoot] : []))
         void receipt.done.catch(() => undefined)
         if (!starting.ompRuntimeId) attach(receipt.runtime)
         await botBinding
@@ -509,10 +544,10 @@ export class HeadlessService {
             )
           }
           job.resume = outcome.runtime?.sessionFile ?? job.resume
-          if (botConversationId && job.resume) {
+          if (!starting.cancelRequested && botConversationId && job.resume) {
             await this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
           }
-          job.status = outcome.kind === 'success'
+          job.status = starting.cancelRequested ? 'cancelled' : outcome.kind === 'success'
             ? job.role === 'bot' ? 'idle' : 'completed'
             : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
           if (outcome.kind === 'success' && predictionId) job.prediction = parsePrediction(text, predictionId)
@@ -548,9 +583,15 @@ export class HeadlessService {
           }
           if (predictionId) job.prediction = parsePrediction(text, predictionId)
         }
+        checkRoot()
         const session = await this.dependencies.startCoding(
           options.pluginId, cwd, prompt, options.images, options.model, options.resume,
-          options.role === 'bot' ? Object.assign(attach, { headlessJobId: job.id }) : attach, inbox?.environment,
+          Object.assign(attach, options.role === 'bot' ? { headlessJobId: job.id } : {},
+            this.dependencies.admission ? { checkRoot, stopRoot: () => {
+              this.dependencies.admission?.stop(root)
+              starting.cancelRequested = true
+            } } : {}),
+          inbox?.environment,
           executable, options.codexReasoningEffort, options.role, ...(predictionId || policy ? [onFinalAnswer] : []),
         )
         if (!admitted) attach(session)
@@ -559,7 +600,7 @@ export class HeadlessService {
       return snapshot(job)
     } catch (error) {
       if (this.active.has(job.id)) {
-        await this.cancel(job.id).catch((reason) => this.diagnostic(errorMessage(reason)))
+        await this.stopProvider(starting).catch((reason) => this.diagnostic(errorMessage(reason)))
       }
       await this.fail(job, error)
       throw error
@@ -629,7 +670,9 @@ export class HeadlessService {
     const inputId = requireId(inputValue, 'Bot input id')
     const text = requireString(textValue, 'Bot input', { min: 1, max: 4096, trim: true })
     const job = this.jobs.get(id)
-    const botId = this.active.get(id)?.botId
+    const active = this.active.get(id)
+    const botId = active?.botId
+    if (active) this.dependencies.admission?.check(active.root)
     return job?.status === 'running' && botId
       ? (this.dependencies.offerBotInput?.(botId, inputId, text) ?? false)
       : false
@@ -640,6 +683,12 @@ export class HeadlessService {
     const job = this.jobs.get(id)
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
+    this.dependencies.admission?.stop(active.root)
+    if (this.dependencies.admission) active.cancelRequested = true
+    return this.stopProvider(active)
+  }
+
+  private async stopProvider(active: ActiveJob): Promise<boolean> {
     if (active.codingSessionId) return this.dependencies.cancelCoding(active.codingSessionId)
     if (active.ompRuntimeId) return this.dependencies.cancelOmp(active.ompRuntimeId)
     active.cancelRequested = true
@@ -652,6 +701,7 @@ export class HeadlessService {
     const job = this.jobs.get(id)
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
+    this.dependencies.admission?.check(active.root)
     const images = validatePromptImages(imageInput)
     let accepted: boolean
     if (active.ompRuntimeId && this.dependencies.steerOmp) {
@@ -683,6 +733,7 @@ export class HeadlessService {
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
     else if (session.status === 'cancelled') job.status = 'cancelled'
     if (job.status !== 'running') {
+      if (active?.cancelRequested && this.dependencies.admission) job.status = 'cancelled'
       if (job.status === 'idle') active?.commitMemory?.(session.id)
       this.active.delete(job.id)
       active?.capacityLease.release()
@@ -846,6 +897,8 @@ export class HeadlessService {
       delete job.inputPredictionAvailable
       this.inputContexts.delete(job)
     }
+    const active = this.active.get(job.id)
+    if (active?.cancelRequested && this.dependencies.admission && job.status === 'running') return
     this.dependencies.publish(snapshot(job))
   }
 }

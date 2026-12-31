@@ -83,14 +83,18 @@ export class OmpHeadlessExecution {
 
   constructor(private readonly options: OmpHeadlessOptions) {}
 
-  async start(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt> {
+  async start(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void, check?: () => void): Promise<OmpStartReceipt> {
+    check?.()
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
-    const start = (configOverlayPath?: string) => this.options.agents.startUnattended(
-      { cwd, sessionPath: resume, ...(model ? { model } : {}) },
-      'yolo',
-      { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}), ...(configOverlayPath ? { configOverlayPath } : {}) },
-    )
+    const start = (configOverlayPath?: string) => {
+      check?.()
+      return this.options.agents.startUnattended(
+        { cwd, sessionPath: resume, ...(model ? { model } : {}) },
+        'yolo',
+        { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}), ...(configOverlayPath ? { configOverlayPath } : {}) },
+      )
+    }
     const botConfigOverlayPath = environment ? this.options.botConfigOverlayPath : undefined
     let runtime: RuntimeInfo
     try {
@@ -109,6 +113,7 @@ export class OmpHeadlessExecution {
     }
     const done = (async () => {
       try {
+        check?.()
         const outcome = images?.length
           ? await this.options.agents.runPromptWithOutcome(runtime.runtimeId, { type: 'prompt', message: prompt, images: [...images] })
           : await this.options.agents.runPromptWithOutcome(runtime.runtimeId, prompt)
@@ -123,7 +128,7 @@ export class OmpHeadlessExecution {
     return { runtime, done }
   }
 
-  async operation(cwd: string, resume: string | undefined, input: string, signal?: AbortSignal): Promise<{ text: string; resume: string }> {
+  async operation(cwd: string, resume: string | undefined, input: string, signal?: AbortSignal, check?: () => void): Promise<{ text: string; resume: string }> {
     signal?.throwIfAborted()
     if (!resume || this.options.smoke) throw new Error('/omp requires an existing native OMP session')
     const command = parseOmpOperation(input)
@@ -135,6 +140,7 @@ export class OmpHeadlessExecution {
     if (!existing && (command.type === 'steer_subagent' || command.type === 'cancel_subagent')) {
       throw new Error('Subagent control requires a live OMP session')
     }
+    check?.()
     const runtime = existing ?? await agents.startUnattended(
       { cwd, sessionPath }, 'write', { evictIdle: false, promptOnly: true, noTitle: true },
     )
@@ -142,6 +148,7 @@ export class OmpHeadlessExecution {
     if (!existing) signal?.addEventListener('abort', stop, { once: true })
     try {
       signal?.throwIfAborted()
+      check?.()
       const response = await agents.ompOperation(runtime.runtimeId, sessionPath, input)
       signal?.throwIfAborted()
       if (response.success !== true) throw new Error(typeof response.error === 'string' ? response.error : 'OMP operation failed')

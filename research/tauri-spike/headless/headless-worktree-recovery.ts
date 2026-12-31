@@ -1,3 +1,4 @@
+import type { RootTicket } from './root-admission'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
@@ -8,6 +9,7 @@ import { isRecord } from '../../../electron/main/validation'
 import { validatePromptImages } from '../../../electron/main/agent-rpc/command-schema'
 
 export interface PendingHeadlessWorktreeTurn {
+  root?: RootTicket
   worktreeId: string
   projectId: string
   cwd: string
@@ -33,6 +35,11 @@ function recoveryImages(value: unknown): PromptImage[] | undefined | null {
   catch { return null }
 }
 
+export function recoveryRoot(turn: PendingHeadlessWorktreeTurn): RootTicket {
+  // v1 checkpoints predate root tickets. Resume tokens and updatedAt can change.
+  return turn.root ?? { scope: turn.projectId, id: JSON.stringify([turn.worktreeId, turn.createdAt]), generation: 1 }
+}
+
 function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
   const images = isRecord(value) ? recoveryImages(value.images) : null
   if (!isRecord(value)
@@ -45,7 +52,11 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     || typeof value.prompt !== 'string' || !value.prompt
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
     || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return undefined
+  const root = value.root
+  if (root !== undefined && (!isRecord(root) || root.scope !== value.projectId
+    || typeof root.id !== 'string' || !root.id || root.generation !== 1)) return undefined
   return {
+    ...(root ? { root: { scope: value.projectId, id: String(root.id), generation: 1 } } : {}),
     worktreeId: value.worktreeId,
     projectId: value.projectId,
     cwd: value.cwd,
@@ -100,7 +111,8 @@ export class HeadlessWorktreeRecovery {
     await this.writes
   }
 
-  async checkpoint(record: AgentWorktreeRecord, options: HeadlessStartOptions): Promise<PendingHeadlessWorktreeTurn> {
+  async checkpoint(record: AgentWorktreeRecord, options: HeadlessStartOptions, root?: RootTicket): Promise<PendingHeadlessWorktreeTurn> {
+    if (root && (root.scope !== record.projectId || root.generation !== 1 || !root.id)) throw new Error('Invalid checkpoint root')
     await this.load()
     const existing = this.state.pending.find((item) => item.worktreeId === record.id)
     const replacingInterrupted = existing && options.role === 'bot' && options.pluginId === existing.pluginId
@@ -118,6 +130,7 @@ export class HeadlessWorktreeRecovery {
     }
     const now = new Date().toISOString()
     const pending: PendingHeadlessWorktreeTurn = {
+      ...(root ? { root: { ...root } } : {}),
       worktreeId: record.id,
       projectId: record.projectId,
       cwd: record.cwd,

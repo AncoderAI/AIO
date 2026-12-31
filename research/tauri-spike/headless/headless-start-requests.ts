@@ -4,6 +4,7 @@ import type { HeadlessJob } from '../../../src/types/api'
 
 type Receipt = { pending: true } | { job: HeadlessJob } | { error: string }
 interface StartRequest {
+  beforeCancel?: (job?: HeadlessJob) => void
   controller: AbortController
   receipt: Receipt
   expiresAt?: number
@@ -13,14 +14,14 @@ interface StartRequest {
 export class HeadlessStartRequests {
   private readonly requests = new Map<string, StartRequest>()
 
-  start(run: (signal: AbortSignal) => Promise<HeadlessJob>): { requestId: string } {
+  start(run: (signal: AbortSignal) => Promise<HeadlessJob>, beforeCancel?: (job?: HeadlessJob) => void): { requestId: string } {
     const now = Date.now()
     for (const [id, request] of this.requests) {
       if (request.expiresAt !== undefined && request.expiresAt <= now) this.requests.delete(id)
     }
     if (this.requests.size >= 10_000) throw new Error('Headless start request queue is full')
     const requestId = randomUUID()
-    const request: StartRequest = { controller: new AbortController(), receipt: { pending: true } }
+    const request: StartRequest = { beforeCancel, controller: new AbortController(), receipt: { pending: true } }
     this.requests.set(requestId, request)
     void run(request.controller.signal).then(
       (job) => { request.receipt = { job } },
@@ -37,7 +38,10 @@ export class HeadlessStartRequests {
   }
 
   cancel(id: string): void {
-    this.requests.get(id)?.controller.abort()
+    const request = this.requests.get(id)
+    if (!request || request.controller.signal.aborted || 'error' in request.receipt) return
+    request.beforeCancel?.('job' in request.receipt ? request.receipt.job : undefined)
+    request.controller.abort()
   }
 
   close(): void {

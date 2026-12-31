@@ -60,6 +60,7 @@ import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { AgentCliInstaller, canInstallAgentCli } from './cli-plugins/install-cli'
 import { waitForConflictResolver } from './worktrees/worktree-conflict-resolver'
+import { freshRoot, RootAdmission, type RootTicket } from './headless/root-admission'
 import { HeadlessService, parseBotHandoffFrom, parseCodexReasoningEffort } from './headless/headless-service'
 import { FeishuHost } from './integrations/feishu/feishu-host'
 import { createFeishuTransport } from './integrations/feishu/feishu-transport'
@@ -106,7 +107,7 @@ import { AgentWorktreeManager, isAgentWorktreeInput } from './worktrees/agent-wo
 import { SessionWorktreeAutomation } from './worktrees/session-worktree-automation'
 import { recoverVerificationScratch } from './worktrees/verification-scratch'
 import { TerminalWorktreeDelivery } from './terminal/terminal-worktree-delivery'
-import { HeadlessWorktreeRecovery } from './headless/headless-worktree-recovery'
+import { HeadlessWorktreeRecovery, recoveryRoot } from './headless/headless-worktree-recovery'
 import { systemProxyEnvironment } from './platform/system-proxy'
 import type { UsageQuery } from '../../src/types/usage'
 import { readUsageSnapshot } from './usage/snapshot'
@@ -157,6 +158,8 @@ interface ServiceContext {
   grokBuild: ReturnType<typeof grokBuildControl>
   gateway: LlmGatewayService
   gatewayAgents: GatewayAgentConfig
+  pendingBotSessions: Map<string, (job: HeadlessJob) => void>
+  admission: RootAdmission
   headless: HeadlessService
   feishu: FeishuHost
   headlessStarts: HeadlessStartRequests
@@ -1183,9 +1186,13 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return codexModels(context, cwd)
     }
     case 'headless:start': {
+      let requestedRoot: RootTicket | undefined
       const start = async (signal?: AbortSignal) => {
         if (!isRecord(first)) throw new TypeError('Headless options must be an object')
         const projectId = requireId(first.projectId, 'project id')
+        const root = freshRoot(projectId)
+        requestedRoot = root
+        context.admission.check(root)
         if (!isHeadlessProvider(first.pluginId) || !officialProviders.version(first.pluginId)) throw new TypeError('Invalid headless plugin')
         const options: HeadlessStartOptions = {
           ...(validPredictionId(first.predictionId) ? { predictionId: first.predictionId } : {}),
@@ -1218,7 +1225,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
             options.model = selection.model
             options.codexReasoningEffort = parseCodexReasoningEffort(options.pluginId, selection.reasoningEffort)
           }
-          return context.headless.start(options, undefined, signal)
+          return context.headless.start(options, undefined, signal, undefined, root)
         }
         let known = await context.agentWorktrees.findByProjectId(projectId)
         if (!known) {
@@ -1230,7 +1237,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         signal?.throwIfAborted()
         if (!known) {
           if (options.worktreeId) throw new Error('The session worktree is unavailable')
-          return context.headless.start(options, undefined, signal)
+          return context.headless.start(options, undefined, signal, undefined, root)
         }
         await context.settlingWorktreeProjects.get(projectId)
         const record = await context.agentWorktrees.findByProjectId(projectId)
@@ -1247,22 +1254,35 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           throw new Error(HEADLESS_WORKTREE_BUSY_MESSAGE)
         }
         context.startingWorktreeProjects.add(projectId)
+        const releaseRoot = context.headless.trackStart(root)
+        const stopStart = () => {
+          if (context.shuttingDown) return
+          try { context.admission.stop(root) }
+          catch (error) { diagnostic(errorMessage(error)) }
+        }
+        signal?.addEventListener('abort', stopStart, { once: true })
         try {
           signal?.throwIfAborted()
           const { active } = await restoreHeadlessWorktree(context, record)
           signal?.throwIfAborted()
           if (context.shuttingDown) throw new Error('Workbench is shutting down')
-          await context.headlessRecovery.checkpoint(active, options)
-          try { return await context.headless.start(options, active.ownerProjectId, signal, active.recoveryWarning ?? known.recoveryWarning) }
+          context.admission.check(root)
+          await context.headlessRecovery.checkpoint(active, options, root)
+          try { return await context.headless.start(options, active.ownerProjectId, signal, active.recoveryWarning ?? known.recoveryWarning, root) }
           catch (error) {
             if (!context.shuttingDown) await context.headlessRecovery.clearProject(projectId)
             throw error
           }
         } finally {
+          signal?.removeEventListener('abort', stopStart)
+          releaseRoot()
           context.startingWorktreeProjects.delete(projectId)
         }
       }
-      return second === true ? context.headlessStarts.start(start) : start(startSignal)
+      return second === true ? context.headlessStarts.start(start, job => {
+        if (requestedRoot) context.admission.stop(requestedRoot)
+        if (job) void context.headless.cancel(job.id).catch(error => diagnostic(errorMessage(error)))
+      }) : start(startSignal)
     }
     case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'))
     case 'headless:cancel-start': return context.headlessStarts.cancel(requireId(first, 'headless start request'))
@@ -1411,10 +1431,17 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'coding:list-summaries': return context.coding.listSummaries(first, second)
     case 'coding:read': return context.coding.read(first, second,
       third === undefined ? undefined : requireString(third, 'coding history cursor', { min: 1, max: 64 }))
-    case 'coding:send':
+    case 'coding:send': {
       if (!isRecord(first) || (first.provider !== 'claude' && first.provider !== 'codex')) throw new TypeError('Invalid coding CLI provider')
       if (typeof first.sessionId === 'string') await assertOrdinaryResume(context, first.provider, first.sessionId)
-      return context.coding.send(first, undefined, await context.codingPlugins.requireReady(first.provider))
+      const root = freshRoot(JSON.stringify(['coding', first.cwd, first.provider]))
+      const executable = await context.codingPlugins.requireReady(first.provider)
+      context.admission.check(root)
+      return context.coding.send(first, undefined, executable, {
+        checkRoot: () => context.admission.check(root),
+        stopRoot: () => context.admission.stop(root),
+      })
+    }
     case 'coding:cancel': return context.coding.cancel(first)
     case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
       ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
@@ -2211,6 +2238,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     registerProject: (cwd, id) => addSelectedProject(context, cwd, id),
     status: (cwd) => git.status(cwd),
   })
+  const admission = new RootAdmission(resolve(appDataPath, 'root-admission-v1.sqlite3'))
   const headlessRecovery = new HeadlessWorktreeRecovery(resolve(appDataPath, 'headless-worktree-recovery-v1.json'))
   const botConversations = new BotConversationIndex(resolve(appDataPath, 'bot-conversations-v1.json'))
   const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
@@ -2298,6 +2326,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const pendingBotSessions = new Map<string, (job: HeadlessJob) => void>()
   const stagedFiles = new Map<string, Awaited<ReturnType<typeof stageProjectFiles>>>()
   headless = new HeadlessService({
+    admission,
     capacityController: headlessCapacity,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
@@ -2309,17 +2338,19 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           onAdmitted(session)
         },
         executable,
-        { environment, role, headlessJobId: onAdmitted.headlessJobId, codexReasoningEffort, onFinalAnswer,
+        { checkRoot: onAdmitted.checkRoot, stopRoot: onAdmitted.stopRoot, environment, role, headlessJobId: onAdmitted.headlessJobId, codexReasoningEffort, onFinalAnswer,
           ...(pluginId === 'pi' ? { run: smoke && !liveCli ? smokeRunner : runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
+            onAdmitted.checkRoot?.()
+            turn.signal.throwIfAborted()
             return grokBuild.provider.run(turn)
           } } : {}),
         },
       )
     },
-    cancelCoding: (id) => coding.cancel(id),
+    cancelCoding: (id) => coding.cancel(id, false),
     steerCoding: (id, prompt) => coding.steer(id, prompt),
-    startOmp: (cwd, prompt, images, model, resume, environment, onReady) => ompHeadless.start(cwd, prompt, images, model, resume, environment, onReady),
+    startOmp: (cwd, prompt, images, model, resume, environment, onReady, check) => ompHeadless.start(cwd, prompt, images, model, resume, environment, onReady, check),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
     steerOmp: (runtimeId, prompt, images) => ompHeadless.steer(runtimeId, prompt, images),
     authorizeBotIdentity: async (options, cwd) => {
@@ -2502,7 +2533,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  context = { pendingBotSessions, admission, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -2590,6 +2621,7 @@ async function main(): Promise<void> {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
+  const { admission, pendingBotSessions } = context
   void autoStartGateway({
     smoke: context.smoke,
     gateway: context.gateway,
@@ -2629,6 +2661,7 @@ After context compaction or a restart, use task-list --json to find your existin
     const prompt = nestedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt)
     if (agent === 'grok-build') {
       await context.grokBuild.requireReady()
+      turn.checkRoot?.()
       const result = await context.grokBuild.provider.run({
         executable: process.execPath, cwd: workspace, prompt, model: turn.model,
         nativeId: turn.resume, role: 'bot', signal: turn.signal, environment,
@@ -2655,10 +2688,12 @@ After context compaction or a restart, use task-list --json to find your existin
     if (turn.nativeCommand) {
       const run = codingCliAdapter(agent).native.run
       if (!run) throw new Error('Unsupported native command')
+      turn.checkRoot?.()
       const result = await run(input, turn.nativeCommand, (body) => nestedTaskPrompt(body, turn.recoveryId, !!turn.projectReceipt))
       return { text: result.text, resume: result.nativeId }
     }
     if (agent === 'pi') {
+      turn.checkRoot?.()
       const result = await runPi(input)
       return { text: result.text, resume: result.nativeId }
     }
@@ -2666,6 +2701,7 @@ After context compaction or a restart, use task-list --json to find your existin
       ? (await import('./cli-plugins/codex/coding')).createCodexRunner(codexRunnerOptions())
       : (await import('./cli-plugins/claude/coding')).createClaudeRunner(claudeRunnerOptions())
     try {
+      turn.checkRoot?.()
       const result = await runner.run(input)
       turn.onResume(result.nativeId)
       return { text: result.text, resume: result.nativeId }
@@ -2678,12 +2714,14 @@ After context compaction or a restart, use task-list --json to find your existin
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
       await context.codingPlugins.requireReady('omp')
+      turn.checkRoot?.()
       if (turn.nativeCommand) {
-        return context.ompHeadless.operation(workspace, turn.resume, turn.nativeCommand, turn.signal)
+        return context.ompHeadless.operation(workspace, turn.resume, turn.nativeCommand, turn.signal, turn.checkRoot)
       }
       const receipt = await context.ompHeadless.start(
         workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },
+        turn.checkRoot,
       )
       if (receipt.runtime.sessionFile) turn.onResume(receipt.runtime.sessionFile)
       const cancel = () => { void context.ompHeadless.cancel(receipt.runtime.runtimeId).catch(() => false) }
@@ -2709,6 +2747,7 @@ After context compaction or a restart, use task-list --json to find your existin
       return record
     },
   }), {
+    admission,
     acquireProjectDirectory: (cwd, signal) => projectDirectoryIsolation.acquire(cwd, signal),
     checkProjectModel: async (agent, model, cwd, projectId, effort) => {
       const matches = (await dispatchModels(context, agent, cwd, projectId)).filter(row => row.id === model)
@@ -2794,6 +2833,7 @@ After context compaction or a restart, use task-list --json to find your existin
   context.botControl = new BotControlService(undefined, {
     discoveryFile: join(homedir(), '.aio', 'control-v1.json'),
     directory: resolve(appDataPath, 'bot-task-queues-v1'),
+    checkAttempt: (projectId, id) => admission.check({ scope: JSON.stringify(['attempt', projectId]), id, generation: 1 }),
     workflowDatabase: resolve(appDataPath, 'workflows-v1.sqlite'),
     workflowProvision: workflowProvision(context.agentWorktrees),
     workflowAuthorize: ({ cwd, projectId }) => authorizedCwd(context, cwd, projectId),
@@ -2977,6 +3017,7 @@ After context compaction or a restart, use task-list --json to find your existin
             await checkLimits(appDataPath, projectId, cwd, [], 1, reviewSignal, false)
             const runner = createClaudeRunner(claudeRunnerOptions())
             try {
+              reviewSignal.throwIfAborted()
               const result = await runner.run({ executable, cwd: directory, prompt, signal: reviewSignal,
                 diffReview: true, onDelta: () => undefined })
               return result.finalText ?? result.text
@@ -3057,10 +3098,11 @@ After context compaction or a restart, use task-list --json to find your existin
       }
       return context.agentWorktrees.create(cwd, { kind: 'terminal', agent: 'omp' })
     },
-    runCodex: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch }) => {
+    runCodex: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch, checkAttempt }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
       if (context.smoke && !context.liveCli) {
         await beforeDispatch?.()
+        checkAttempt?.()
         signal.throwIfAborted()
         const stage = /^Execute only this workflow stage: ([a-z]+)\./.exec(prompt)?.[1]
         if (!stage) throw new Error('Workflow smoke stage is missing from the execution prompt')
@@ -3083,6 +3125,8 @@ After context compaction or a restart, use task-list --json to find your existin
       const runner = createCodexRunner(codexRunnerOptions())
       try {
         await beforeDispatch?.()
+        checkAttempt?.()
+        signal.throwIfAborted()
         const result = await runner.run({
           executable, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
           environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
@@ -3092,21 +3136,26 @@ After context compaction or a restart, use task-list --json to find your existin
         await runner.close()
       }
     },
-    runOmp: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch }) => {
+    runOmp: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch, checkAttempt }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
       await beforeDispatch?.()
+      checkAttempt?.()
+      signal.throwIfAborted()
       return runOmpQueueTask(context.ompHeadless, {
+        checkAttempt,
         cwd: workspace, prompt, model, signal,
         environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
       })
     },
-    runClaude: async ({ cwd, projectId, prompt, environment, signal, beforeDispatch }) => {
+    runClaude: async ({ cwd, projectId, prompt, environment, signal, beforeDispatch, checkAttempt }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
       const executable = await context.codingPlugins.requireReady('claude')
       const { createClaudeRunner } = await import('./cli-plugins/claude/coding')
       const runner = createClaudeRunner(claudeRunnerOptions())
       try {
         await beforeDispatch?.()
+        checkAttempt?.()
+        signal.throwIfAborted()
         const result = await runner.run({
           executable, cwd: workspace, prompt, signal, onDelta: () => undefined,
           environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
@@ -3116,10 +3165,12 @@ After context compaction or a restart, use task-list --json to find your existin
         await runner.close()
       }
     },
-    runGrok: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch }) => {
+    runGrok: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch, checkAttempt }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
       await context.grokBuild.requireReady()
       await beforeDispatch?.()
+      checkAttempt?.()
+      signal.throwIfAborted()
       const result = await context.grokBuild.provider.run({
         executable: process.execPath, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
         environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
@@ -3136,6 +3187,7 @@ After context compaction or a restart, use task-list --json to find your existin
     await context.codingPlugins.list()
     for (const pending of pendingTurns) {
       if (context.shuttingDown) return
+      const root = recoveryRoot(pending)
       try {
         if (pending.botConversationId?.startsWith(PROJECT_BOT_PREFIX)) throw new TypeError('Project Bot cannot use a session worktree')
         await checkProjectBotResume(context.botConversations, pending)
@@ -3155,10 +3207,14 @@ After context compaction or a restart, use task-list --json to find your existin
       if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)
         || context.settlingWorktreeProjects.has(projectId) || context.shuttingDown) continue
       context.startingWorktreeProjects.add(projectId)
+      const releaseRoot = context.headless.trackStart(root)
       try {
         // Discovery can outlive a foreground turn replacing this checkpoint.
         const current = (await context.headlessRecovery.list()).find(item => item.worktreeId === pending.worktreeId)
         if (!current || current.createdAt !== pending.createdAt || current.updatedAt !== pending.updatedAt) continue
+        const latest = recoveryRoot(current)
+        if (latest.scope !== root.scope || latest.id !== root.id || latest.generation !== root.generation) continue
+        admission.check(root)
         if (!record || record.id !== pending.worktreeId || record.kind !== 'headless'
           || record.role !== pending.role || relative(record.cwd, pending.cwd) !== '') {
           throw new Error('The interrupted turn does not match its session worktree')
@@ -3167,6 +3223,7 @@ After context compaction or a restart, use task-list --json to find your existin
         recoveryAbort.signal.throwIfAborted()
         const { active, repository } = await restoreHeadlessWorktree(context, record)
         recoveryAbort.signal.throwIfAborted()
+        admission.check(root)
         if (pending.completed) {
           let commit: string | undefined
           const settling = prepareCompletedHeadlessWorktree(context, active, pending.deliveryCommit)
@@ -3197,15 +3254,16 @@ After context compaction or a restart, use task-list --json to find your existin
           }
           context.recoveringHeadlessProjects.add(pending.projectId)
           try {
-            await context.headless.start(options, active.ownerProjectId, recoveryAbort.signal, active.recoveryWarning)
+            await context.headless.start(options, active.ownerProjectId, recoveryAbort.signal, active.recoveryWarning, root)
           } catch (error) {
             if (!pending.resume || !/no native resume point|session not found|resume token.*(?:missing|not found)/i.test(errorMessage(error))) throw error
             recoveryAbort.signal.throwIfAborted()
+            admission.check(root)
             const retry = await restoreHeadlessWorktree(context, active)
             await context.headless.start({
               ...options, resume: undefined,
               prompt: `Continue this interrupted task in the same worktree. Inspect its current files and Git status before repeating any changes.\n\n${pending.prompt}`,
-            }, retry.active.ownerProjectId, recoveryAbort.signal, retry.active.recoveryWarning ?? active.recoveryWarning)
+            }, retry.active.ownerProjectId, recoveryAbort.signal, retry.active.recoveryWarning ?? active.recoveryWarning, root)
           } finally {
             context.recoveringHeadlessProjects.delete(pending.projectId)
           }
@@ -3215,6 +3273,7 @@ After context compaction or a restart, use task-list --json to find your existin
         await context.headlessRecovery.recordRestartFailure(pending.worktreeId, error)
         diagnostic(`[workbench-service] restart managed headless turn: ${errorMessage(error)}`)
       } finally {
+        releaseRoot()
         context.startingWorktreeProjects.delete(projectId)
       }
     }

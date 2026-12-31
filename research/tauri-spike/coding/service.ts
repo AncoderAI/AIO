@@ -61,6 +61,7 @@ interface PendingMessageArchive {
 const liveMessageImages = new WeakMap<StoredMessage, NonNullable<CodingSession['messages'][number]['images']>>()
 
 interface ActiveTurn {
+  stopRoot?: () => void
   controller: AbortController
   done: Promise<void>
   cwd: string
@@ -86,7 +87,7 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { onFinalAnswer?: (text: string, nativeId: string, model?: string) => void; environment?: NodeJS.ProcessEnv; role?: 'bot'; headlessJobId?: string; run?: CodingRunner; codexReasoningEffort?: string }
+export interface TrustedCodingOptions { checkRoot?: () => void; stopRoot?: () => void; onFinalAnswer?: (text: string, nativeId: string, model?: string) => void; environment?: NodeJS.ProcessEnv; role?: 'bot'; headlessJobId?: string; run?: CodingRunner; codexReasoningEffort?: string }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingSessionProvider {
@@ -309,7 +310,9 @@ export class CodingCliService {
           this.pools.push(pool)
           return pool
         }).catch((error) => { loading = undefined; throw error })
-        return (await loading).run(turn)
+        const pool = await loading
+        turn.signal.throwIfAborted()
+        return pool.run(turn)
       }
     }
     this.run = run ?? Object.fromEntries(CODING_CLI_IDS.filter(isCodingServiceProvider).map((provider) => [
@@ -599,6 +602,7 @@ export class CodingCliService {
     }
     if (this.active.has(id) || previous?.status === 'running') throw new Error('A turn is already running for this session')
     if (previous && !previous.nativeId) throw new Error('This session has no native resume point. Start a new session.')
+    trusted?.checkRoot?.()
     if (previous) await this.recoverMissingReplies(previous)
     if (previous) this.trimMessages(previous, 2)
     const imageRefs = images?.length ? await this.storeImageAttachments(images) : undefined
@@ -622,6 +626,7 @@ export class CodingCliService {
         },
       ],
     }
+    trusted?.checkRoot?.()
     this.sessions.set(id, session)
     try {
       await this.persist()
@@ -639,13 +644,14 @@ export class CodingCliService {
     try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
     this.publish(snapshot(session))
     const done = Promise.resolve().then(() => this.execute(session, executable, prompt, images, model, controller.signal, trusted))
-    this.active.set(id, { controller, done, cwd })
+    this.active.set(id, { controller, done, cwd, stopRoot: trusted?.stopRoot })
     return snapshot(session)
   }
 
-  cancel(id: unknown): boolean {
+  cancel(id: unknown, stopRoot = true): boolean {
     const active = this.active.get(requireString(id, 'session id', { min: 1, max: 128 }))
     if (!active) return false
+    if (stopRoot) active.stopRoot?.()
     active.controller.abort()
     return true
   }
@@ -770,6 +776,8 @@ export class CodingCliService {
       if (environment && !trusted?.run && session.provider !== 'grok-build' && session.provider !== 'pi') isolatedPool = await this.createIsolatedRunner(session.provider)
       const runner = trusted?.run ?? isolatedPool?.run ?? (session.provider === 'grok-build' || session.provider === 'pi' ? undefined : this.run[session.provider])
       if (!runner) throw new Error('Grok Build runner is unavailable')
+      signal.throwIfAborted()
+      trusted?.checkRoot?.()
       const receipt = await runner({
         executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,
         onNativeSession: (nativeId) => {

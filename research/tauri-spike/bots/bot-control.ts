@@ -83,6 +83,7 @@ export interface BotQueueOptions {
   discoveryFile?: string
   directory: string
   createWorkspace(cwd: string): Promise<{ cwd: string; projectId: string }>
+  checkAttempt?(projectId: string, attemptId: string): void
   workflowDatabase?: string
   workflowIdentity?(cwd: string, projectId: string): Promise<unknown>
   workflowProvision?: WorkflowProvision
@@ -114,6 +115,7 @@ export interface BotQueueOptions {
 
 type HeadlessQueueRunner = (task: {
   cwd: string; projectId?: string; prompt: string; model?: string; environment: Record<string, string>; signal: AbortSignal
+  checkAttempt?: () => void
   beforeDispatch?: () => Promise<void>
 }) => Promise<string>
 
@@ -694,6 +696,12 @@ export class BotControlService {
     let capacityLease: CapacityLease | undefined
     const provider = task.agent === 'grok-build' ? 'Grok Build' : codingCliAdapter(task.agent).label
     try {
+      const checkAttempt = () => {
+        abort.signal.throwIfAborted()
+        if (this.stopping || !task.isActive()) throw new Error('Queue attempt is no longer active')
+        this.queueOptions?.checkAttempt?.(session.projectId ?? session.ownerId, task.attemptId)
+      }
+      checkAttempt()
       capacityLease = await this.queueOptions?.acquireCapacity?.({
         projectId: task.workspace?.projectId ?? session.projectId ?? session.ownerId,
         ...(session.projectId ? { ownerProjectId: session.projectId } : {}),
@@ -716,7 +724,8 @@ export class BotControlService {
         `Deliver your report in your final response. Put the outcome on the first line as AIO status: <status>, using ${outcomes}. Start the next line with your findings or the reason for failure.`,
         'AIO records this response automatically. Use the final response for the report even if the task mentions the AIO Bot CLI. Avoid a shell command for report delivery.',
       ].join('\n\n')
-      const result = await runHeadless({ ...workspace, prompt, model, environment: this.workerEnvironment(token), signal: abort.signal })
+      checkAttempt()
+      const result = await runHeadless({ ...workspace, checkAttempt, prompt, model, environment: this.workerEnvironment(token), signal: abort.signal })
       if (!this.queueWorkers.has(id)) return
       await this.recordHeadlessOutcome(queue, task, result, provider)
     } catch (error) {
@@ -814,6 +823,11 @@ export class BotControlService {
         if (!runner) throw new Error(`Headless workflow runner is unavailable for ${task.agent}`)
         let lease: CapacityLease | undefined
         try {
+          const checkAttempt = () => {
+            task.signal.throwIfAborted()
+            options.checkAttempt?.(task.ownerProjectId, task.attemptId)
+          }
+          checkAttempt()
           lease = await options.acquireCapacity?.({
             projectId: task.projectId,
             ownerProjectId: task.ownerProjectId,
@@ -823,6 +837,7 @@ export class BotControlService {
           if (!options.workflowProvision) await task.beforeDispatch()
           task.signal.throwIfAborted()
           return await runner({
+            checkAttempt,
             cwd: task.cwd,
             projectId: task.projectId,
             prompt: task.prompt,

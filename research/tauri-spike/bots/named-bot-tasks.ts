@@ -1,3 +1,4 @@
+import type { RootAdmission, RootTicket } from '../headless/root-admission'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
@@ -84,6 +85,7 @@ export interface NamedTaskRecoveryProbe {
 }
 
 interface RecoveryOptions {
+  admission?: RootAdmission
   checkProjectModel?(agent: NamedBotTaskAgent, model: string, cwd: string, projectId?: string, effort?: string): Promise<void>
   requireReady?(agent: NamedBotTaskAgent): Promise<unknown>
   onResultsChanged?(task: Pick<StoredNamedBotTask, 'ownerId' | 'projectId' | 'task' | 'generation' | 'status' | 'updatedAt' | 'closed' | 'replaces'>): void
@@ -95,6 +97,7 @@ interface RecoveryOptions {
 }
 
 export interface NamedBotTaskRun {
+  checkRoot?: () => void
   projectReceipt?: { owner: string; task: string; generation: number }
   codexReasoningEffort?: string
   nativeCommand?: string
@@ -423,6 +426,14 @@ export class NamedBotTaskService {
     return { hash: tasks[0]?.dispatchHash, selectionHash: tasks[0]?.selectionHash, tasks: tasks.map(summary) }
   }
 
+  private root(task: StoredNamedBotTask): RootTicket {
+    return {
+      scope: JSON.stringify(['named', task.projectId, task.ownerId]),
+      id: JSON.stringify([task.task, task.createdAt]),
+      generation: task.generation,
+    }
+  }
+
   recoverInterrupted(): Promise<void> {
     this.recoveryRun ??= this.scanInterrupted().finally(() => { this.recoveryRun = undefined })
     return this.recoveryRun
@@ -456,6 +467,7 @@ export class NamedBotTaskService {
             throw new Error('Continue this CLI task explicitly to authorize execution after restart')
           }
           if (task.phase === 'admitted' && task.generation > 1 && task.recoveryId && this.recovery.restoreEnvironment) {
+            this.recovery.admission?.check(this.root(task))
             const capability = await this.recovery.restoreEnvironment(task)
             if (this.closing || task.generation !== generation || !task.interrupted) {
               capability.release()
@@ -578,6 +590,7 @@ export class NamedBotTaskService {
     this.validateLifecycleInput(generation, waitMs, reason)
     const task = this.lifecycleTask(ownerId, taskName, generation)
     const wasRunning = task.status === 'running' || this.active.has(this.key(ownerId, taskName))
+    this.recovery.admission?.stop(this.root(task))
     this.active.get(this.key(ownerId, taskName))?.abort()
     if (wasRunning && task.status === 'running') await this.wait(ownerId, taskName, generation, waitMs)
     this.lifecycleTask(ownerId, taskName, generation)
@@ -593,6 +606,7 @@ export class NamedBotTaskService {
     this.validateLifecycleInput(generation, waitMs, reason)
     const task = this.lifecycleTask(ownerId, taskName, generation)
     const wasClosed = task.closed === true
+    this.recovery.admission?.stop(this.root(task))
     this.active.get(this.key(ownerId, taskName))?.abort()
     if (task.status === 'running') await this.wait(ownerId, taskName, generation, waitMs)
     this.lifecycleTask(ownerId, taskName, generation)
@@ -810,6 +824,14 @@ export class NamedBotTaskService {
       Object.assign(task, saved)
       throw error
     }
+    try { this.recovery.admission?.advance(this.root(task)) }
+    catch (error) {
+      task.status = 'failed'
+      task.error = 'Root admission failed before dispatch'
+      delete task.prompt
+      await this.persist()
+      throw error
+    }
     this.launch(task, prompt, options)
     if (task.ownerId.startsWith('project:')) this.recovery.onResultsChanged?.(task)
     return summary(task)
@@ -863,8 +885,14 @@ export class NamedBotTaskService {
     { environment = {}, trustedEnvironment, onSettled, onCapacityLease, admissionSignal }: ContinueNamedBotTaskOptions,
   ): Promise<NamedBotTaskSummary> {
     const key = this.key(task.ownerId, task.task)
+    const root = this.root(task)
     const controller = new AbortController()
     const admission = admissionSignal ? AbortSignal.any([controller.signal, admissionSignal]) : controller.signal
+    const checkRoot = (signal = admission) => {
+      signal.throwIfAborted()
+      if (task.generation !== root.generation) throw new NamedBotTaskConflict('Named Bot task generation is stale')
+      this.recovery.admission?.check(root)
+    }
     let capacityLease: CapacityLease | undefined
     let releaseProjectDirectory: (() => void) | undefined
     this.active.set(key, controller)
@@ -876,6 +904,7 @@ export class NamedBotTaskService {
       void this.persist().catch(() => undefined)
     }
     try {
+      checkRoot()
       if (task.ownerId.startsWith('project:') && this.recovery.acquireProjectDirectory) {
         releaseProjectDirectory = await this.recovery.acquireProjectDirectory(task.cwd, admission)
         admission.throwIfAborted()
@@ -887,7 +916,7 @@ export class NamedBotTaskService {
       const rounds = command?.rounds ?? 1
       const firstRound = task.phase === 'round-completed' && task.round ? task.round + 1 : 1
       for (let round = firstRound; round <= rounds; round++) {
-        admission.throwIfAborted()
+        checkRoot()
         if (!capacityLease && this.capacity) {
           capacityLease = await this.capacity.acquire({
             projectId: task.projectId ?? task.ownerId,
@@ -923,13 +952,15 @@ export class NamedBotTaskService {
           task.recoveryId = randomUUID()
           task.startedAt = new Date().toISOString()
         }
+        checkRoot()
         if (task.phase !== 'dispatched') {
           // Invalidate the completed checkpoint durably before any new side effects.
           task.phase = 'dispatched'
           await this.persist()
         }
-        admission.throwIfAborted()
+        checkRoot()
         const result = await this.runners[task.agent]({
+          checkRoot,
           ...(task.ownerId.startsWith('project:') ? {
             projectReceipt: { owner: task.ownerId, task: task.task, generation: task.generation },
             codexReasoningEffort: task.codexReasoningEffort,
@@ -939,7 +970,8 @@ export class NamedBotTaskService {
           nativeCommand: operation,
           resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment, signal: controller.signal, onResume: checkpoint,
         })
-        controller.signal.throwIfAborted()
+        // Revoking admission prevents the next turn, but preserves a result already delivered.
+        checkRoot(controller.signal)
         if (task.resume && result.resume !== task.resume) throw new Error('The Agent returned a different continuation point for this named Bot task')
         if (command && !result.resume?.trim()) throw new Error('The Agent returned no continuation point for this named Bot task')
         task.resume = result.resume
@@ -1038,6 +1070,7 @@ export class NamedBotTaskService {
       const tasks = parsed.tasks.map((task) => parseTask(task, version))
       if (tasks.some((task) => !task)) throw new Error('Named Bot task state contains an invalid record')
       this.state = { version: 2, tasks: tasks as StoredNamedBotTask[] }
+      for (const task of this.state.tasks) this.recovery.admission?.restore(this.root(task))
       if (version === 1 || parsed.tasks.some((task) => task.status === 'running')) await this.persist()
     }, (error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
