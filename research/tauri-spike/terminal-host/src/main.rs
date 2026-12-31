@@ -17,6 +17,9 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(windows)]
+mod plugin_probe;
+
 fn usage() -> ! {
     eprintln!("Usage: aio-terminal-host.exe <program> [args...]");
     process::exit(2)
@@ -58,6 +61,15 @@ fn create_kill_on_close_job() -> io::Result<HANDLE> {
 fn run() -> Result<i32, String> {
     let mut args = env::args_os().skip(1);
     let program = args.next().unwrap_or_else(|| usage());
+
+    if program == plugin_probe::MODE || program == plugin_probe::CHILD {
+        if args.next().is_some() {
+            usage();
+        }
+        return plugin_probe::run(program == plugin_probe::CHILD)
+            .map(|()| 0)
+            .map_err(|error| format!("Plugin probe failed: {error}"));
+    }
 
     let job = create_kill_on_close_job()
         .map_err(|error| format!("Could not create terminal process group: {error}"))?;

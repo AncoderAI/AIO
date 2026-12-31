@@ -30,9 +30,9 @@ describe('PluginsPage bundled capability controls', () => {
 
   const guide = { id: 'guide', title: 'Guide', version: '1.0.0', bound: false, text: '<button>Run</button>' }
   type Resources = NonNullable<PrimeWorkApi['plugins']['resources']>
-  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false) => act(async () => {
+  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false, probe?: PrimeWorkApi['plugins']['probe']) => act(async () => {
     root.render(<I18nProvider preference={zh ? 'zh-CN' : 'en'}>
-      <PluginsPage resources={resources} projectId={projectId} activeProjectPath={path}
+      <PluginsPage probe={probe} resources={resources} projectId={projectId} activeProjectPath={path}
         harness="omp" skills={[]} warnings={[]} loading={false}
         askUserEnabled browserEnabled onSetAskUserEnabled={vi.fn()} onSetBrowserEnabled={vi.fn()}
         onOpenExternal={vi.fn()} onRefresh={vi.fn()} onInstall={vi.fn()} onInstallExtension={vi.fn()}
@@ -45,6 +45,32 @@ describe('PluginsPage bundled capability controls', () => {
     if (!match) throw new Error(`Missing button: ${label}`)
     return match
   }
+
+  it('checks the restricted process only for a bound project and clears status on unbind', async () => {
+    const probe = vi.fn().mockResolvedValue({ ok: true })
+    await renderResources(async ({ action }) => [{ ...guide, bound: action === 'bind' }], 'a', '/repo', false, probe)
+    expect(container.textContent).not.toContain('Check plugin process')
+    await act(async () => button('Bind to project').click())
+    expect(probe).not.toHaveBeenCalled()
+    await act(async () => button('Check plugin process').click())
+    expect(probe).toHaveBeenCalledWith({ projectId: 'a', projectPath: '/repo' })
+    expect(container.textContent).toContain('Restricted process started and stopped')
+    await act(async () => button('Unbind').click())
+    expect(container.textContent).not.toContain('Restricted process started and stopped')
+  })
+
+  it('keeps refresh disabled during a check and discards a late result after unbinding', async () => {
+    let finish!: (result: { ok: true }) => void
+    const probe = () => new Promise<{ ok: true }>(resolve => { finish = resolve })
+    await renderResources(async ({ action }) => [{ ...guide, bound: action !== 'unbind' }], 'a', '/repo', false, probe)
+    await act(async () => button('Check plugin process').click())
+    const section = button('Check plugin process').closest('section')
+    expect(section?.querySelector('button')?.disabled).toBe(true)
+    expect(button('Check plugin process').disabled).toBe(true)
+    await act(async () => button('Unbind').click())
+    await act(async () => finish({ ok: true }))
+    expect(container.textContent).not.toContain('Restricted process started and stopped')
+  })
 
   it('only shows bound project resources as literal text and hides them on unbind', async () => {
     const resources = vi.fn<Resources>(async ({ action }) => [{ ...guide, bound: action === 'bind' }])

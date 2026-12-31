@@ -38,6 +38,7 @@ function SkillIcon({ skill }: { skill: SkillRecord }) {
 }
 
 interface PluginsPageProps {
+  probe?: PrimeWorkApi['plugins']['probe']
   resources?: PrimeWorkApi['plugins']['resources']
   projectId?: string
   operation?: PrimeWorkApi['plugins']['operation']
@@ -60,7 +61,7 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ resources, projectId, operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ probe, resources, projectId, operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
   const { t } = useI18n()
   const packages = usePackageOperations(operation, activeProjectPath, onRefresh)
   const onMutateCapability = onMutateCapabilityProp ?? (async () => ({ ok: false, output: t('page.plugins.capabilityUnavailable') }))
@@ -229,7 +230,7 @@ export function PluginsPage({ resources, projectId, operation, cliSettings, harn
         </header>
         {resources && projectId?.trim() && activeProjectPath?.trim() ? (
           <ProjectResources key={JSON.stringify([projectId, activeProjectPath])}
-            resources={resources} projectId={projectId} projectPath={activeProjectPath}/>
+            resources={resources} probe={probe} projectId={projectId} projectPath={activeProjectPath}/>
         ) : null}
         <div className="directory-tabs">
           <button type="button" className={tab === 'plugins' ? 'is-active' : ''} onClick={() => setTab('plugins')}>{t('nav.capabilities')}</button>
