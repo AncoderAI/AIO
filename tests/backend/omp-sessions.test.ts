@@ -14,7 +14,7 @@ import {
   readOmpHistorySummary,
 } from '../../electron/main/sessions/omp'
 import { JsonStateStore } from '../../electron/main/store'
-import { ompHeadlessSummary } from '../../research/tauri-spike/headless-history'
+import { ompHeadlessSummary } from '../../research/tauri-spike/headless/headless-history'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })

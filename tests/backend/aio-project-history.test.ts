@@ -1,7 +1,7 @@
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { isWorktreeHistoryCwd, projectWorktreeHistoryDirectories } from '../../research/tauri-spike/project-history'
+import { isWorktreeHistoryCwd, projectWorktreeHistoryDirectories } from '../../research/tauri-spike/projects/project-history'
 
 const repository = resolve(tmpdir(), 'aio-project-history', 'FAA')
 const project = { folders: [repository], primaryFolder: repository }

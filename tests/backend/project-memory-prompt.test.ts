@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it } from 'vitest'
-import { projectMemory } from '../../research/tauri-spike/project-memory'
-import { projectMemoryPrompt } from '../../research/tauri-spike/project-memory-prompt'
-import { memorySettings, recordMemoryUsage } from '../../research/tauri-spike/project-memory-settings'
+import { projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
+import { projectMemoryPrompt } from '../../research/tauri-spike/project-memory/project-memory-prompt'
+import { memorySettings, recordMemoryUsage } from '../../research/tauri-spike/project-memory/project-memory-settings'
 
 const dir = mkdtempSync(join(tmpdir(), 'aio-prompt-'))
 const db = join(dir, 'memory.sqlite3')

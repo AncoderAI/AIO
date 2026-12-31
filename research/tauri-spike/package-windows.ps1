@@ -60,7 +60,7 @@ try {
     foreach ($file in @('ancoder-tauri-spike.exe', 'probe-sidecar/aio-terminal-host.exe', 'probe-sidecar/node.exe', 'probe-sidecar/workbench-service.cjs', 'probe-sidecar/node_modules/node-pty/package.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $payload $file) -PathType Leaf)) { throw "Missing portable payload file $file." }
     }
-    & node.exe (Join-Path $PSScriptRoot 'verify-desktop-gateway.mjs') (Join-Path $payload 'probe-sidecar')
+    & node.exe (Join-Path $PSScriptRoot 'verification/verify-desktop-gateway.mjs') (Join-Path $payload 'probe-sidecar')
     if ($LASTEXITCODE -ne 0) { throw 'Packaged desktop gateway verification failed.' }
     $grokRuntime = Join-Path $payload 'probe-sidecar/grok-build-runtime'
     if ($builtFromSource -or (Test-Path -LiteralPath $grokRuntime -PathType Container)) {

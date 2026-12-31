@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { type NamedBotTaskCapacity, NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
+import { type NamedBotTaskCapacity, NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const directories: string[] = []
 afterEach(async () => {

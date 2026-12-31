@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { runVerifyCommand } from '../../electron/main/long-run/verify'
-import { verifyProject } from '../../research/tauri-spike/session-worktree-automation'
+import { verifyProject } from '../../research/tauri-spike/worktrees/session-worktree-automation'
 
 vi.mock('../../electron/main/long-run/verify', async (original) => ({
   ...await original<typeof import('../../electron/main/long-run/verify')>(),

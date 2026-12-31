@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { HeadlessStartRequests } from '../../research/tauri-spike/headless-start-requests'
+import { HeadlessStartRequests } from '../../research/tauri-spike/headless/headless-start-requests'
 import type { HeadlessJob } from '../../src/types/api'
 
 const started: HeadlessJob = { id: 'job-1', pluginId: 'omp', status: 'running', text: '' }

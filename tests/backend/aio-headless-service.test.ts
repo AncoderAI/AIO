@@ -3,8 +3,8 @@ import type { CodingSession } from '../../src/types/coding'
 import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { buildAgentHandoffPrompt } from '../../src/lib/bot-handoff'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
-import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
+import { AdaptiveCapacityController } from '../../research/tauri-spike/platform/adaptive-capacity'
 
 const runningSession = (id = 'coding-session'): CodingSession => ({
   id, provider: 'claude', cwd: '/project', status: 'running', revision: 1,

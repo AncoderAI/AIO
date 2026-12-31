@@ -2,8 +2,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BotConversationIndex, restoreIndexedBotSession } from '../../research/tauri-spike/bot-conversation-index'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { BotConversationIndex, restoreIndexedBotSession } from '../../research/tauri-spike/bots/bot-conversation-index'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 
 const roots: string[] = []
 

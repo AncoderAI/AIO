@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { OmpTerminalModelSwitch } from '../../research/tauri-spike/omp-terminal-model-switch'
+import { OmpTerminalModelSwitch } from '../../research/tauri-spike/cli-plugins/omp/omp-terminal-model-switch'
 
 it('holds the next submission for the latest selection and ignores an older receipt', async () => {
   const channel = await OmpTerminalModelSwitch.create('')

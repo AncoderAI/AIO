@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { NamedBotTaskService, type NamedBotTaskRun } from '../../research/tauri-spike/named-bot-tasks'
+import { NamedBotTaskService, type NamedBotTaskRun } from '../../research/tauri-spike/bots/named-bot-tasks'
 import { ProjectDirectoryIsolation } from '../../research/tauri-spike/project-bot/isolation'
 import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
 

@@ -7,7 +7,7 @@ import { appendDiagnosticTail } from '../diagnostic-tail'
 
 import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
-import { systemProxyEnvironment } from '../../system-proxy'
+import { systemProxyEnvironment } from '../../platform/system-proxy'
 import type { CodingActivityStatus, CodingActivityUpdate } from '../../../../src/types/coding'
 import type { CodexHeadlessModel } from '../../../../src/types/api'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'

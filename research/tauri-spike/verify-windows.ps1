@@ -143,7 +143,7 @@ try {
         $report.stage = 'build-workbench'
     }
     if (-not $WorkflowOnly -and -not $Installer) {
-        Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'verify-coding.mjs')) (Join-Path $runRoot 'verify-coding.log')
+        Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'verification/verify-coding.mjs')) (Join-Path $runRoot 'verify-coding.log')
         $report.checks.codingCliTests = $true
     }
     if (-not $Installer) {
@@ -186,10 +186,10 @@ try {
     }
     $report.bundledNodeSha256 = $NodeSha256.ToUpperInvariant()
     Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'stage-node.mjs'), '--verify-windows-pty', (Join-Path $appRoot 'probe-sidecar/node_modules/node-pty')) (Join-Path $runRoot 'verify-resources.log')
-    Invoke-LoggedNative $bundledNode @((Join-Path $PSScriptRoot 'verify-omp-metadata-worker.mjs'), (Join-Path $appRoot 'probe-sidecar/omp-metadata-worker.cjs'), (Join-Path $runRoot 'omp-worker-fixture.jsonl')) (Join-Path $runRoot 'verify-omp-worker.log')
+    Invoke-LoggedNative $bundledNode @((Join-Path $PSScriptRoot 'verification/verify-omp-metadata-worker.mjs'), (Join-Path $appRoot 'probe-sidecar/omp-metadata-worker.cjs'), (Join-Path $runRoot 'omp-worker-fixture.jsonl')) (Join-Path $runRoot 'verify-omp-worker.log')
     if (-not $WorkflowOnly) {
         Invoke-LoggedNative $bundledNode @(
-            (Join-Path $PSScriptRoot 'verify-cli-plugins.mjs'),
+            (Join-Path $PSScriptRoot 'verification/verify-cli-plugins.mjs'),
             $bundledNode,
             (Join-Path $appRoot 'probe-sidecar/workbench-service.cjs'),
             (Join-Path $appRoot 'probe-sidecar')

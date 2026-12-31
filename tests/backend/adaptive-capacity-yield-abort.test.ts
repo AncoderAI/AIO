@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
+import { AdaptiveCapacityController } from '../../research/tauri-spike/platform/adaptive-capacity'
 
 async function setup() {
   const capacity = new AdaptiveCapacityController({

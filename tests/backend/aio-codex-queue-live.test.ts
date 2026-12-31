@@ -4,8 +4,8 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { expect, it } from 'vitest'
-import { createBotClient } from '../../research/tauri-spike/bot-cli'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { createBotClient } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 import { createCodexRunner } from '../../research/tauri-spike/cli-plugins/codex/coding'
 
 const executable = process.env.AIO_TERMINAL_REPLAY_CODEX

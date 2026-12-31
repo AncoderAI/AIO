@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import type { SessionMetadata } from '../../electron/main/sessions/metadata'
-import { createOmpMetadataCache } from '../../research/tauri-spike/omp-metadata-cache'
+import { createOmpMetadataCache } from '../../research/tauri-spike/cli-plugins/omp/omp-metadata-cache'
 
 it('reuses persisted metadata and reparses a changed session or corrupt cache', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'aio-omp-cache-'))

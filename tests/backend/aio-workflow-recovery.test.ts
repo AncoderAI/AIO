@@ -1,12 +1,12 @@
-import * as identities from '../../research/tauri-spike/workflow-process-identity'
+import * as identities from '../../research/tauri-spike/workflows/workflow-process-identity'
 import { tracingChannel } from 'node:diagnostics_channel'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { WorkflowStore } from '../../research/tauri-spike/workflow-store'
-import { WorkflowEngine, type WorkflowDispatch } from '../../research/tauri-spike/workflow-engine'
+import { WorkflowStore } from '../../research/tauri-spike/workflows/workflow-store'
+import { WorkflowEngine, type WorkflowDispatch } from '../../research/tauri-spike/workflows/workflow-engine'
 
 let root: string
 let file: string

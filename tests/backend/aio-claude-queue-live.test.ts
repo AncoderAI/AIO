@@ -2,8 +2,8 @@ import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
-import { createBotClient } from '../../research/tauri-spike/bot-cli'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { createBotClient } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 import { createClaudeRunner } from '../../research/tauri-spike/cli-plugins/claude/coding'
 
 // Run this file with AIO_CLAUDE_QUEUE_TEST_EXE and AIO_CLAUDE_QUEUE_TEST_INPUT

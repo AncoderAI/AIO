@@ -1,4 +1,4 @@
-import type { NamedBotTaskSummary } from '../named-bot-tasks'
+import type { NamedBotTaskSummary } from '../bots/named-bot-tasks'
 import { metadata, metadataPath, runSkill } from './tools'
 
 export function assertReplacements(rows: NamedBotTaskSummary[], pending: { replaces?: string }[]) {

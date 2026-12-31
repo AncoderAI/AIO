@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { CodingCliService } from '../../research/tauri-spike/coding/service'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 import type { CodingTurn } from '../../research/tauri-spike/coding/types'
 
 it('runs an authorized Grok Build turn through the Bot workspace and resumes its native agent', async () => {

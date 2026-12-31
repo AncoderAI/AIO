@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SavedTerminalRestore } from '../../electron/main/store'
-import { reconcileTerminalRestores } from '../../research/tauri-spike/terminal-restore'
+import { reconcileTerminalRestores } from '../../research/tauri-spike/terminal/terminal-restore'
 
 const disabled: SavedTerminalRestore = {
   id: '00000000-0000-4000-8000-000000000001', projectId: 'project', cwd: '/project', agent: 'claude',

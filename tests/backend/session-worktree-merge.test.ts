@@ -9,7 +9,7 @@ import {
   finalizeSessionIntegration,
   integrateSessionWorktrees,
   type SessionDelivery,
-} from '../../research/tauri-spike/session-worktree-merge'
+} from '../../research/tauri-spike/worktrees/session-worktree-merge'
 
 const roots: string[] = []
 

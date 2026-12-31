@@ -1,7 +1,7 @@
 import { replayPrimeEvents } from '../../src/lib/events/reduce'
 import { describe, expect, it, vi } from 'vitest'
 import { parsePrediction, predictionPrompt, predictionRequestId, safeDraft, validatePrediction, visibleAnswer, visiblePrompt } from '../../src/lib/prediction-protocol'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 import { claudePredictionArgs } from '../../research/tauri-spike/cli-plugins/claude/prediction'
 import type { CodingSession } from '../../src/types/coding'
 

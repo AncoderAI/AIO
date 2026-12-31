@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { AcpService } from '../../research/tauri-spike/acp-service'
+import { AcpService } from '../../research/tauri-spike/coding/acp-service'
 import type { AcpSession, AcpSnapshot } from '../../src/types/acp'
 
 const fixture = String.raw`

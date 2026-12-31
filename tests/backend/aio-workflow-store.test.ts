@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, expect, it, vi } from 'vitest'
-import { type StoredRun, WorkflowStore } from '../../research/tauri-spike/workflow-store'
+import { type StoredRun, WorkflowStore } from '../../research/tauri-spike/workflows/workflow-store'
 
 const roots: string[] = []
 

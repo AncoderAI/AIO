@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentWorktreeRecord } from '../../src/types/api'
-import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
-import { resolveNamedBotWorkspaceIdentity } from '../../research/tauri-spike/named-bot-workspace'
+import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/bots/named-bot-tasks'
+import { resolveNamedBotWorkspaceIdentity } from '../../research/tauri-spike/bots/named-bot-workspace'
 
 const roots: string[] = []
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))) })

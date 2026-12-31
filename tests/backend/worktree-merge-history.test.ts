@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { worktreeMergeHistory } from '../../research/tauri-spike/worktree-merge-history'
+import { worktreeMergeHistory } from '../../research/tauri-spike/worktrees/worktree-merge-history'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 
 const roots: string[] = []

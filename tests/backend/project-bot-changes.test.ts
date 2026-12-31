@@ -2,7 +2,7 @@
 import { dirname } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
-import { ProjectActivity } from '../../research/tauri-spike/project-activity'
+import { ProjectActivity } from '../../research/tauri-spike/projects/project-activity'
 import { projectBotQuery } from '../../research/tauri-spike/project-bot-commands'
 import { readProjectBot } from '../../research/tauri-spike/project-bot-service'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'

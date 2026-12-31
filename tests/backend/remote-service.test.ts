@@ -5,7 +5,7 @@ import { get, Server } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { RemoteService } from '../../research/tauri-spike/remote-service'
+import { RemoteService } from '../../research/tauri-spike/remote/remote-service'
 import type { RemoteStatus } from '../../src/types/remote'
 
 const cwd = process.cwd()

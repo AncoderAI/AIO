@@ -3,7 +3,7 @@ import {
   AdaptiveCapacityController,
   AdaptiveCapacityError,
   type CapacityResourceSnapshot,
-} from '../../research/tauri-spike/adaptive-capacity'
+} from '../../research/tauri-spike/platform/adaptive-capacity'
 
 const healthy = (overrides: Partial<CapacityResourceSnapshot> = {}): CapacityResourceSnapshot => ({
   parallelism: 16,

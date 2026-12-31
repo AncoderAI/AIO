@@ -37,11 +37,11 @@ await buildMemory(local('sidecar/'))
 await esbuild.build({
   entryPoints: {
     'workbench-service': local('workbench-service.ts'),
-    'usage-worker': local('usage-worker.ts'),
+    'usage-worker': local('usage/usage-worker.ts'),
     'gateway-usage': local('usage/gateway-preload.ts'),
-    'gateway-runtime': local('gateway-runtime.ts'),
-    'omp-metadata-worker': local('omp-metadata-worker.ts'),
-    'aio-bot-cli': local('bot-cli.ts'),
+    'gateway-runtime': local('gateway/gateway-runtime.ts'),
+    'omp-metadata-worker': local('cli-plugins/omp/omp-metadata-worker.ts'),
+    'aio-bot-cli': local('bots/bot-cli.ts'),
     'grok-build-runtime/grok-build-worker': local('cli-plugins/grok-build/worker.ts'),
   },
   outdir: local('sidecar/'),
@@ -60,7 +60,7 @@ await esbuild.build({
   plugins: [{
     name: 'project-memory-module',
     setup(builder) {
-      builder.onResolve({ filter: /^\.\/project-memory-module$/ }, () =>
+      builder.onResolve({ filter: /^\.\/project-memory\/project-memory-module$/ }, () =>
         ({ path: './project-memory.cjs', external: true }))
     },
   }, {

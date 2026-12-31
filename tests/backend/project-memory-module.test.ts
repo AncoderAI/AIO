@@ -4,12 +4,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { projectMemory } from '../../research/tauri-spike/project-memory'
+import { projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
 import {
   manageProjectMemory,
   memorySettings,
   prepareMemory,
-} from '../../research/tauri-spike/project-memory-module'
+} from '../../research/tauri-spike/project-memory/project-memory-module'
 
 it('keeps UI, Project Bot and Markdown sync on one versioned project memory store', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'aio-memory-integration-'))

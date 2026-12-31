@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { parseBotCliArgs, runBotCli } from '../../research/tauri-spike/bot-cli'
+import { parseBotCliArgs, runBotCli } from '../../research/tauri-spike/bots/bot-cli'
 
 const tasks = ['inspect', 'review'].map((task) => ({ task, agent: 'pi', prompt: task }))
 const receipts = tasks.map(({ task, agent }, index) => ({ task, agent, generation: index + 2, status: 'running' }))

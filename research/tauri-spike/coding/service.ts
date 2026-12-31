@@ -16,7 +16,7 @@ import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '.
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
 import { recoverNativeHistory, transcriptUnchanged, type TranscriptStamp } from './native-recovery'
-import { aioBotConversationId, offsetHeadlessCursor, paginateHeadlessMessages, visibleHeadlessPrompt } from '../headless-history'
+import { aioBotConversationId, offsetHeadlessCursor, paginateHeadlessMessages, visibleHeadlessPrompt } from '../headless/headless-history'
 
 const MAX_SESSIONS = 200
 const MAX_MESSAGES_PER_SESSION = 10_000

@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { detectPi, runPi } from '../../research/tauri-spike/cli-plugins/pi/adapter'
 import { CodingCliService } from '../../research/tauri-spike/coding/service'
-import { isAgentWorktreeInput } from '../../research/tauri-spike/agent-worktrees'
+import { isAgentWorktreeInput } from '../../research/tauri-spike/worktrees/agent-worktrees'
 import type { AgentWorktreeRecord, HeadlessJob, HeadlessSession, HeadlessSessionSummary, ProjectRecord, PromptImage } from '../../src/types/api'
 import type { CodingSession } from '../../src/types/coding'
 

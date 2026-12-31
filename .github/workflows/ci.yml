@@ -119,7 +119,7 @@ jobs:
           $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
           $service = (Resolve-Path research/tauri-spike/sidecar/workbench-service.cjs).Path
           $resources = (Resolve-Path research/tauri-spike/sidecar).Path
-          & $node research/tauri-spike/verify-cli-plugins.mjs --isolation-only $node $service $resources
+          & $node research/tauri-spike/verification/verify-cli-plugins.mjs --isolation-only $node $service $resources
           if ($LASTEXITCODE -ne 0) { throw 'CLI plugin isolation matrix failed.' }
       - name: Verify settings toggle focus in Edge
         env:

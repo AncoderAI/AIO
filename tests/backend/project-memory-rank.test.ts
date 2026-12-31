@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { projectMemory } from '../../research/tauri-spike/project-memory'
-import { rankMemory } from '../../research/tauri-spike/project-memory-rank'
+import { projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
+import { rankMemory } from '../../research/tauri-spike/project-memory/project-memory-rank'
 
 let home: string
 let file: string

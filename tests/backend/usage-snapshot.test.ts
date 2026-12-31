@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createUsageQuery, recordUsage } from '../../research/tauri-spike/usage'
 import { readUsageSnapshot } from '../../research/tauri-spike/usage/snapshot'
 import * as usageSync from '../../research/tauri-spike/usage/sync'
-import { createUsageWorker } from '../../research/tauri-spike/usage-worker-client'
+import { createUsageWorker } from '../../research/tauri-spike/usage/usage-worker-client'
 
 const now = Date.parse('2026-12-23T12:30:00Z')
 let home: string

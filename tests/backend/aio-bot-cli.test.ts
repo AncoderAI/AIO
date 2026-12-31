@@ -2,7 +2,7 @@ import { Readable } from 'node:stream'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createBotClient, parseBotCliArgs, requestBotControl, runBotCli } from '../../research/tauri-spike/bot-cli'
+import { createBotClient, parseBotCliArgs, requestBotControl, runBotCli } from '../../research/tauri-spike/bots/bot-cli'
 
 afterEach(() => vi.unstubAllGlobals())
 

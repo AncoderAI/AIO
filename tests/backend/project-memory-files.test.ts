@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { projectMemory } from '../../research/tauri-spike/project-memory'
-import { syncProjectMemory } from '../../research/tauri-spike/project-memory-files'
+import { projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
+import { syncProjectMemory } from '../../research/tauri-spike/project-memory/project-memory-files'
 
 let home: string
 let db: string
@@ -224,7 +224,7 @@ it('imports and exports creates, edits and deletes using the persisted baseline'
   writeFileSync(join(directory, 'ignore.txt'), 'ignore')
 
   vi.resetModules()
-  const fresh = await import('../../research/tauri-spike/project-memory-files')
+  const fresh = await import('../../research/tauri-spike/project-memory/project-memory-files')
   fresh.syncProjectMemory(db, 'a')
   expect(read('a')).toMatchObject({ content: 'edited' })
   expect(() => read('b')).toThrow(/not found/)

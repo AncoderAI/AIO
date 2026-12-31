@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
 import type { HeadlessJob, RuntimeInfo } from '../../src/types/api'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 
 type Agent = 'omp' | 'claude' | 'codex'
 type Trial = { agent: Agent; role?: 'bot'; index: number }

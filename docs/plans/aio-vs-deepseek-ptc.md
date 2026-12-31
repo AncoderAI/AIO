@@ -17,5 +17,5 @@
 
 ## 核对依据
 
-- AIO 工作区的 `research/tauri-spike/bot-cli.ts`、`bot-task-queue.ts` 和 `bot-control.ts`。此前 31 项定向测试通过，1000 项使用模拟 worker；真实账号验证了 Grok Build 主 Bot 通过 JavaScript 派发 Grok Build worker、收到完成报告和汇总。
+- AIO 工作区的 `research/tauri-spike/bots/bot-cli.ts`、`bots/bot-task-queue.ts` 和 `bots/bot-control.ts`。此前 31 项定向测试通过，1000 项使用模拟 worker；真实账号验证了 Grok Build 主 Bot 通过 JavaScript 派发 Grok Build worker、收到完成报告和汇总。
 - deepseek-harness 的 `packages/ptc-runtime/ptc-runtime-node/README.md`、`packages/workflow/workflow-ptc/README.md` 和 `docs/cookbook/adding-a-tool.md`。对 PTC 的判断依据本地仓库文档。

@@ -1,5 +1,5 @@
-import { botConversationOwnerId } from '../bot-conversation'
-import { isContinuationId } from '../named-bot-tasks'
+import { botConversationOwnerId } from '../contracts/bot-conversation'
+import { isContinuationId } from '../contracts/continuation-id'
 
 export function projectTaskOwner(projectId: string, cwd: string, coordinator: string) {
   return 'project:' + botConversationOwnerId(projectId, cwd, coordinator)

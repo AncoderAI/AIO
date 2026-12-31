@@ -11,7 +11,7 @@
 | Orca `beac2a35b57` | `src/cli/index.ts`、`src/cli/runtime/connection/transport.ts` | 命令规格统一校验和帮助。客户端读取运行时元数据，通过 Named Pipe 或 Unix Socket 携带令牌调用本机 RPC。远端另有 WebSocket 通道。 |
 | T3 Code `630de36779b` | `apps/server/src/cli/runningServer.ts`、`apps/server/src/cli/project.ts` | 项目命令按需签发两分钟的短期会话，结束时撤销。确认服务未接收请求且取得独占锁后才允许本地变更。已连接但响应丢失时避免重复执行。 |
 | T3 Code | `packages/contracts/src/rpc.ts`、`packages/client-runtime/src/rpc/session.ts` | WebSocket RPC 支持类型化订阅。client-runtime 是内部包，不能直接当作公开 SDK。 |
-| AIO | [Bot Control](../../research/tauri-spike/bot-control.ts)、[Bot CLI](../../research/tauri-spike/bot-cli.ts)、[SDK](../../packages/aio-sdk/) | 原 SDK 每次启动 Bot CLI 解析 JSON。服务已有回环随机端口、Bearer 凭据、会话归属和分代等待。普通终端缺少发现和授权入口。 |
+| AIO | [Bot Control](../../research/tauri-spike/bots/bot-control.ts)、[Bot CLI](../../research/tauri-spike/bots/bot-cli.ts)、[SDK](../../packages/aio-sdk/) | 原 SDK 每次启动 Bot CLI 解析 JSON。服务已有回环随机端口、Bearer 凭据、会话归属和分代等待。普通终端缺少发现和授权入口。 |
 
 ## 三种方案
 

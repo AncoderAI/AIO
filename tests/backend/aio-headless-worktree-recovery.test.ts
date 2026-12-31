@@ -9,8 +9,8 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentWorktreeRecord, HeadlessSession, HeadlessSessionSummary } from '../../src/types/api'
-import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
-import { HeadlessWorktreeRecovery } from '../../research/tauri-spike/headless-worktree-recovery'
+import { BotConversationIndex } from '../../research/tauri-spike/bots/bot-conversation-index'
+import { HeadlessWorktreeRecovery } from '../../research/tauri-spike/headless/headless-worktree-recovery'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {

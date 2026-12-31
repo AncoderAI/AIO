@@ -4,8 +4,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { FolderIdentity, PersistedProject } from '../../electron/main/store'
-import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
-import { agentWorktreeOwner, authorizedCwd, readTranscriptFile, resolveAuthorizedDocument, resolveAuthorizedFolder } from '../../research/tauri-spike/project-access'
+import { AgentWorktreeManager } from '../../research/tauri-spike/worktrees/agent-worktrees'
+import { agentWorktreeOwner, authorizedCwd, readTranscriptFile, resolveAuthorizedDocument, resolveAuthorizedFolder } from '../../research/tauri-spike/projects/project-access'
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>()

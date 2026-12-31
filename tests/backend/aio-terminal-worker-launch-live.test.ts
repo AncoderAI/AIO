@@ -8,11 +8,11 @@ import { expect, it } from 'vitest'
 import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { TerminalService, type TerminalOwner } from '../../electron/main/terminal'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
-import { createBotClient } from '../../research/tauri-spike/bot-cli'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { createBotClient } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 import { OmpHeadlessExecution } from '../../research/tauri-spike/cli-plugins/omp/headless'
 import { runOmpQueueTask } from '../../research/tauri-spike/cli-plugins/omp/queue-runner'
-import { systemProxyEnvironment } from '../../research/tauri-spike/system-proxy'
+import { systemProxyEnvironment } from '../../research/tauri-spike/platform/system-proxy'
 
 // Set AIO_TERMINAL_REPLAY_QUEUE to a historical queue JSON and set
 // AIO_TERMINAL_REPLAY_CODEX / AIO_TERMINAL_REPLAY_OMP to absolute native executables.

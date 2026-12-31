@@ -1,8 +1,8 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { GitCheckUnavailableError } from '../../research/tauri-spike/git-ancestry'
-import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
+import { GitCheckUnavailableError } from '../../research/tauri-spike/worktrees/git-ancestry'
+import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const roots: string[] = []
 afterEach(async () => {

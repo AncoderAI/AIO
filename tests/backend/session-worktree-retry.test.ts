@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { SessionWorktreeAutomation } from '../../research/tauri-spike/session-worktree-automation'
+import { SessionWorktreeAutomation } from '../../research/tauri-spike/worktrees/session-worktree-automation'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 
 it('leaves a blocked delivery idle until the colliding ignored file is removed', async () => {

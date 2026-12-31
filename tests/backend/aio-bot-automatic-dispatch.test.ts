@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { dispatchFeatures } from '../../research/tauri-spike/named-bot-tasks'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { dispatchFeatures } from '../../research/tauri-spike/bots/named-bot-tasks'
 import { CODING_CLI_IDS, codingCliAdapter, nativeDispatchGuide } from '../../research/tauri-spike/cli-plugins/adapters'
-import type { NamedBotTaskSummary, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
+import type { NamedBotTaskSummary, StartNamedBotTaskInput } from '../../research/tauri-spike/bots/named-bot-tasks'
 import type { BotDispatchAgent } from '../../src/types/api'
 
 const controls: BotControlService[] = []

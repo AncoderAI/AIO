@@ -4,6 +4,6 @@
     "types": ["node", "electron"],
     "paths": { "@/*": ["../../src/*"] }
   },
-  "include": ["./workbench-service.ts", "./bot-cli.ts", "./coding/**/*.ts"],
+  "include": ["./workbench-service.ts", "./bots/bot-cli.ts", "./coding/**/*.ts"],
   "exclude": []
 }

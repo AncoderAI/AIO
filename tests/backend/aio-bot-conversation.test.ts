@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { botConversationOwnerId } from '../../research/tauri-spike/bot-conversation'
+import { botConversationOwnerId } from '../../research/tauri-spike/contracts/bot-conversation'
 
 describe('Bot conversation ownership', () => {
   it('is stable within one authorized workspace and isolated across projects and directories', () => {

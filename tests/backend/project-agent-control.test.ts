@@ -4,17 +4,17 @@ import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bots/bot-cli'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { projectBotConversationId } from '../../research/tauri-spike/contracts/bot-conversation'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 import {
   NamedBotTaskService,
   type NamedBotTaskRun,
   type NamedBotTaskRunner,
   type NamedBotWorkspaceResolver,
-} from '../../research/tauri-spike/named-bot-tasks'
+} from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const controls: BotControlService[] = []
 const taskServices: NamedBotTaskService[] = []

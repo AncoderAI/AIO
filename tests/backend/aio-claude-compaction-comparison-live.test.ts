@@ -13,7 +13,7 @@ import {
   NamedBotTaskService,
   type NamedBotTaskRun,
   type NamedBotTaskRunner,
-} from '../../research/tauri-spike/named-bot-tasks'
+} from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const PHASES = [
   'COMPARISON_PHASE_1: create comparison.txt with exactly phase-1\\n',

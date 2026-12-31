@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises'
 import { measurementFile } from './capture'
 import { withDatabase } from './database'
 import { reconcile } from './dedup'
-import { scopedUsage, type UsageScope } from '../project-bot/usage'
+import { scopedUsage, type UsageScope } from './scoped-usage'
 
 export { recordUsage } from './capture'
 

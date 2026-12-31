@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { FeishuHost } from '../../research/tauri-spike/feishu-host'
-import type { createFeishuTransport, FeishuMessage } from '../../research/tauri-spike/feishu-transport'
+import { FeishuHost } from '../../research/tauri-spike/integrations/feishu/feishu-host'
+import type { createFeishuTransport, FeishuMessage } from '../../research/tauri-spike/integrations/feishu/feishu-transport'
 import type { HeadlessJob } from '../../src/types/api'
 
 function setup() {

@@ -1,5 +1,6 @@
 import type { UsageQuery, UsageResult } from '../../src/types/usage'
-import { projectUsage, type UsageScope } from './project-bot/usage'
+import type { UsageScope } from './usage/scoped-usage'
+import { projectUsage } from './project-bot/usage'
 
 interface UsageHost {
   authorize(): Promise<void>

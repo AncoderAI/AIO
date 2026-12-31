@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { UsageResult } from '../../src/types/usage'
 import { projectUsageAdapter } from '../../research/tauri-spike/project-bot-adapter'
 import type { ProjectUsage } from '../../research/tauri-spike/project-bot/contracts'
-import { projectUsage, type UsageScope } from '../../research/tauri-spike/project-bot/usage'
+import type { UsageScope } from '../../research/tauri-spike/usage/scoped-usage'
+import { projectUsage } from '../../research/tauri-spike/project-bot/usage'
 
 const request = { tool: 'usage', action: 'query', task: 'build' }
 const result: UsageResult = {

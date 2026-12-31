@@ -6,16 +6,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
-import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { projectBotConversationId } from '../../research/tauri-spike/contracts/bot-conversation'
+import { BotConversationIndex } from '../../research/tauri-spike/bots/bot-conversation-index'
 import { type ProjectBotCommand, projectBotQuery } from '../../research/tauri-spike/project-bot-commands'
 import {
   checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope,
 } from '../../research/tauri-spike/project-bot-service'
 import { ProjectBotTerminalView as CurrentTerminalView } from '../../research/tauri-spike/project-bot/terminal-view'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'
-import { ProjectActivity } from '../../research/tauri-spike/project-activity'
+import { ProjectActivity } from '../../research/tauri-spike/projects/project-activity'
 import { ProjectResults } from '../../research/tauri-spike/project-bot/results'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 

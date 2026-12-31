@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, expect, it } from 'vitest'
 
-import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
-import { workflowProvision } from '../../research/tauri-spike/workflow-provision'
+import { AgentWorktreeManager } from '../../research/tauri-spike/worktrees/agent-worktrees'
+import { workflowProvision } from '../../research/tauri-spike/workflows/workflow-provision'
 import type { GitStatus } from '../../src/types/api'
 
 const run = promisify(execFile)

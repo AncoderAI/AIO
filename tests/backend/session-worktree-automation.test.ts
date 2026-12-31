@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SessionWorktreeAutomation } from '../../research/tauri-spike/session-worktree-automation'
-import { TerminalWorktreeDelivery } from '../../research/tauri-spike/terminal-worktree-delivery'
+import { SessionWorktreeAutomation } from '../../research/tauri-spike/worktrees/session-worktree-automation'
+import { TerminalWorktreeDelivery } from '../../research/tauri-spike/terminal/terminal-worktree-delivery'
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
 
 function git(cwd: string, ...args: string[]): string {
@@ -391,7 +391,7 @@ describe('automatic session delivery', () => {
   it('replays a persisted terminal prompt once and skips replay if the delivery already exists', async () => {
     const record = session('terminal-reopen')
     const deliver = vi.fn(async (_record: AgentWorktreeRecord, _commit: string) => undefined)
-    const persist = vi.fn(async (_restoreId: string, _task?: import('../../research/tauri-spike/terminal-worktree-delivery').TerminalPendingTask) => {})
+    const persist = vi.fn(async (_restoreId: string, _task?: import('../../research/tauri-spike/terminal/terminal-worktree-delivery').TerminalPendingTask) => {})
     const first = new TerminalWorktreeDelivery(deliver, () => {}, persist)
     first.attach('old-terminal', record, 'restore-a')
     await first.prepare('old-terminal', 'Continue original task')

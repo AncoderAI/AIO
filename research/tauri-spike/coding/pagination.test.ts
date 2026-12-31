@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { CodingSession } from '../../../src/types/coding'
-import { paginateHeadlessMessages } from '../headless-history'
+import { paginateHeadlessMessages } from '../headless/headless-history'
 import { CodingCliService, type CodingRunner } from './service'
 
 const roots: string[] = []

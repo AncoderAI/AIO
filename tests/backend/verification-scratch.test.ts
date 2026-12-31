@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { createVerificationScratch, recoverVerificationScratch } from '../../research/tauri-spike/verification-scratch'
+import { createVerificationScratch, recoverVerificationScratch } from '../../research/tauri-spike/worktrees/verification-scratch'
 
 it('reclaims interrupted verification only with a matching marker and a dead owner', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aio-scratch-test-'))

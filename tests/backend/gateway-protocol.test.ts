@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { upstreamRequest } from '../../research/tauri-spike/gateway-protocol'
+import { upstreamRequest } from '../../research/tauri-spike/gateway/gateway-protocol'
 
 function jsonResponse(value: unknown) {
   return new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json', 'x-fixture': 'yes' } })

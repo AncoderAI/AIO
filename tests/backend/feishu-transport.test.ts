@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createFeishuTransport, type FeishuMessage } from '../../research/tauri-spike/feishu-transport'
-import { decodeFrame, encodeFrame } from '../../research/tauri-spike/feishu-transport-frame'
+import { createFeishuTransport, type FeishuMessage } from '../../research/tauri-spike/integrations/feishu/feishu-transport'
+import { decodeFrame, encodeFrame } from '../../research/tauri-spike/integrations/feishu/feishu-transport-frame'
 
 class Socket {
   static instances: Socket[] = []

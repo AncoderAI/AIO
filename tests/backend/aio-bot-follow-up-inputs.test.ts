@@ -1,8 +1,8 @@
 import { expect, it, vi } from 'vitest'
-import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
-import type { NamedBotTaskSummary } from '../../research/tauri-spike/named-bot-tasks'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
+import type { NamedBotTaskSummary } from '../../research/tauri-spike/bots/named-bot-tasks'
 import type { CodingSession } from '../../src/types/coding'
 
 it.each([0, 60_000])('returns from a named task wait with deadline %i when the Bot receives a follow-up', async (deadline) => {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { mergeProjectMemory, projectMemory } from '../../research/tauri-spike/project-memory'
+import { mergeProjectMemory, projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
 
 let home: string
 let db: string
@@ -47,7 +47,7 @@ it('persists Markdown across restarts and isolates reads, updates and deletes by
   const put = { action: 'put', path, content }
   const read = { action: 'read', path }
   execFileSync(process.execPath, ['--input-type=module', '-e', `
-    import { projectMemory } from './research/tauri-spike/project-memory.ts'
+    import { projectMemory } from './research/tauri-spike/project-memory/project-memory.ts'
     projectMemory(process.argv[1], 'a', JSON.parse(process.argv[2]))
   `, db, JSON.stringify(put)])
   expect(run(read)).toEqual({ path, content, version: 1, updatedAt: expect.any(Number) })

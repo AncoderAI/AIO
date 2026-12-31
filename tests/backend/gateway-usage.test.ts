@@ -132,13 +132,13 @@ it('preloads the observer in the built-in gateway and preserves gateway authenti
   try {
     await build({
       entryPoints: {
-        service: join(entry, 'gateway-service.ts'),
+        service: join(entry, 'gateway/gateway-service.ts'),
         'gateway-usage': join(entry, 'usage/gateway-preload.ts'),
-        'gateway-runtime': join(entry, 'gateway-runtime.ts'),
+        'gateway-runtime': join(entry, 'gateway/gateway-runtime.ts'),
       },
       outdir: profile, outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs',
     })
-    const { LlmGatewayService } = createRequire(import.meta.url)(servicePath) as typeof import('../../research/tauri-spike/gateway-service')
+    const { LlmGatewayService } = createRequire(import.meta.url)(servicePath) as typeof import('../../research/tauri-spike/gateway/gateway-service')
     const service = new LlmGatewayService(profile, profile)
     await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
     const address = upstream.address()

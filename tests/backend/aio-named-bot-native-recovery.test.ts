@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from '../../research/tauri-spike/named-bot-native-recovery'
+import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from '../../research/tauri-spike/bots/named-bot-native-recovery'
 
 const directories: string[] = []
 afterEach(async () => {

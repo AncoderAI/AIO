@@ -3,8 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/bots/named-bot-tasks'
 
 it('pairs the external CLI with the real control service and isolates task ownership', async () => {
   const home = await mkdtemp(join(tmpdir(), 'aio-cli-'))

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, it } from 'vitest'
-import { OmpTerminalModelSwitch } from '../../research/tauri-spike/omp-terminal-model-switch'
+import { OmpTerminalModelSwitch } from '../../research/tauri-spike/cli-plugins/omp/omp-terminal-model-switch'
 
 it.runIf(process.env.AIO_RUN_OMP_MODEL_SWITCH === '1')('hot switches the same interactive OMP process after the active request', async () => {
   const binary = process.env.AIO_REAL_OMP_BINARY ?? execFileSync(process.platform === 'win32' ? 'where.exe' : 'which', ['omp'], { encoding: 'utf8' }).trim().split(/\r?\n/)[0]

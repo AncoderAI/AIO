@@ -1,5 +1,5 @@
 import type { BotDispatchAgent, BotDispatchModel, HeadlessProvider } from '../../../src/types/api'
-import type { NamedBotTaskService } from '../named-bot-tasks'
+import type { NamedBotTaskService } from '../bots/named-bot-tasks'
 import { isProjectSessionId } from './commands'
 
 type Scope = { projectId: string; cwd: string; ownerId: string }

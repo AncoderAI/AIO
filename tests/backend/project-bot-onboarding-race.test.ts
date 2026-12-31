@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { initializeProject } from '../../research/tauri-spike/project-bot/onboarding'
-import { projectMemory } from '../../research/tauri-spike/project-memory'
-import { manageProjectMemory } from '../../research/tauri-spike/project-memory-module'
+import { projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
+import { manageProjectMemory } from '../../research/tauri-spike/project-memory/project-memory-module'
 
 it('PB09 preserves a deletion after the last history read and allows manual recreation', async () => {
   const root = await mkdtemp(join(tmpdir(), 'aio-onboarding-'))

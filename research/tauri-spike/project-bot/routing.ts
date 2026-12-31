@@ -1,5 +1,5 @@
 import type { BotDispatchAgent, BotDispatchModel, HeadlessProvider } from '../../../src/types/api'
-import { defaultBotModel } from '../bot-model'
+import { defaultBotModel } from '../contracts/bot-model'
 import { codexInputRate } from '../usage/pricing'
 import { runSkill } from './tools'
 

@@ -7,8 +7,8 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { createGitWorktree } from '../../electron/main/git'
-import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
-import { projectWorktreeDirectory } from '../../research/tauri-spike/project-worktree-directory'
+import { AgentWorktreeManager } from '../../research/tauri-spike/worktrees/agent-worktrees'
+import { projectWorktreeDirectory } from '../../research/tauri-spike/worktrees/project-worktree-directory'
 import type { GitFileChange, GitStatus, ProjectRecord } from '../../src/types/api'
 
 const run = promisify(execFile)

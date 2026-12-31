@@ -4,15 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 import {
   NamedBotTaskService,
   type NamedBotTaskAgent,
   type NamedBotTaskRun,
   type NamedBotTaskRunner,
   type NamedBotWorkspaceResolver,
-} from '../../research/tauri-spike/named-bot-tasks'
+} from '../../research/tauri-spike/bots/named-bot-tasks'
 import type { CodingSession } from '../../src/types/coding'
 
 const AGENTS = ['omp', 'claude', 'codex'] as const

@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { projectMemory } from '../../research/tauri-spike/project-memory'
-import { extractProjectMemory } from '../../research/tauri-spike/project-memory-extract'
-import { memorySettings } from '../../research/tauri-spike/project-memory-settings'
+import { projectMemory } from '../../research/tauri-spike/project-memory/project-memory'
+import { extractProjectMemory } from '../../research/tauri-spike/project-memory/project-memory-extract'
+import { memorySettings } from '../../research/tauri-spike/project-memory/project-memory-settings'
 
 let home: string
 let db: string

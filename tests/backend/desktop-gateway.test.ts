@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { runGateway } from '../../research/tauri-spike/gateway-runtime'
+import { runGateway } from '../../research/tauri-spike/gateway/gateway-runtime'
 
 it('shares no caller credentials with upstreams, fails over, rotates and follows atomic config replacements', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'aio-native-gateway-'))

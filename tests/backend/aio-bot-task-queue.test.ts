@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { BotTaskQueue, type BotQueueDispatch } from '../../research/tauri-spike/bot-task-queue'
+import { BotTaskQueue, type BotQueueDispatch } from '../../research/tauri-spike/bots/bot-task-queue'
 
 const directories: string[] = []
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import type { ProcessResult } from '../../electron/main/process-utils'
-import { assertGitAncestor, GitCheckUnavailableError } from '../../research/tauri-spike/git-ancestry'
+import { assertGitAncestor, GitCheckUnavailableError } from '../../research/tauri-spike/worktrees/git-ancestry'
 
 function outcome(overrides: Partial<ProcessResult> = {}): ProcessResult {
   return {

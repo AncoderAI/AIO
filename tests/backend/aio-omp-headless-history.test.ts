@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest'
 import type { HeadlessSession, HeadlessSessionSummary, TranscriptMessage } from '../../src/types/api'
 import { buildAgentHandoffPrompt, buildBotHandoffPrompt, buildBotRecoveryPrompt } from '../../src/lib/bot-handoff'
 import { predictionPrompt } from '../../src/lib/prediction-protocol'
-import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript, ompHeadlessTranscriptPage } from '../../research/tauri-spike/headless-history'
+import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript, ompHeadlessTranscriptPage } from '../../research/tauri-spike/headless/headless-history'
 
 function ompBucket(cwd: string, legacy = false): string {
   const encoded = cwd.replace(/[:\\/]/g, '-')

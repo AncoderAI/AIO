@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import type { HeadlessJob } from '../../src/types/api'
-import { waitForConflictResolver } from '../../research/tauri-spike/worktree-conflict-resolver'
+import { waitForConflictResolver } from '../../research/tauri-spike/worktrees/worktree-conflict-resolver'
 
 const job: HeadlessJob = { id: 'resolver', pluginId: 'pi', role: 'bot', status: 'running', text: '' }
 

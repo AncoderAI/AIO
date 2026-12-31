@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   listUnassignedIntegrations,
   releaseUnassignedIntegration,
-} from '../../research/tauri-spike/unassigned-integrations'
+} from '../../research/tauri-spike/worktrees/unassigned-integrations'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 
 const roots: string[] = []

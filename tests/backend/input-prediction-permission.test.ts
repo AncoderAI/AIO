@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 import { predictClaudeInput } from '../../research/tauri-spike/cli-plugins/claude/prediction'
 import type { CodingSession } from '../../src/types/coding'
 

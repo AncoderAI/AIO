@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { AdaptiveCapacityController, CapacityLeaseYieldConflict } from '../../research/tauri-spike/adaptive-capacity'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { AdaptiveCapacityController, CapacityLeaseYieldConflict } from '../../research/tauri-spike/platform/adaptive-capacity'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 
 const pool = () => new AdaptiveCapacityController({
   getConfiguredLimit: () => 1,

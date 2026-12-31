@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { detectSystemProxy, parseWindowsProxyServer, systemProxyEnvironment } from '../../research/tauri-spike/system-proxy'
+import { detectSystemProxy, parseWindowsProxyServer, systemProxyEnvironment } from '../../research/tauri-spike/platform/system-proxy'
 
 const registry = (values: Record<string, string>) => (name: string) => values[name] ?? ''
 

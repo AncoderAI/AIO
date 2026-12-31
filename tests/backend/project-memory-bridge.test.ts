@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { parseBotCliArgs, runBotCli } from '../../research/tauri-spike/bot-cli'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { parseBotCliArgs, runBotCli } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 
 const active: BotControlService[] = []
 afterEach(async () => { await Promise.all(active.splice(0).map((service) => service.stop())) })

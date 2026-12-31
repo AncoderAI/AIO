@@ -54,7 +54,7 @@ test('R4 renamed execution state preserves historical turns, routing evidence an
   const root = await scratch(t)
   const original = await bundle(root, 'original')
   const updated = await bundle(root, 'updated', {
-    'named-bot-tasks.ts': renameIdle,
+    'bots/named-bot-tasks.ts': renameIdle,
   })
   const ownerId = 'project:fixture'
   const path = join(root, 'tasks.json')
@@ -268,11 +268,11 @@ async function bundle(root, name, changes = {}, define = undefined) {
     stdin: {
       resolveDir: spike, loader: 'ts',
       contents: `
-        export { BotControlService } from './bot-control'
-        export { runBotCli } from './bot-cli'
-        export { projectBotConversationId } from './bot-conversation'
-        export { NamedBotTaskService } from './named-bot-tasks'
-        export { ProjectActivity } from './project-activity'
+        export { BotControlService } from './bots/bot-control'
+        export { runBotCli } from './bots/bot-cli'
+        export { projectBotConversationId } from './contracts/bot-conversation'
+        export { NamedBotTaskService } from './bots/named-bot-tasks'
+        export { ProjectActivity } from './projects/project-activity'
         export { ProjectBotControl, assertTakeoverGeneration } from './project-bot/control'
         export { ProjectBotLifecycle } from './project-bot/lifecycle'
         export { ProjectResults } from './project-bot/results'

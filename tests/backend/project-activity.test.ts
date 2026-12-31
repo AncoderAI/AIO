@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { ProjectActivity } from '../../research/tauri-spike/project-activity'
+import { ProjectActivity } from '../../research/tauri-spike/projects/project-activity'
 
 describe('ProjectActivity', () => {
   it('resets a previous process cursor even after the journal has refilled', () => {

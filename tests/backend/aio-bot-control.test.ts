@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Readable } from 'node:stream'
-import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
-import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
-import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bots/bot-control'
+import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const active: BotControlService[] = []
 afterEach(async () => { await Promise.all(active.splice(0).map((service) => service.stop())) })

@@ -9,7 +9,7 @@ const esbuild = require(require.resolve('esbuild', { paths: [dirname(require.res
 const root = dirname(fileURLToPath(import.meta.url))
 
 export async function buildMemory(directory) {
-  const entry = join(root, 'project-memory-module.ts')
+  const entry = join(root, 'project-memory/project-memory-module.ts')
   const source = await readFile(entry, 'utf8')
   const version = /^export const version = '([\d.]+)'/m.exec(source)?.[1]
   const api = /^export const apiVersion = (\d+)/m.exec(source)?.[1]

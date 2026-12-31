@@ -9,7 +9,7 @@ import { canonicalSessionPath } from '../../../../electron/main/session-paths'
 import { PRIME_THINKING_LEVELS, type PrimeEventEnvelope, type PromptImage, type RuntimeInfo } from '../../../../src/types/api'
 import { fileToolDetails } from '../../../../src/lib/coding-activities'
 import { isRecord } from '../../../../electron/main/validation'
-import type { HeadlessOmpUpdate, OmpStartReceipt } from '../../headless-service'
+import type { HeadlessOmpUpdate, OmpStartReceipt } from '../../headless/headless-service'
 
 interface OmpSessionMetadata { projectPath: string }
 

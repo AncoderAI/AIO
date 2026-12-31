@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
-import { browserScript, page } from '../../research/tauri-spike/remote-service-browser'
+import { browserScript, page } from '../../research/tauri-spike/remote/remote-service-browser'
 import { RemotePanel } from '../../src/components/RemotePanel'
 
 it('manages the current project and hides its pairing code on project switch', async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createCodingEventBridge } from '../../research/tauri-spike/coding-event-bridge'
+import { createCodingEventBridge } from '../../research/tauri-spike/coding/coding-event-bridge'
 import type { CodingSession } from '../../src/types/coding'
 
 function session(id: string): CodingSession {

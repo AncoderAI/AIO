@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { build } from 'esbuild'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
 import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
-import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
+import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway/gateway-service'
 
 const directories: string[] = []
 const servers: Server[] = []
@@ -26,7 +26,7 @@ async function tempService() {
 
 async function buildGatewayRuntime(directory: string) {
   await build({
-    entryPoints: [join(process.cwd(), 'research/tauri-spike/gateway-runtime.ts')],
+    entryPoints: [join(process.cwd(), 'research/tauri-spike/gateway/gateway-runtime.ts')],
     outfile: join(directory, 'gateway-runtime.cjs'),
     bundle: true,
     platform: 'node',

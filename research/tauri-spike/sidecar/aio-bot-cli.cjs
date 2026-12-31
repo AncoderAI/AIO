@@ -30,16 +30,6 @@ var init_define_AIO_PROJECT_TOOLS = __esm({
   }
 });
 
-// electron/main/validation.ts
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-var init_validation = __esm({
-  "electron/main/validation.ts"() {
-    init_define_AIO_PROJECT_TOOLS();
-  }
-});
-
 // research/tauri-spike/cli-plugins/claude/command.ts
 function schemaPrefix(input) {
   let depth = 0;
@@ -223,6 +213,16 @@ var init_process_utils = __esm({
       pendingLimitError: () => new Error(`Process queue limit of ${PROCESS_QUEUE_LIMIT} exceeded`),
       closedError: () => new Error("Process admission is closed during shutdown")
     });
+  }
+});
+
+// electron/main/validation.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+var init_validation = __esm({
+  "electron/main/validation.ts"() {
+    init_define_AIO_PROJECT_TOOLS();
   }
 });
 
@@ -977,7 +977,7 @@ var init_coding = __esm({
   }
 });
 
-// research/tauri-spike/system-proxy.ts
+// research/tauri-spike/platform/system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1033,7 +1033,7 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "research/tauri-spike/system-proxy.ts"() {
+  "research/tauri-spike/platform/system-proxy.ts"() {
     init_define_AIO_PROJECT_TOOLS();
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
@@ -1970,7 +1970,7 @@ var init_coding2 = __esm({
   }
 });
 
-// research/tauri-spike/bot-cli.ts
+// research/tauri-spike/bots/bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1982,10 +1982,14 @@ __export(bot_cli_exports, {
 module.exports = __toCommonJS(bot_cli_exports);
 init_define_AIO_PROJECT_TOOLS();
 var import_node_crypto3 = require("node:crypto");
+var import_promises4 = require("node:fs/promises");
+var import_node_http = require("node:http");
 
-// research/tauri-spike/named-bot-tasks.ts
+// research/tauri-spike/contracts/continuation-id.ts
 init_define_AIO_PROJECT_TOOLS();
-init_validation();
+function isContinuationId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+}
 
 // research/tauri-spike/cli-plugins/adapters.ts
 init_define_AIO_PROJECT_TOOLS();
@@ -2505,24 +2509,6 @@ function codingCliAdapter(value) {
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
-// research/tauri-spike/git-ancestry.ts
-init_define_AIO_PROJECT_TOOLS();
-
-// research/tauri-spike/named-bot-workspace.ts
-init_define_AIO_PROJECT_TOOLS();
-init_process_utils();
-
-// research/tauri-spike/named-bot-tasks.ts
-function isContinuationId(value) {
-  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
-}
-var MAX_RESULT_BYTES = 1024 * 1024;
-var MAX_WAIT_MS = 24 * 60 * 6e4;
-
-// research/tauri-spike/bot-cli.ts
-var import_promises4 = require("node:fs/promises");
-var import_node_http = require("node:http");
-
 // research/tauri-spike/project-bot/commands.ts
 init_define_AIO_PROJECT_TOOLS();
 var PROJECT_BOT_COMMANDS = [
@@ -2589,7 +2575,7 @@ function projectAttachmentIds(value) {
   return value;
 }
 
-// research/tauri-spike/bot-cli.ts
+// research/tauri-spike/bots/bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
 var MAX_BODY_BYTES = 128 * 1024;

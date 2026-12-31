@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { autoStartGateway } from '../../research/tauri-spike/gateway-autostart'
+import { autoStartGateway } from '../../research/tauri-spike/gateway/gateway-autostart'
 
 describe('gateway auto-start', () => {
   it('starts the gateway and refreshes connected agents', async () => {

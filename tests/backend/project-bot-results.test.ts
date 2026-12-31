@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { ProjectActivity } from '../../research/tauri-spike/project-activity'
+import { ProjectActivity } from '../../research/tauri-spike/projects/project-activity'
 import { overviewPage, projectIdForTaskOwner, ProjectResults } from '../../research/tauri-spike/project-bot/results'
 import type { BotRecoveryResult, HeadlessJob } from '../../src/types/api'
 

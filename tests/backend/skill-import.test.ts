@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { importSkills } from '../../research/tauri-spike/skill-import'
+import { importSkills } from '../../research/tauri-spike/skills/skill-import'
 
 const roots: string[] = []
 async function root(): Promise<string> {

@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { AdaptiveCapacityController, type CapacityLease } from '../../research/tauri-spike/adaptive-capacity'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
+import { AdaptiveCapacityController, type CapacityLease } from '../../research/tauri-spike/platform/adaptive-capacity'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const directories: string[] = []
 const controls: BotControlService[] = []
@@ -170,10 +170,10 @@ it('binds a named worker lease to its delegated child-task waits', async () => {
     task: 'parent', agent: 'codex' as const, cwd: 'D:\\workspace', projectId: 'project', status: 'idle' as const,
     generation: 1, createdAt: '2026-12-11T00:00:00.000Z', updatedAt: '2026-12-11T00:00:01.000Z',
   }
-  let startInput: import('../../research/tauri-spike/named-bot-tasks').StartNamedBotTaskInput | undefined
+  let startInput: import('../../research/tauri-spike/bots/named-bot-tasks').StartNamedBotTaskInput | undefined
   const namedTasks = {
     list: vi.fn(async () => [summary]), get: vi.fn(async () => summary), wait: vi.fn(async () => summary),
-    start: vi.fn(async (_owner: string, _cwd: string, _project: string | undefined, input: import('../../research/tauri-spike/named-bot-tasks').StartNamedBotTaskInput) => {
+    start: vi.fn(async (_owner: string, _cwd: string, _project: string | undefined, input: import('../../research/tauri-spike/bots/named-bot-tasks').StartNamedBotTaskInput) => {
       startInput = input
       return summary
     }),

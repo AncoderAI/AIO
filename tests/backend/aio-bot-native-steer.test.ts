@@ -1,10 +1,10 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { createBotClient } from '../../research/tauri-spike/bot-cli'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
-import { HeadlessService } from '../../research/tauri-spike/headless-service'
-import type { NamedBotTaskSummary } from '../../research/tauri-spike/named-bot-tasks'
+import { createBotClient } from '../../research/tauri-spike/bots/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
+import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
+import type { NamedBotTaskSummary } from '../../research/tauri-spike/bots/named-bot-tasks'
 import type { CodingSession } from '../../src/types/coding'
 
 const cwd = process.cwd()

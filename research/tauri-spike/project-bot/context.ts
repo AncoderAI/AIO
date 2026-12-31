@@ -1,7 +1,7 @@
 import type { BotRecoveryResult } from '../../../src/types/api'
 import { receiptState } from './task-receipts'
 import { projectReceiptGroups } from '../../../src/lib/project-bot'
-import type { memorySettings } from '../project-memory-settings'
+import type { memorySettings } from '../project-memory/project-memory-settings'
 
 declare const AIO_PROJECT_CONTEXT_SKILL: string
 

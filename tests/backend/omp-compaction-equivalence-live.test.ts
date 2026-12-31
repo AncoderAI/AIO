@@ -10,10 +10,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { AgentRpcManager, OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc'
 import { TerminalService, type TerminalOwner } from '../../electron/main/terminal'
 import type { TerminalDataEvent } from '../../src/types/api'
-import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { BotControlService } from '../../research/tauri-spike/bots/bot-control'
 import { ompAdapter } from '../../research/tauri-spike/cli-plugins/omp/adapter'
 import { OmpHeadlessExecution } from '../../research/tauri-spike/cli-plugins/omp/headless'
-import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
+import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const enabled = process.env.AIO_RUN_REAL_OMP_COMPACTION_COMPARE === '1'
 const suite = enabled ? describe : describe.skip

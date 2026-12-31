@@ -23,7 +23,7 @@ Claude Code Bot 派发 OMP 开发任务后，只调用一次本地等待命令�
 
 ## 实现
 
-1. 扩展现有 [Bot 控制服务](../../research/tauri-spike/bot-control.ts)，按 Bot 会话、终端 ID 和派发 ID 查询事件。复用本地事件唤醒机制。保留目标任务的终态，避免重复等待时丢失结果。其他任务的事件继续留给原消费者。
+1. 扩展现有 [Bot 控制服务](../../research/tauri-spike/bots/bot-control.ts)，按 Bot 会话、终端 ID 和派发 ID 查询事件。复用本地事件唤醒机制。保留目标任务的终态，避免重复等待时丢失结果。其他任务的事件继续留给原消费者。
 2. 在 [Bot CLI](../../research/tauri-spike/sidecar/aio-bot-cli.cjs) 增加 `wait`。同一个本地 Node 进程按剩余时间发起最多 25 秒的长轮询。空结果和进度事件继续等待。收到终态或达到总时限后，只向 stdout 输出一条 JSON。
 3. 更新 [Bot 执行指南](../../assets/aio-skills/aio-bot/SKILL.md)，让 OMP 完成时上报本次派发的终态。Claude 收到完成结果后再派发 Codex 审核。审核要求修改时重新派发 OMP 并等待，通过后提交 Git，再处理下一项。
 

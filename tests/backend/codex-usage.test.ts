@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { listSubscriptionUsage, mergeSubscriptionUsage, readCodexUsage } from '../../research/tauri-spike/codex-usage'
+import { listSubscriptionUsage, mergeSubscriptionUsage, readCodexUsage } from '../../research/tauri-spike/usage/codex-usage'
 import type { SubscriptionUsage } from '../../src/types/api'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))

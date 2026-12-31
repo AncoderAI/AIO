@@ -5,8 +5,8 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
-import { botConversationOwnerId } from '../../research/tauri-spike/bot-conversation'
+import { BotConversationIndex } from '../../research/tauri-spike/bots/bot-conversation-index'
+import { botConversationOwnerId } from '../../research/tauri-spike/contracts/bot-conversation'
 import { projectTaskOwner } from '../../research/tauri-spike/project-bot/agent-access'
 import { metadataPath } from '../../research/tauri-spike/project-bot/tools'
 import { writeProjectState } from '../../research/tauri-spike/project-bot/lifecycle'
@@ -125,7 +125,7 @@ async function buildSidecars(directory: string, inject: string[] = []): Promise<
     inject,
     entryPoints: {
       'workbench-service': resolve('research/tauri-spike/workbench-service.ts'),
-      'aio-bot-cli': resolve('research/tauri-spike/bot-cli.ts'),
+      'aio-bot-cli': resolve('research/tauri-spike/bots/bot-cli.ts'),
     },
     outdir: output,
     outExtension: { '.js': '.cjs' },
@@ -423,7 +423,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     const root = await mkdtemp(join(tmpdir(), 'pb08-stop-'))
     try {
       const fault = join(root, 'stop-fault.ts')
-      const control = resolve('research/tauri-spike/bot-control.ts')
+      const control = resolve('research/tauri-spike/bots/bot-control.ts')
       await writeFile(fault, `
         import { BotControlService } from ${JSON.stringify(control)}
         const stop = BotControlService.prototype.stop

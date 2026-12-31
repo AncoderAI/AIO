@@ -4,15 +4,15 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { expect, it, vi } from 'vitest'
-import { WorkflowEngine } from '../../research/tauri-spike/workflow-engine'
-import { WorkflowStore } from '../../research/tauri-spike/workflow-store'
+import { WorkflowEngine } from '../../research/tauri-spike/workflows/workflow-engine'
+import { WorkflowStore } from '../../research/tauri-spike/workflows/workflow-store'
 
 it('does not replay after host death while its detached executor is still alive', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aio-workflow-orphan-'))
   const file = join(cwd, 'workflow.sqlite')
   const stop = join(cwd, 'stop')
   const scope = { projectId: 'owner', cwd }
-  const moduleUrl = pathToFileURL(resolve('research/tauri-spike/workflow-engine.ts')).href
+  const moduleUrl = pathToFileURL(resolve('research/tauri-spike/workflows/workflow-engine.ts')).href
   const worker = `const fs = require('node:fs')
     setInterval(() => { if (fs.existsSync(${JSON.stringify(stop)})) process.exit(0) }, 30)
     setTimeout(() => process.exit(1), 15000)`
@@ -103,7 +103,7 @@ it.each([false, true])('recovers a terminated process with dispatched=%s despite
   const cwd = mkdtempSync(join(tmpdir(), 'aio-workflow-crash-'))
   const file = join(cwd, 'workflow.sqlite')
   const scope = { projectId: 'owner', cwd }
-  const moduleUrl = pathToFileURL(resolve('research/tauri-spike/workflow-engine.ts')).href
+  const moduleUrl = pathToFileURL(resolve('research/tauri-spike/workflows/workflow-engine.ts')).href
   try {
     const child = spawnSync(process.execPath, ['--experimental-transform-types', '--input-type=module', '-e', `
       import { registerHooks } from 'node:module'

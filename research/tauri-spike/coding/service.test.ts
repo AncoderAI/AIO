@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { CodingDelta, CodingSession } from '../../../src/types/coding'
 import { CodingCliService, detectCodingExecutable, type CodingRunner } from './service'
-import { HeadlessService } from '../headless-service'
+import { HeadlessService } from '../headless/headless-service'
 
 const testService = async (run: CodingRunner, opts: { available?: boolean; retention?: number } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), 'aio-coding-'))

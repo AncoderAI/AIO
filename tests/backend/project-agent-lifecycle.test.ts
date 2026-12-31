@@ -8,7 +8,7 @@ import {
   type NamedBotTaskRun,
   type NamedBotTaskRunner,
   NamedBotTaskService,
-} from '../../research/tauri-spike/named-bot-tasks'
+} from '../../research/tauri-spike/bots/named-bot-tasks'
 
 const services: NamedBotTaskService[] = []
 const roots: string[] = []

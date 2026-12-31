@@ -167,7 +167,7 @@ jobs:
           app="$(find "$mount" -maxdepth 1 -type d -name '*.app' -print -quit)"
           test -n "$app"
           codesign --verify --deep --strict "$app"
-          node research/tauri-spike/verify-macos-package.mjs "$app"
+          node research/tauri-spike/verification/verify-macos-package.mjs "$app"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: aio-tauri-macos-${{ matrix.arch }}
