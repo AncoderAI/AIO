@@ -17,10 +17,11 @@ use std::{
     path::{Path, PathBuf},
     process,
     ptr::{from_ref, null, null_mut},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+    Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{
         Authorization::*,
         Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
@@ -41,6 +42,12 @@ fn probe() {
         return;
     };
     assert!(fs::File::open(env::current_exe().unwrap()).is_ok());
+    if env::var_os("PROBE_HOLD").is_some() {
+        let held = fs::File::open(&path).unwrap();
+        held.lock().unwrap();
+        thread::sleep(Duration::from_secs(60));
+        panic!("fixture outlived its job");
+    }
     if let Some(own) = env::var_os("PROBE_OWN") {
         let expected = env::var("PROBE_EXPECTED").unwrap();
         assert_eq!(fs::read(&own).unwrap(), expected.as_bytes());
@@ -208,9 +215,34 @@ fn check_token(process: &OwnedHandle, sid: PSID) {
 enum Probe<'a> {
     Loopback(SocketAddr),
     Project(&'a Path, &'a str),
+    Hold,
 }
 
-fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
+// Drop the kill-on-close job before waiting for the image to be released,
+// including when a launch check or test assertion panics.
+struct Running {
+    job: PluginJob,
+    root: Root,
+}
+
+struct Root(OwnedHandle);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let status = unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5000) };
+        if !thread::panicking() {
+            assert_eq!(status, WAIT_OBJECT_0);
+        }
+    }
+}
+
+impl Running {
+    fn wait(self) -> Outcome {
+        self.job.wait(&self.root.0).unwrap()
+    }
+}
+
+fn start(exe: &Path, private: &Path, probe: &Probe<'_>, sid: PSID) -> Running {
     let job = PluginJob::new(128 << 20, Duration::from_secs(45)).unwrap();
     let handle = job.handle().as_raw_handle();
     let caps = SECURITY_CAPABILITIES {
@@ -224,6 +256,7 @@ fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
         .chain([0])
         .collect();
     match probe {
+        Probe::Hold => block.extend(wide("PROBE_HOLD=1")),
         Probe::Loopback(addr) => block.extend(wide(format!("PROBE_ADDR={addr}"))),
         Probe::Project(own, expected) => {
             block.extend("PROBE_OWN=".encode_utf16());
@@ -247,8 +280,7 @@ fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
     block.extend("SystemRoot=".encode_utf16());
     block.extend_from_slice(&root[..=n]);
     block.push(0);
-    let image = exe;
-    let exe = wide(image);
+    let exe = wide(exe);
     let cwd = wide(dir);
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -297,27 +329,36 @@ fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
         let error = io::Error::last_os_error();
         DeleteProcThreadAttributeList(list);
         assert!(ok, "create supervised AppContainer: {error}");
-        let process = OwnedHandle::from_raw_handle(info.hProcess);
-        let thread = OwnedHandle::from_raw_handle(info.hThread);
-        check_token(&process, sid);
-        job.check_launch(&process).unwrap();
-        let unix_ms = || {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
+        let running = Running {
+            job,
+            root: Root(OwnedHandle::from_raw_handle(info.hProcess)),
         };
-        let start = unix_ms();
+        let thread = OwnedHandle::from_raw_handle(info.hThread);
+        check_token(&running.root.0, sid);
+        running.job.check_launch(&running.root.0).unwrap();
         assert_eq!(ResumeThread(thread.as_raw_handle()), 1);
-        let outcome = job.wait(&process).unwrap();
-        if let Probe::Loopback(addr) = probe {
-            eprintln!(
-                "TCP {addr} pid={} image={image:?} sid={} window_unix_ms={start}..{} outcome={outcome:?}",
-                info.dwProcessId, sid_string(sid), unix_ms()
-            );
-        }
-        outcome
+        running
     }
+}
+
+fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
+    let unix_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let begin = unix_ms();
+    let running = start(exe, private, &probe, sid);
+    let pid = unsafe { GetProcessId(running.root.0.as_raw_handle()) };
+    let outcome = running.wait();
+    if let Probe::Loopback(addr) = probe {
+        eprintln!(
+            "TCP {addr} pid={pid} image={exe:?} sid={} window_unix_ms={begin}..{} outcome={outcome:?}",
+            sid_string(sid), unix_ms()
+        );
+    }
+    outcome
 }
 
 #[test]
@@ -396,20 +437,80 @@ fn check_isolation(ip: IpAddr) {
     }
 }
 
+fn sentinel(dir: &Scratch, sid: &str, contents: &str) -> PathBuf {
+    let path = dir.0.join("private");
+    create_file(&path, &format!("D:P(A;;FA;;;OW)(A;;GR;;;{sid})"))
+        .write_all(contents.as_bytes())
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+    path
+}
+
+fn assert_running(instance: &Running, path: &Path) {
+    // Only the resumed fixture locks this instance-specific file.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let file = fs::File::open(path).unwrap();
+    loop {
+        match file.try_lock() {
+            Ok(()) => file.unlock().unwrap(),
+            Err(fs::TryLockError::WouldBlock) => break,
+            Err(e) => panic!("check {path:?}: {e}"),
+        }
+        assert!(Instant::now() < deadline, "fixture never held {path:?}");
+        assert_eq!(
+            unsafe { WaitForSingleObject(instance.root.0.as_raw_handle(), 10) },
+            WAIT_TIMEOUT,
+            "fixture exited before holding {path:?}"
+        );
+    }
+    assert_eq!(
+        unsafe { WaitForSingleObject(instance.root.0.as_raw_handle(), 0) },
+        WAIT_TIMEOUT
+    );
+}
+
+#[test]
+fn revoking_a_running_container_leaves_the_other_running() {
+    let (a, dir_a, sid_a) = fixture("revokeA");
+    let (b, dir_b, sid_b) = fixture("revokeB");
+    assert_ne!(sid_a, sid_b);
+    let file_a = sentinel(&dir_a, &sid_a, "A");
+    let file_b = sentinel(&dir_b, &sid_b, "B");
+    let first = start(&dir_a.0.join("probe.exe"), &file_a, &Probe::Hold, a.0);
+    let second = start(&dir_b.0.join("probe.exe"), &file_b, &Probe::Hold, b.0);
+    assert_running(&first, &file_a);
+    assert_running(&second, &file_b);
+
+    let revoke_a = first.job.revoker();
+    let revoke_a = thread::spawn(move || {
+        assert!(revoke_a.revoke().unwrap());
+        assert!(!revoke_a.revoke().unwrap());
+        revoke_a
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        unsafe { WaitForSingleObject(first.root.0.as_raw_handle(), 5000) },
+        WAIT_OBJECT_0
+    );
+    assert_eq!(first.wait(), Outcome::Revoked);
+    assert!(!revoke_a.revoke().unwrap());
+    assert_eq!(fs::read(&file_a).unwrap(), b"A");
+    assert_running(&second, &file_b);
+
+    let revoke_b = second.job.revoker();
+    assert!(revoke_b.revoke().unwrap());
+    assert_eq!(second.wait(), Outcome::Revoked);
+    assert!(!revoke_b.revoke().unwrap());
+    assert_eq!(fs::read(&file_b).unwrap(), b"B");
+}
+
 #[test]
 fn project_files_are_isolated_across_projects_and_identity_rotation() {
     let (a, dir_a, sid_a) = fixture("a");
     let (b, dir_b, sid_b) = fixture("b");
     assert_ne!(sid_a, sid_b);
 
-    let sentinel = |dir: &Scratch, sid: &str, contents: &str| {
-        let path = dir.0.join("private");
-        create_file(&path, &format!("D:P(A;;FA;;;OW)(A;;GR;;;{sid})"))
-            .write_all(contents.as_bytes())
-            .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
-        path
-    };
     let check = |container: &Container, own: &Path, expected: &str, other: &Path| {
         let exe = own.with_file_name("probe.exe");
         assert_eq!(

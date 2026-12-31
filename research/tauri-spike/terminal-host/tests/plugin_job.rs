@@ -189,6 +189,7 @@ fn check(processes: &[&OwnedHandle], exited: bool) {
 #[test]
 fn timeout_reaps_only_its_own_tree() {
     let other = PluginJob::new(128 * MIB, LONG).unwrap();
+    let retained = other.revoker();
     let (sibling, id) = start(&other, "live_tree");
     let (child, id) = descendant(id);
     let (leaf, _) = descendant(id);
@@ -211,6 +212,69 @@ fn timeout_reaps_only_its_own_tree() {
     check(&[&sibling, &child, &leaf], false);
     drop(other);
     check(&[&sibling, &child, &leaf], true);
+    assert!(!retained.revoke().unwrap());
+}
+
+#[test]
+fn revoke_interrupts_wait_and_spares_sibling_and_replacement() {
+    let other = PluginJob::new(128 * MIB, LONG).unwrap();
+    let (sibling, id) = start(&other, "live_tree");
+    let (child, id) = descendant(id);
+    let (leaf, _) = descendant(id);
+    let job = PluginJob::new(128 * MIB, LONG).unwrap();
+    let revoker = job.revoker();
+    let second = job.revoker();
+    let (root, id) = start(&job, "live_tree");
+    let begin = Instant::now();
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| job.wait(&root));
+        let (a, id) = descendant(id);
+        let (b, _) = descendant(id);
+        check(&[&root, &a, &b], false);
+        assert!(!waiter.is_finished());
+        assert!(revoker.revoke().unwrap());
+        assert!(!second.revoke().unwrap());
+        assert_eq!(waiter.join().unwrap().unwrap(), Outcome::Revoked);
+        check(&[&root, &a, &b], true);
+    });
+    assert!(begin.elapsed() < LONG);
+    let replacement = PluginJob::new(128 * MIB, LONG).unwrap();
+    let (next, id) = start(&replacement, "live_tree");
+    let (a, id) = descendant(id);
+    let (b, _) = descendant(id);
+    assert!(!revoker.revoke().unwrap());
+    check(&[&next, &a, &b, &sibling, &child, &leaf], false);
+    drop(replacement);
+    check(&[&next, &a, &b], true);
+    drop(other);
+    check(&[&sibling, &child, &leaf], true);
+}
+
+#[test]
+fn revoke_before_launch_is_final() {
+    let job = PluginJob::new(128 * MIB, LONG).unwrap();
+    let revoker = job.revoker();
+    assert!(revoker.revoke().unwrap());
+    assert!(!revoker.revoke().unwrap());
+    let current = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process::id()) };
+    assert!(!current.is_null());
+    let current = unsafe { OwnedHandle::from_raw_handle(current) };
+    assert_eq!(
+        job.check_launch(&current).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn deadline_reaps_descendants_even_after_root_exit_without_wait() {
+    let job = PluginJob::new(128 * MIB, Duration::from_secs(2)).unwrap();
+    let (root, id) = start(&job, "exiting_tree");
+    check(&[&root], true);
+    let (a, id) = descendant(id);
+    let (b, _) = descendant(id);
+    check(&[&a, &b], true);
+    assert!(!job.revoker().revoke().unwrap());
+    assert_eq!(job.wait(&root).unwrap(), Outcome::Exited(37));
 }
 
 #[test]
@@ -222,7 +286,10 @@ fn root_exit_preserves_code_and_reaps_descendants() {
     let (a, id) = descendant(id);
     let (b, _) = descendant(id);
     check(&[&a, &b], false);
+    let revoker = job.revoker();
+    assert!(!revoker.revoke().unwrap());
     assert_eq!(job.wait(&root).unwrap(), Outcome::Exited(37));
+    assert!(!revoker.revoke().unwrap());
     check(&[&root, &a, &b], true);
 }
 
@@ -298,9 +365,12 @@ fn invalid_limits_are_rejected() {
 #[test]
 fn deadline_is_enforced_before_the_owner_waits() {
     let job = PluginJob::new(128 * MIB, Duration::from_secs(2)).unwrap();
+    let revoker = job.revoker();
     let (root, id) = start(&job, "live_tree");
     let (middle, id) = descendant(id);
     let (leaf, _) = descendant(id);
     check(&[&root, &middle, &leaf], true);
+    assert!(!revoker.revoke().unwrap());
     assert_eq!(job.wait(&root).unwrap(), Outcome::TimedOut);
+    assert!(!revoker.revoke().unwrap());
 }

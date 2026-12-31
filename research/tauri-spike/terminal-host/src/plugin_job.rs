@@ -5,10 +5,7 @@ use std::{
     mem::size_of,
     os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     ptr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
-    },
+    sync::{mpsc, Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -24,15 +21,91 @@ use windows_sys::Win32::{
     },
 };
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Exited(u32),
     TimedOut,
+    Revoked,
+}
+
+#[derive(Clone)]
+pub(crate) struct PluginJobRevoker(Weak<Mutex<State>>);
+
+impl PluginJobRevoker {
+    pub(crate) fn revoke(&self) -> io::Result<bool> {
+        let Some(shared) = self.0.upgrade() else {
+            return Ok(false);
+        };
+        let mut state = shared
+            .lock()
+            .map_err(|_| io::Error::other("job lock poisoned"))?;
+        if state.result.is_some() {
+            return Ok(false);
+        }
+        Ok(state.resolve(true)? == Some(Outcome::Revoked))
+    }
+}
+
+struct State {
+    job: Weak<OwnedHandle>,
+    root: Option<OwnedHandle>,
+    deadline: Instant,
+    result: Option<Result<Outcome, i32>>,
+}
+
+impl State {
+    // Serialize the zero-time exit probe, termination and publication. Never
+    // hold this lock across a blocking process wait or a watchdog join.
+    fn resolve(&mut self, revoke: bool) -> io::Result<Option<Outcome>> {
+        if let Some(result) = self.result {
+            return result.map(Some).map_err(io::Error::from_raw_os_error);
+        }
+        let Some(job) = self.job.upgrade() else {
+            return Ok(None);
+        };
+        let mut exited = None;
+        if let Some(root) = &self.root {
+            let process = root.as_raw_handle();
+            match unsafe { WaitForSingleObject(process, 0) } {
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+                        return self.fail();
+                    }
+                    exited = Some(Outcome::Exited(code));
+                }
+                WAIT_TIMEOUT => (),
+                _ => return self.fail(),
+            }
+        }
+        let outcome = if let Some(exit) = exited {
+            exit
+        } else if Instant::now() >= self.deadline {
+            Outcome::TimedOut
+        } else if revoke {
+            Outcome::Revoked
+        } else {
+            return Ok(None);
+        };
+        // A completed root may still have live descendants, even when the
+        // watchdog is the first observer and the owner has not called wait.
+        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+            return self.fail();
+        }
+        self.result = Some(Ok(outcome));
+        Ok(Some(outcome))
+    }
+
+    fn fail(&mut self) -> io::Result<Option<Outcome>> {
+        let error = io::Error::last_os_error();
+        self.result = Some(Err(error.raw_os_error().unwrap()));
+        Err(error)
+    }
 }
 
 pub(crate) struct PluginJob {
     job: Arc<OwnedHandle>,
-    expired: Arc<AtomicBool>,
+    state: Arc<Mutex<State>>,
     stop: mpsc::Sender<()>,
     watchdog: Option<thread::JoinHandle<io::Result<()>>>,
     deadline: Instant,
@@ -79,30 +152,44 @@ impl PluginJob {
         }
         // Enforce the deadline independently of any caller waiting for completion.
         let job = Arc::new(job);
-        let expired = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(State {
+            job: Arc::downgrade(&job),
+            root: None,
+            deadline,
+            result: None,
+        }));
         let (stop, rx) = mpsc::channel();
-        let handle = Arc::clone(&job);
-        let flag = Arc::clone(&expired);
+        let timer = Arc::clone(&state);
         let watchdog = thread::Builder::new()
             .name("plugin-deadline".into())
             .spawn(move || {
                 if let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
-                    flag.store(true, Ordering::Release);
-                    if unsafe { TerminateJobObject(handle.as_raw_handle(), 1) } == 0 {
-                        return Err(io::Error::last_os_error());
-                    }
+                    timer
+                        .lock()
+                        .map_err(|_| io::Error::other("job lock poisoned"))?
+                        .resolve(false)?;
                 }
                 Ok(())
             })?;
         Ok(Self {
             job,
             deadline,
-            expired,
+            state,
             stop,
             watchdog: Some(watchdog),
         })
+    }
+
+    fn state(&self) -> io::Result<std::sync::MutexGuard<'_, State>> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("job lock poisoned"))
+    }
+
+    pub(crate) fn revoker(&self) -> PluginJobRevoker {
+        PluginJobRevoker(Arc::downgrade(&self.state))
     }
 
     /// Borrow only for atomic assignment via PROC_THREAD_ATTRIBUTE_JOB_LIST.
@@ -112,13 +199,25 @@ impl PluginJob {
 
     /// Only the creating supervisor may resume its own suspended child.
     pub(crate) fn check_launch(&self, root: &OwnedHandle) -> io::Result<()> {
-        if Instant::now() >= self.deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "expired plugin job",
-            ));
+        let mut state = self.state()?;
+        match state.resolve(false)? {
+            Some(Outcome::TimedOut) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "expired plugin job",
+                ))
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "closed plugin job",
+                ))
+            }
+            None => (),
         }
-        self.check_member(root)
+        self.check_member(root)?;
+        state.root = Some(root.try_clone()?);
+        Ok(())
     }
 
     fn check_member(&self, root: &OwnedHandle) -> io::Result<()> {
@@ -139,45 +238,64 @@ impl PluginJob {
 
     /// Call immediately after creation. Consuming the owner closes the job
     /// on every return path, including normal root exit and wait errors.
-    pub(crate) fn wait(mut self, root: &OwnedHandle) -> io::Result<Outcome> {
+    pub(crate) fn wait(self, root: &OwnedHandle) -> io::Result<Outcome> {
         self.check_member(root)?;
         let process = root.as_raw_handle();
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let millis = remaining.as_nanos().div_ceil(1_000_000) as u32;
-            match unsafe { WaitForSingleObject(process, millis) } {
-                WAIT_OBJECT_0 => {
-                    self.finish_timer()?;
-                    if self.expired.load(Ordering::Acquire) {
-                        return Ok(Outcome::TimedOut);
-                    }
-                    let mut code = 0;
-                    if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    return Ok(Outcome::Exited(code));
+            {
+                let mut state = self.state()?;
+                if state.root.is_none() {
+                    state.root = Some(root.try_clone()?);
                 }
-                WAIT_TIMEOUT if Instant::now() >= self.deadline => return Ok(Outcome::TimedOut),
-                WAIT_TIMEOUT => continue,
+                if let Some(outcome) = state.resolve(false)? {
+                    return Ok(outcome);
+                }
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            // A failed termination may leave the process unsignalled. Observe
+            // that error promptly so dropping the owner closes the job.
+            let millis = remaining.as_nanos().div_ceil(1_000_000).min(100) as u32;
+            match unsafe { WaitForSingleObject(process, millis) } {
+                WAIT_OBJECT_0 | WAIT_TIMEOUT => continue,
                 _ => return Err(io::Error::last_os_error()),
             }
         }
-    }
-    fn finish_timer(&mut self) -> io::Result<()> {
-        if let Some(worker) = self.watchdog.take() {
-            let _ = self.stop.send(());
-            worker
-                .join()
-                .map_err(|_| io::Error::other("job watchdog failed"))??;
-        }
-        Ok(())
     }
 }
 
 impl Drop for PluginJob {
     fn drop(&mut self) {
-        let _ = self.finish_timer();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).job = Weak::new();
+        if let Some(worker) = self.watchdog.take() {
+            let _ = self.stop.send(());
+            let _ = worker.join();
+        }
     }
+}
+
+#[test]
+fn failed_termination_is_reported_and_blocks_launch() {
+    use windows_sys::Win32::{Foundation::DuplicateHandle, System::Threading::GetCurrentProcess};
+
+    let job = PluginJob::new(128 << 20, Duration::from_secs(15)).unwrap();
+    let mut raw = ptr::null_mut();
+    // Keep the owner intact but remove JOB_OBJECT_TERMINATE from the
+    // handle used by the revoker to exercise a real Windows access denial.
+    let current = unsafe { GetCurrentProcess() };
+    assert_ne!(
+        unsafe { DuplicateHandle(current, job.job.as_raw_handle(), current, &mut raw, 0, 0, 0) },
+        0
+    );
+    let restricted = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+    job.state().unwrap().job = Arc::downgrade(&restricted);
+    let revoker = job.revoker();
+    let error = revoker.revoke().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!revoker.revoke().unwrap());
+    assert_eq!(
+        job.check_launch(&restricted).unwrap_err().raw_os_error(),
+        error.raw_os_error()
+    );
 }
 
 #[test]
