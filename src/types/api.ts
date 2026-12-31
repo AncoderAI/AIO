@@ -3,6 +3,7 @@
  * webview attribute must match the main process's will-attach-webview gate
  * exactly, or webview attach is silently blocked.
  */
+import type { HeadlessProvider, TerminalAgent } from '../../research/tauri-spike/contracts/plugins/providers'
 import type { CodingActivity, CodingMessage } from './coding'
 import type { UsageQuery, UsageResult } from './usage'
 
@@ -594,15 +595,9 @@ export interface GitCommitDetails { hash: string; subject: string; body: string;
 export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
-const TERMINAL_AGENTS = ['omp', 'claude', 'codex', 'pi'] as const
-export type TerminalAgent = (typeof TERMINAL_AGENTS)[number]
+export { HEADLESS_PROVIDERS, TERMINAL_AGENTS, isHeadlessProvider } from '../../research/tauri-spike/contracts/plugins/providers'
+export type { HeadlessProvider, TerminalAgent }
 export type CodingCliPluginId = TerminalAgent
-export const HEADLESS_PROVIDERS = [...TERMINAL_AGENTS, 'grok-build'] as const
-export type HeadlessProvider = (typeof HEADLESS_PROVIDERS)[number]
-
-export function isHeadlessProvider(value: unknown): value is HeadlessProvider {
-  return HEADLESS_PROVIDERS.some(id => id === value)
-}
 
 export interface GrokBuildModel {
   id: string

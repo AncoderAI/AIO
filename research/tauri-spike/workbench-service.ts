@@ -90,6 +90,7 @@ import { ProjectActivity } from './projects/project-activity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './bots/named-bot-tasks'
 import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from './bots/named-bot-native-recovery'
 import { resolveNamedBotWorkspaceIdentity } from './bots/named-bot-workspace'
+import { isHeadlessProvider, officialProviders, parseWorktreeName } from './contracts/plugins/providers'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { detectPi, runPi } from './cli-plugins/pi/adapter'
 import { isWorktreeHistoryCwd, projectWorktreeHistoryDirectories } from './projects/project-history'
@@ -638,8 +639,8 @@ async function recoverDisposedHeadlessWorktree(
   projectId: string,
 ): Promise<AgentWorktreeRecord | undefined> {
   const cwd = resolve(options.cwd)
-  const descriptor = /^(omp|claude|codex|grok-build|pi)(-bot)?-[0-9a-f]{8}$/.exec(basename(cwd))
-  if (!descriptor || descriptor[1] !== options.pluginId || Boolean(descriptor[2]) !== (options.role === 'bot')) return
+  const descriptor = parseWorktreeName(basename(cwd))
+  if (!descriptor || descriptor.agent !== options.pluginId || descriptor.bot !== (options.role === 'bot')) return
   if (await lstat(cwd).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error
     return false
@@ -997,7 +998,7 @@ async function dispatchAgents(context: ServiceContext): Promise<BotDispatchAgent
     }
   })
   const grokReady = grok.enabled !== false && grok.status === 'logged-in'
-  agents.push({ id: 'grok-build', label: 'Grok Build', ready: grokReady, defaultModel: 'grok-4.7',
+  agents.push({ id: 'grok-build', label: officialProviders.names['grok-build'], ready: grokReady, defaultModel: 'grok-4.7',
     ...(!grokReady ? { reason: grok.enabled === false ? 'Provider is disabled' : 'Sign in to Grok Build' } : {}) })
   return agents
 }
@@ -1176,7 +1177,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const start = async (signal?: AbortSignal) => {
         if (!isRecord(first)) throw new TypeError('Headless options must be an object')
         const projectId = requireId(first.projectId, 'project id')
-        if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
+        if (!isHeadlessProvider(first.pluginId) || !officialProviders.version(first.pluginId)) throw new TypeError('Invalid headless plugin')
         const options: HeadlessStartOptions = {
           ...(validPredictionId(first.predictionId) ? { predictionId: first.predictionId } : {}),
           pluginId: first.pluginId,
@@ -1566,7 +1567,8 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         return { ...restored, mergeHistory }
       }
       // Only recover a deleted Bot checkout inside this owner’s managed roots.
-      const agent = /^(omp|claude|codex|grok-build|pi)-bot-[0-9a-f]{8}$/.exec(basename(cwd))?.[1]
+      const descriptor = parseWorktreeName(basename(cwd))
+      const agent = descriptor?.bot ? descriptor.agent : undefined
       const roots = projectWorktreeHistoryDirectories(owner, resolve(context.appDataPath, 'session-worktrees'))
       if (!agent || !roots.some(root => relative(root, dirname(cwd)) === '')
         || (await context.agentWorktrees.all()).some(item => relative(item.cwd, cwd) === '')

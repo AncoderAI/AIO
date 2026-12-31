@@ -1994,6 +1994,49 @@ function isContinuationId(value) {
 // research/tauri-spike/cli-plugins/adapters.ts
 init_define_AIO_PROJECT_TOOLS();
 
+// research/tauri-spike/contracts/plugins/providers.ts
+init_define_AIO_PROJECT_TOOLS();
+var providers = [
+  { id: "omp", name: "OMP", transport: "omp-rpc", minHostApi: 1, menu: 1, handoff: 2 },
+  { id: "claude", name: "Claude Code", transport: "coding-service", minHostApi: 1, menu: 2, handoff: 1 },
+  { id: "codex", name: "Codex", transport: "coding-service", minHostApi: 1, menu: 3, handoff: 4 },
+  { id: "pi", name: "PI", transport: "pi-rpc", minHostApi: 1, menu: 5, handoff: 3 },
+  { id: "grok-build", name: "Grok Build", transport: "sdk", minHostApi: 1, menu: 4, handoff: 5 }
+];
+function positive(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+function createProviderDirectory(entries, hostApi = 1) {
+  if (!positive(hostApi)) throw new TypeError("Invalid host API version");
+  const known = /* @__PURE__ */ new Set();
+  const versions = /* @__PURE__ */ new Map();
+  const terminal = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(entry.id) || entry.id.endsWith("-bot") || known.has(entry.id) || typeof entry.name !== "string" || !entry.name.trim() || entry.name.length > 80 || !["omp-rpc", "coding-service", "pi-rpc", "sdk"].includes(entry.transport) || !positive(entry.menu) || !positive(entry.handoff) || !positive(entry.minHostApi) || entry.maxHostApi !== void 0 && (!positive(entry.maxHostApi) || entry.maxHostApi < entry.minHostApi)) {
+      throw new TypeError("Invalid or duplicate provider");
+    }
+    known.add(entry.id);
+    const version = Math.min(hostApi, entry.maxHostApi ?? hostApi);
+    if (version < entry.minHostApi) continue;
+    versions.set(entry.id, version);
+    if (entry.transport !== "sdk") terminal.push(entry.id);
+  }
+  const ordered = (key) => Object.freeze(entries.filter((row) => versions.has(row.id)).sort((a, b) => a[key] - b[key]).map((row) => row.id));
+  return Object.freeze({
+    has: (value) => typeof value === "string" && known.has(value),
+    version: (id) => versions.get(id),
+    names: Object.freeze(Object.fromEntries(entries.map((row) => [row.id, row.name]))),
+    history: Object.freeze(entries.map((row) => row.id)),
+    terminal: Object.freeze(terminal),
+    menu: ordered("menu"),
+    handoff: ordered("handoff")
+  });
+}
+var officialProviders = createProviderDirectory(providers);
+var TERMINAL_AGENTS = officialProviders.terminal;
+var HEADLESS_PROVIDERS = officialProviders.history;
+var isHeadlessProvider = officialProviders.has;
+
 // research/tauri-spike/cli-plugins/claude/adapter.ts
 init_define_AIO_PROJECT_TOOLS();
 init_command();
@@ -2493,19 +2536,19 @@ async function runPi(turn, command, decorate) {
 }
 
 // research/tauri-spike/cli-plugins/adapters.ts
-var ADAPTERS = /* @__PURE__ */ new Map([
-  ["omp", ompAdapter],
-  ["claude", claudeAdapter],
-  ["codex", codexAdapter],
-  ["pi", piAdapter]
-]);
-var CODING_CLI_IDS = [...ADAPTERS.keys()];
+var ADAPTERS = {
+  omp: ompAdapter,
+  claude: claudeAdapter,
+  codex: codexAdapter,
+  pi: piAdapter
+};
+var CODING_CLI_IDS = TERMINAL_AGENTS;
 function isTerminalAgent(value) {
-  return typeof value === "string" && ADAPTERS.has(value);
+  return typeof value === "string" && CODING_CLI_IDS.some((id) => id === value);
 }
 function codingCliAdapter(value) {
   if (!isTerminalAgent(value)) throw new TypeError("Invalid terminal agent");
-  return ADAPTERS.get(value);
+  return ADAPTERS[value];
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 

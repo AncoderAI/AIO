@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import type { HeadlessProvider, HeadlessSessionSummary } from '../../../src/types/api'
+import { isHeadlessProvider } from '../contracts/plugins/providers'
 import { isRecord } from '../../../electron/main/validation'
 import { PROJECT_BOT_PREFIX } from '../contracts/bot-conversation'
 
@@ -24,7 +25,7 @@ export function nativeKey(pluginId: HeadlessProvider, resume: string): string {
 
 function binding(value: unknown): BotConversationBinding | undefined {
   if (!isRecord(value)
-    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build' && value.pluginId !== 'pi')
+    || !isHeadlessProvider(value.pluginId)
     || typeof value.resume !== 'string' || !value.resume
     || typeof value.projectId !== 'string' || !value.projectId
     || typeof value.cwd !== 'string' || !value.cwd

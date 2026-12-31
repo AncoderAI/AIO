@@ -1,5 +1,6 @@
-export type CodingProvider = 'codex' | 'claude'
-export type CodingSessionProvider = CodingProvider | 'grok-build' | 'pi'
+import type { CodingProvider, CodingSessionProvider } from '../../research/tauri-spike/contracts/plugins/providers'
+
+export type { CodingProvider, CodingSessionProvider }
 
 export type CodingActivityStatus = 'running' | 'completed' | 'failed' | 'interrupted'
 

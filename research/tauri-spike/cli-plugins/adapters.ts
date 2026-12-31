@@ -1,4 +1,4 @@
-import type { TerminalAgent } from '../../../src/types/api'
+import { TERMINAL_AGENTS, type TerminalAgent } from '../contracts/plugins/providers'
 import type { CodingProvider } from '../../../src/types/coding'
 import type { CodingCliAdapter, CodingServiceHeadless } from './adapter'
 import { claudeAdapter } from './claude/adapter'
@@ -6,22 +6,22 @@ import { codexAdapter } from './codex/adapter'
 import { ompAdapter } from './omp/adapter'
 import { piAdapter } from './pi/adapter'
 
-const ADAPTERS = new Map<TerminalAgent, CodingCliAdapter>([
-  ['omp', ompAdapter],
-  ['claude', claudeAdapter],
-  ['codex', codexAdapter],
-  ['pi', piAdapter],
-])
+const ADAPTERS: Record<TerminalAgent, CodingCliAdapter> = {
+  omp: ompAdapter,
+  claude: claudeAdapter,
+  codex: codexAdapter,
+  pi: piAdapter,
+}
 
-export const CODING_CLI_IDS = [...ADAPTERS.keys()] as readonly TerminalAgent[]
+export const CODING_CLI_IDS = TERMINAL_AGENTS
 
 export function isTerminalAgent(value: unknown): value is TerminalAgent {
-  return typeof value === 'string' && ADAPTERS.has(value as TerminalAgent)
+  return typeof value === 'string' && CODING_CLI_IDS.some(id => id === value)
 }
 
 export function codingCliAdapter(value: unknown): CodingCliAdapter {
   if (!isTerminalAgent(value)) throw new TypeError('Invalid terminal agent')
-  return ADAPTERS.get(value)!
+  return ADAPTERS[value]
 }
 
 export type CodingServiceAdapter = CodingCliAdapter & { headless: CodingServiceHeadless }
@@ -33,7 +33,7 @@ export function codingServiceAdapter(value: unknown): CodingServiceAdapter {
 }
 
 export function isCodingServiceProvider(value: unknown): value is CodingProvider {
-  return isTerminalAgent(value) && ADAPTERS.get(value)!.headless.transport === 'coding-service'
+  return isTerminalAgent(value) && ADAPTERS[value].headless.transport === 'coding-service'
 }
 
 export type {

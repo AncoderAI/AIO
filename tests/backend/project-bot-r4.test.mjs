@@ -19,7 +19,8 @@ const signal = new AbortController().signal
 test('R4 Agent discovery, creation and offline restart use only a platform extension', async t => {
   const root = await scratch(t)
   const api = await bundle(root, 'agent', {
-    'src/types/api.ts': source => replace(source, '[...TERMINAL_AGENTS,', "[...TERMINAL_AGENTS, 'future',"),
+    'contracts/plugins/providers.ts': source => replace(source, 'const providers = [', `const providers = [
+      { id: 'future', name: 'Future', transport: 'sdk', minHostApi: 1, menu: 6, handoff: 6 },`),
   })
   const agent = { id: 'future', label: 'Future', ready: true }
   const starts = []
@@ -44,6 +45,15 @@ test('R4 Agent discovery, creation and offline restart use only a platform exten
   assert.equal(created.agent, agent.id)
   assert.ok(created.generation)
   agent.ready = false
+  const saved = { pluginId: 'future', resume: 'native', projectId: 'p', cwd: root, conversationId: 'audit',
+    worktreeId: 'w', prompt: 'Check', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }
+  const history = join(root, 'offline.json')
+  await writeFile(history, JSON.stringify({ version: 1, bindings: [saved], pending: [saved] }))
+  assert.equal(await new api.BotConversationIndex(history).find('future', 'native', root, 'p'), 'audit')
+  assert.equal((await new api.HeadlessWorktreeRecovery(history).list())[0].pluginId, 'future')
+  assert.equal(api.parseWorktreeName('future-bot-0123abcd').agent, 'future')
+  assert.equal(api.parseBotHandoffFrom('future'), 'future')
+  assert.equal(api.TERMINAL_AGENTS.includes('future'), false)
   lifecycle = restart()
   assert.deepEqual((await manage({ action: 'list' })).bots, [created])
   await assert.rejects(manage({ ...input, name: 'Second' }), /agent is unavailable/)
@@ -268,6 +278,10 @@ async function bundle(root, name, changes = {}, define = undefined) {
     stdin: {
       resolveDir: spike, loader: 'ts',
       contents: `
+        export { BotConversationIndex } from './bots/bot-conversation-index'
+        export { HeadlessWorktreeRecovery } from './headless/headless-worktree-recovery'
+        export { parseBotHandoffFrom } from './headless/headless-service'
+        export { parseWorktreeName, TERMINAL_AGENTS } from './contracts/plugins/providers'
         export { BotControlService } from './bots/bot-control'
         export { runBotCli } from './bots/bot-cli'
         export { projectBotConversationId } from './contracts/bot-conversation'

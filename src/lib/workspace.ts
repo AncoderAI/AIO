@@ -1,3 +1,4 @@
+import { parseWorktreeName } from '../../research/tauri-spike/contracts/plugins/providers'
 import type { AgentWorktreeRecord, AgentWorktreeTrashEntry, GitStatus, ProjectRecord, RuntimeInfo, SessionRecord } from '@/types/api'
 
 export const MAX_OPEN_PROJECTS = 20
@@ -82,7 +83,8 @@ export function headlessHistoryWorktree(
   if (worktree) return worktree.status === 'missing' || worktree.released ? { readOnly: true, recoverable: worktree.ownerProjectId === project.id && worktree.role === 'bot' } : { worktree, readOnly: false }
   const projectFolder = [project.primaryFolder, project.path, ...project.folders].some((folder) => pathKey(folder) === target)
   // Removed worktrees have no ledger entry. History keeps their original managed directory name.
-  const removed = !projectFolder && /(?:\.worktrees|\/session-worktrees\/[^/]+)\/(?:omp|claude|codex|grok-build|pi)(?:-bot)?-[0-9a-f]{8}$/.test(target)
+  const managed = /(?:\.worktrees|\/session-worktrees\/[^/]+)\/([^/]+)$/.exec(target)
+  const removed = !projectFolder && managed && parseWorktreeName(managed[1])
   return removed ? { readOnly: true, recoverable: true } : { readOnly: false }
 }
 

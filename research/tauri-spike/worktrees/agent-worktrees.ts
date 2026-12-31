@@ -1,3 +1,4 @@
+import { isHeadlessProvider as validAgent, TERMINAL_AGENTS } from '../contracts/plugins/providers'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, realpath, rename, rmdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -220,15 +221,12 @@ async function recoveryPoint(input: AgentWorktreeRecoveryInput) {
 }
 
 const emptyState = (): AgentWorktreeState => ({ version: 1, worktrees: [] })
-const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'] => (
-  value === 'omp' || value === 'claude' || value === 'codex' || value === 'grok-build' || value === 'pi'
-)
 
 export function isAgentWorktreeInput(input: unknown): input is AgentWorktreeCreateOptions {
   return isRecord(input) && (input.kind === 'terminal' || input.kind === 'headless') && validAgent(input.agent)
     && (input.baseBranch === undefined || typeof input.baseBranch === 'string')
     && (input.role === undefined || input.role === 'bot')
-    && (input.kind === 'headless' || (input.agent !== 'pi' && input.agent !== 'grok-build'))
+    && (input.kind === 'headless' || (input.agent !== 'pi' && TERMINAL_AGENTS.some(id => id === input.agent)))
 }
 
 function parseTrashTab(value: unknown, record: AgentWorktreeRecord): AgentWorktreeTrashTab | undefined {

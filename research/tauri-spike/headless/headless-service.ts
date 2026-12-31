@@ -13,6 +13,7 @@ import { errorMessage } from '../../../src/lib/errors'
 import { parseBotConversationId, PROJECT_BOT_PREFIX } from '../contracts/bot-conversation'
 import { unicodeSnapshot } from '../platform/unicode-snapshot'
 import { nativeKey } from '../bots/bot-conversation-index'
+import { isHeadlessProvider, officialProviders } from '../contracts/plugins/providers'
 import { defaultBotModel } from '../contracts/bot-model'
 import {
   AdaptiveCapacityController,
@@ -173,7 +174,7 @@ class LiveText {
 }
 
 function pluginId(value: unknown, message = 'Invalid headless plugin'): HeadlessProvider {
-  if (value !== 'omp' && value !== 'claude' && value !== 'codex' && value !== 'grok-build' && value !== 'pi') throw new TypeError(message)
+  if (!isHeadlessProvider(value)) throw new TypeError(message)
   return value
 }
 
@@ -194,6 +195,7 @@ export function parseCodexReasoningEffort(provider: HeadlessProvider, effort: un
 function startOptions(value: unknown): HeadlessStartOptions {
   if (!isRecord(value)) throw new TypeError('Headless options must be an object')
   const id = pluginId(value.pluginId)
+  if (!officialProviders.version(id)) throw new TypeError('Incompatible headless plugin')
   const images = validatePromptImages(value.images)
   if ((images ?? []).reduce((total, image) => total + Buffer.from(image.data, 'base64').byteLength, 0) > MAX_HEADLESS_IMAGE_BYTES) {
     throw new TypeError(`Headless images must not exceed ${MAX_HEADLESS_IMAGE_BYTES} bytes in total`)

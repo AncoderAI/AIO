@@ -1,4 +1,5 @@
 import { ArrowLeft, ArrowRightLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { officialProviders } from '../../research/tauri-spike/contracts/plugins/providers'
 import { PROVIDER_NAMES } from '@/lib/headless-provider-names'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
@@ -284,7 +285,6 @@ export interface HeadlessWorkspaceTabsHandle {
 
 const LEGACY_ID = 'conversation'
 const LAYOUT_SWITCH_STARTUP_MS = 30_000
-const HANDOFF_PROVIDERS: HeadlessProvider[] = ['claude', 'omp', 'pi', 'codex', 'grok-build']
 const EFFORT_LABELS: Record<string, [string, string]> = {
   none: ['关闭', 'None'], minimal: ['极低', 'Minimal'], low: ['低', 'Low'], medium: ['中', 'Medium'],
   high: ['高', 'High'], xhigh: ['超高', 'Extra high'], max: ['最高', 'Max'], ultra: ['极限', 'Ultra'],
@@ -1119,7 +1119,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const plugin = status(provider)
     return !plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready
   }
-  const handoffProviders = HANDOFF_PROVIDERS.filter((provider) => (
+  const handoffProviders = officialProviders.handoff.filter((provider) => (
     (provider === 'grok-build' || status(provider)?.available) && !optionDisabled(provider)
   ))
   const handoffTab = (scope: string, id: string, provider: HeadlessProvider) => {
@@ -1214,9 +1214,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [onActiveProjectBotChange, projectBotFocused, projectId])
 
   const menuOptions = (bot: boolean) => {
-    const providers: HeadlessProvider[] = ['omp', 'claude', 'codex']
-    if (window.prime?.grokBuild) providers.push('grok-build')
-    if (status('pi')) providers.push('pi')
+    const providers = officialProviders.menu.filter(provider =>
+      (provider !== 'grok-build' || window.prime?.grokBuild) && (provider !== 'pi' || status('pi')))
     return providers.map((provider) => ({
       value: provider,
       label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],

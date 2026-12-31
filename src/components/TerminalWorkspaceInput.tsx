@@ -1,5 +1,6 @@
 import { Send, SquareTerminal } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from 'react'
+import { TERMINAL_AGENTS } from '@/types/api'
 import type { CodingCliPluginStatus, SkillRecord, TerminalAgent } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -30,7 +31,6 @@ export interface TerminalWorkspaceInputProps {
   messageEnterAction?: 'send' | 'newline'
 }
 
-const choices: TerminalAgent[] = ['omp', 'claude', 'codex', 'pi']
 const agentLabelKeys: Record<TerminalAgent, MessageKey> = {
   omp: 'dualWorkspace.agent.omp',
   claude: 'dualWorkspace.agent.claude',
@@ -65,7 +65,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
   } })
   const pendingCaret = useRef<number | undefined>(undefined)
   const plugin = cliPlugins?.find(({ id }) => id === agent)
-  const options = useMemo(() => choices.filter((choice) => choice !== 'pi' || cliPlugins?.some(({ id, installed }) => id === 'pi' && installed)).map((choice) => {
+  const options = useMemo(() => TERMINAL_AGENTS.filter((choice) => choice !== 'pi' || cliPlugins?.some(({ id, installed }) => id === 'pi' && installed)).map((choice) => {
     const candidate = cliPlugins?.find(({ id }) => id === choice)
     const unavailable = cliPlugins !== undefined && !candidate?.ready
     return {

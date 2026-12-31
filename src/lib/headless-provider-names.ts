@@ -1,3 +1,3 @@
-import type { HeadlessProvider } from '../types/api'
+import { officialProviders } from '../../research/tauri-spike/contracts/plugins/providers'
 
-export const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
+export const PROVIDER_NAMES = officialProviders.names
