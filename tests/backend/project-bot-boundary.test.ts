@@ -101,6 +101,9 @@ function boundaryEdges(file: string, text: string, graph?: Map<string, Set<strin
       if (!graph.has(owner)) graph.set(owner, new Set())
       graph.get(owner)!.add(dependency)
     }
+    // The resource catalog consumes only its pure schema, never Agent policy.
+    if (from.startsWith('platform/plugins/') && target === 'contracts/plugins/packages'
+      && (kind === 'import' || kind === 'import-type')) return
     // Runtime features must not load the composition root or test drivers.
     if (from.includes('/') && (target === 'workbench-service' || target === 'workbench-renderer'
       || target.startsWith('verification/') || (from.startsWith('platform/') && !target.startsWith('platform/')
