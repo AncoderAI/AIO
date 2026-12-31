@@ -2,8 +2,11 @@
 
 #[path = "../src/plugin_job.rs"]
 mod plugin_job;
+#[path = "../src/plugin_scope.rs"]
+mod plugin_scope;
 
 use plugin_job::{Outcome, PluginJob};
+use plugin_scope::{ProjectScope, Registration};
 use std::{
     env, fs, io,
     io::Write,
@@ -103,7 +106,7 @@ impl Drop for Container {
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for name in ["probe.exe", "private"] {
+        for name in ["probe.exe", "private", "second"] {
             let _ = fs::remove_file(self.0.join(name));
         }
         let result = fs::remove_dir(&self.0);
@@ -221,6 +224,7 @@ enum Probe<'a> {
 // Drop the kill-on-close job before waiting for the image to be released,
 // including when a launch check or test assertion panics.
 struct Running {
+    registration: Option<Registration>,
     job: PluginJob,
     root: Root,
 }
@@ -242,7 +246,13 @@ impl Running {
     }
 }
 
-fn start(exe: &Path, private: &Path, probe: &Probe<'_>, sid: PSID) -> Running {
+fn start(
+    scope: &ProjectScope,
+    exe: &Path,
+    private: &Path,
+    probe: &Probe<'_>,
+    sid: PSID,
+) -> io::Result<Running> {
     let job = PluginJob::new(128 << 20, Duration::from_secs(45)).unwrap();
     let handle = job.handle().as_raw_handle();
     let caps = SECURITY_CAPABILITIES {
@@ -329,15 +339,15 @@ fn start(exe: &Path, private: &Path, probe: &Probe<'_>, sid: PSID) -> Running {
         let error = io::Error::last_os_error();
         DeleteProcThreadAttributeList(list);
         assert!(ok, "create supervised AppContainer: {error}");
-        let running = Running {
+        let mut running = Running {
+            registration: None,
             job,
             root: Root(OwnedHandle::from_raw_handle(info.hProcess)),
         };
         let thread = OwnedHandle::from_raw_handle(info.hThread);
         check_token(&running.root.0, sid);
-        running.job.check_launch(&running.root.0).unwrap();
-        assert_eq!(ResumeThread(thread.as_raw_handle()), 1);
-        running
+        running.registration = Some(scope.resume(&running.job, &running.root.0, &thread)?);
+        Ok(running)
     }
 }
 
@@ -349,7 +359,8 @@ fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
             .as_millis()
     };
     let begin = unix_ms();
-    let running = start(exe, private, &probe, sid);
+    let scope = ProjectScope::new();
+    let running = start(&scope, exe, private, &probe, sid).unwrap();
     let pid = unsafe { GetProcessId(running.root.0.as_raw_handle()) };
     let outcome = running.wait();
     if let Probe::Loopback(addr) = probe {
@@ -438,7 +449,11 @@ fn check_isolation(ip: IpAddr) {
 }
 
 fn sentinel(dir: &Scratch, sid: &str, contents: &str) -> PathBuf {
-    let path = dir.0.join("private");
+    named_sentinel(dir, "private", sid, contents)
+}
+
+fn named_sentinel(dir: &Scratch, name: &str, sid: &str, contents: &str) -> PathBuf {
+    let path = dir.0.join(name);
     create_file(&path, &format!("D:P(A;;FA;;;OW)(A;;GR;;;{sid})"))
         .write_all(contents.as_bytes())
         .unwrap();
@@ -476,8 +491,24 @@ fn revoking_a_running_container_leaves_the_other_running() {
     assert_ne!(sid_a, sid_b);
     let file_a = sentinel(&dir_a, &sid_a, "A");
     let file_b = sentinel(&dir_b, &sid_b, "B");
-    let first = start(&dir_a.0.join("probe.exe"), &file_a, &Probe::Hold, a.0);
-    let second = start(&dir_b.0.join("probe.exe"), &file_b, &Probe::Hold, b.0);
+    let scope_a = ProjectScope::new();
+    let scope_b = ProjectScope::new();
+    let first = start(
+        &scope_a,
+        &dir_a.0.join("probe.exe"),
+        &file_a,
+        &Probe::Hold,
+        a.0,
+    )
+    .unwrap();
+    let second = start(
+        &scope_b,
+        &dir_b.0.join("probe.exe"),
+        &file_b,
+        &Probe::Hold,
+        b.0,
+    )
+    .unwrap();
     assert_running(&first, &file_a);
     assert_running(&second, &file_b);
 
@@ -489,11 +520,7 @@ fn revoking_a_running_container_leaves_the_other_running() {
     })
     .join()
     .unwrap();
-    assert_eq!(
-        unsafe { WaitForSingleObject(first.root.0.as_raw_handle(), 5000) },
-        WAIT_OBJECT_0
-    );
-    assert_eq!(first.wait(), Outcome::Revoked);
+    assert_revoked(first);
     assert!(!revoke_a.revoke().unwrap());
     assert_eq!(fs::read(&file_a).unwrap(), b"A");
     assert_running(&second, &file_b);
@@ -503,6 +530,74 @@ fn revoking_a_running_container_leaves_the_other_running() {
     assert_eq!(second.wait(), Outcome::Revoked);
     assert!(!revoke_b.revoke().unwrap());
     assert_eq!(fs::read(&file_b).unwrap(), b"B");
+}
+
+#[test]
+fn dropping_a_live_registration_revokes_only_that_instance() {
+    let (container, dir, sid) = fixture("earlyDrop");
+    let exe = dir.0.join("probe.exe");
+    let file = sentinel(&dir, &sid, "first");
+    let scope = ProjectScope::new();
+    let mut first = start(&scope, &exe, &file, &Probe::Hold, container.0).unwrap();
+    assert_running(&first, &file);
+    drop(first.registration.take().unwrap());
+    assert_revoked(first);
+    let next = start(&scope, &exe, &file, &Probe::Hold, container.0).unwrap();
+    assert_running(&next, &file);
+    scope.close().unwrap();
+    assert_revoked(next);
+}
+
+#[test]
+fn closing_a_project_revokes_all_instances_but_preserves_other_grants() {
+    let (a, dir_a, sid_a) = fixture("scopeA");
+    let (b, dir_b, sid_b) = fixture("scopeB");
+    assert_ne!(sid_a, sid_b);
+    let exe_a = dir_a.0.join("probe.exe");
+    let exe_b = dir_b.0.join("probe.exe");
+    let file_a = sentinel(&dir_a, &sid_a, "A");
+    let file_a2 = named_sentinel(&dir_a, "second", &sid_a, "A2");
+    let file_b = sentinel(&dir_b, &sid_b, "B");
+    let old = ProjectScope::new();
+    let other = ProjectScope::new();
+    let first = start(&old, &exe_a, &file_a, &Probe::Hold, a.0).unwrap();
+    let second = start(&old, &exe_a, &file_a2, &Probe::Hold, a.0).unwrap();
+    let peer = start(&other, &exe_b, &file_b, &Probe::Hold, b.0).unwrap();
+    assert_running(&first, &file_a);
+    assert_running(&second, &file_a2);
+    assert_running(&peer, &file_b);
+
+    old.close().unwrap();
+    assert_revoked(first);
+    assert_revoked(second);
+    assert_running(&peer, &file_b);
+
+    let renewed = ProjectScope::new();
+    let replacement = start(&renewed, &exe_a, &file_a, &Probe::Hold, a.0).unwrap();
+    assert_running(&replacement, &file_a);
+    old.close().unwrap();
+    let denied = start(&old, &exe_a, &file_a2, &Probe::Hold, a.0)
+        .err()
+        .expect("closed scope resumed a new instance");
+    assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+    drop(old);
+    assert_running(&replacement, &file_a);
+    assert_running(&peer, &file_b);
+
+    drop(renewed);
+    assert_revoked(replacement);
+    assert_running(&peer, &file_b);
+    drop(other);
+    assert_revoked(peer);
+}
+
+fn assert_revoked(instance: Running) {
+    // Observe termination while the job owner and registration are still alive.
+    assert_eq!(
+        unsafe { WaitForSingleObject(instance.root.0.as_raw_handle(), 5000) },
+        WAIT_OBJECT_0
+    );
+    assert_eq!(instance.wait(), Outcome::Revoked);
 }
 
 #[test]
