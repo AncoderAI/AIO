@@ -40,6 +40,7 @@ import { SessionService } from '../../electron/main/sessions'
 import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
+import { projectResources } from './platform/plugins/project-resources'
 import { PluginOperations } from './integrations/omp/plugin-operations'
 import { userInfo as desktopUser } from 'node:os'
 import { PluginService } from '../../electron/main/plugins'
@@ -1064,6 +1065,14 @@ function remoteForProject(context: ServiceContext, projectId: string) {
   })
 }
 
+function pluginOperations(context: ServiceContext) {
+  if (context.shuttingDown) throw new Error('Workbench is shutting down')
+  return context.pluginOperations ??= new PluginOperations(
+    resolve(context.appDataPath, 'plugin-operations.sqlite3'), JSON.stringify([process.env.USERDOMAIN, desktopUser().username, desktopUser().uid]),
+    (path) => authorizedCwd(context, path),
+  )
+}
+
 async function dispatch(context: ServiceContext, request: WireRequest, startSignal?: AbortSignal): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
@@ -1941,19 +1950,19 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:import-skills': return importSkills(first, aioSkillRoot())
     case 'plugins:set-skill-enabled': return setAioSkillEnabled(context.plugins, first, second, third)
     case 'plugins:refresh': return context.plugins.refresh()
-    case 'plugins:operation': {
-      if (context.shuttingDown) throw new Error('Workbench is shutting down')
-      context.pluginOperations ??= new PluginOperations(
-        resolve(context.appDataPath, 'plugin-operations.sqlite3'), JSON.stringify([process.env.USERDOMAIN, desktopUser().username, desktopUser().uid]),
-        (path) => authorizedCwd(context, path),
-      )
-      return context.pluginOperations.handle(context.plugins, first)
-    }
-    case 'plugins:install': return context.plugins.install(first)
+    case 'plugins:resources':
+      return projectResources(context.appDataPath, first, async (id, path) => {
+        const current = () => context.store.getProjects().find(project => project.id === id && project.primaryFolder === path)
+        if (!current() || context.shuttingDown) throw new Error('Project is unavailable')
+        await authorizedCwd(context, path, id)
+        if (!current() || context.shuttingDown) throw new Error('Project authorization changed')
+      })
+    case 'plugins:operation': return pluginOperations(context).handle(context.plugins, first)
+    case 'plugins:install': return pluginOperations(context).legacyInstall(context.plugins, first)
     case 'plugins:install-extension': return context.plugins.installExtension(first)
     case 'plugins:connect-mcp': return context.plugins.connectMcp(first)
     case 'plugins:set-mcp-enabled': return context.plugins.setMcpEnabled(first)
-    case 'plugins:mutate-capability': return context.plugins.mutateCapability(first)
+    case 'plugins:mutate-capability': return pluginOperations(context).legacyMutate(context.plugins, first)
     case 'plugins:read-skill-document': return context.plugins.readSkillDocument(first)
     case 'git:status': return context.smoke ? { isRepo: true, files: [] } : context.git.status(first)
     case 'git:diff': return context.git.diff(first, second, third)

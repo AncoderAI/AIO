@@ -5,6 +5,7 @@ import type { PrimeWorkApi, CapabilityMutationInput, ExtensionInstallInput, Harn
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { NETWORK_MCP_UNAVAILABLE_DETAIL } from '@/lib/mcp-policy'
 import { EmptyState, Modal } from '@/components/ui'
+import { ProjectResources } from '@/components/ProjectResources'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 
 const MCP_STDIO_HELP_KEYS: Record<HarnessId, MessageKey> = {
@@ -37,6 +38,8 @@ function SkillIcon({ skill }: { skill: SkillRecord }) {
 }
 
 interface PluginsPageProps {
+  resources?: PrimeWorkApi['plugins']['resources']
+  projectId?: string
   operation?: PrimeWorkApi['plugins']['operation']
   cliSettings?: ReactNode
   harness: HarnessId
@@ -57,7 +60,7 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ resources, projectId, operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
   const { t } = useI18n()
   const packages = usePackageOperations(operation, activeProjectPath, onRefresh)
   const onMutateCapability = onMutateCapabilityProp ?? (async () => ({ ok: false, output: t('page.plugins.capabilityUnavailable') }))
@@ -224,6 +227,10 @@ export function PluginsPage({ operation, cliSettings, harness, skills, warnings,
             <button type="button" className="button button--primary" onClick={openAdd}><Plus size={14}/> {t('common.add')}</button>
           </div>
         </header>
+        {resources && projectId?.trim() && activeProjectPath?.trim() ? (
+          <ProjectResources key={JSON.stringify([projectId, activeProjectPath])}
+            resources={resources} projectId={projectId} projectPath={activeProjectPath}/>
+        ) : null}
         <div className="directory-tabs">
           <button type="button" className={tab === 'plugins' ? 'is-active' : ''} onClick={() => setTab('plugins')}>{t('nav.capabilities')}</button>
           <button type="button" className={tab === 'skills' ? 'is-active' : ''} onClick={() => setTab('skills')}>{t('nav.skills')}</button>

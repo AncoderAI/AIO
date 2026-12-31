@@ -446,6 +446,39 @@ describe('named Bot tasks through a restarted workbench process', () => {
     }
   }, 60_000)
 
+  it('binds static resources through the desktop service without crossing projects after restart', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-static-resources-'))
+    const profile = join(root, 'profile')
+    const otherPath = join(root, 'second')
+    await mkdir(profile)
+    await mkdir(otherPath)
+    const { service: entry } = await buildSidecars(root)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [entry, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let service = start()
+    try {
+      type Project = { id: string; primaryFolder: string }
+      const [owner] = await service.request<Project[]>('projects:list-initial', 'codex', true, 1)
+      const other = await service.request<Project>('projects:add-selected', otherPath)
+      const call = (project: Project, action = 'list', id?: string) =>
+        service.request<Array<{ id: string; bound: boolean; text?: string }>>('plugins:resources', {
+          projectId: project.id, projectPath: project.primaryFolder, action, id,
+        })
+      const [item] = await call(owner)
+      await expect(call({ ...owner, primaryFolder: other.primaryFolder }, 'bind', item.id)).rejects.toThrow()
+      expect((await call(owner, 'bind', item.id))[0].text).toBeTruthy()
+      await service.close()
+      service = start()
+      expect((await call(owner))[0].bound).toBe(true)
+      expect((await call(other))[0].bound).toBe(false)
+      expect((await call(owner, 'unbind', item.id))[0].text).toBeUndefined()
+    } finally {
+      await service.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 60_000)
+
   it('retains both login outcomes and resumes the replacement after restart without replaying the failed check', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-login-review-'))
     const profile = join(root, 'profile')

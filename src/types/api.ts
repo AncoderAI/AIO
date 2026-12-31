@@ -394,6 +394,14 @@ export interface McpStateInput {
   enabled: boolean
 }
 
+export interface ProjectResource {
+  id: string
+  title: string
+  version: string
+  bound: boolean
+  text?: string
+}
+
 export type PluginOperationRequest = { projectPath?: string } & (
   | { type: 'start'; requestKey: string; source: string; action: 'install' }
   | { type: 'start'; requestKey: string; source: string; action: CapabilityMutationInput['action']; scope: 'user' | 'project'; name: string }
@@ -1560,6 +1568,9 @@ export interface PrimeWorkApi {
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
+    resources?(input: {
+      projectId: string; projectPath: string; action: 'list' | 'bind' | 'unbind'; id?: string
+    }): Promise<ProjectResource[]>
     operation?(input: PluginOperationRequest): Promise<PluginReceipt[]>
     importSkills?(input: { files: Array<{ path: string; data: string }> }): Promise<{ installed: string[]; skipped: string[] }>
     setSkillEnabled?(path: string, enabled: boolean, scope?: string): Promise<string>

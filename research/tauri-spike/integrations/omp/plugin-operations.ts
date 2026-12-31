@@ -12,6 +12,8 @@ function digest(...parts: unknown[]) {
 
 const fields = 'operationId, action, status, reason, target'
 const pending = "('queued','running','cancelRequested','unknown')"
+const bridgeMs = 90_000
+class PendingOperation extends Error {}
 
 // One instance per workbench lifetime. Open lazily so an inaccessible journal
 // disables only this channel. No transaction spans authorization or CLI work.
@@ -34,6 +36,7 @@ export class PluginOperations {
           request TEXT UNIQUE NOT NULL, args TEXT NOT NULL, binding TEXT NOT NULL,
           target TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, reason TEXT
         );
+        CREATE TABLE IF NOT EXISTS plugin_late_success (operationId TEXT PRIMARY KEY);
         CREATE INDEX IF NOT EXISTS plugin_scope ON operations_v1(scope, status);
         CREATE INDEX IF NOT EXISTS plugin_binding ON operations_v1(binding, status)`)
       const result = run(db)
@@ -45,11 +48,38 @@ export class PluginOperations {
   }
 
   async handle(service: PluginService, input: unknown): Promise<PluginReceipt[]> {
+    const { receipts, dispatch } = await this.prepare(service, input)
+    if (dispatch) void dispatch().catch(() => console.error('Plugin receipt write failed'))
+    return receipts
+  }
+
+  async legacyInstall(service: PluginService, source: unknown): Promise<ProcessOutcome> {
+    return this.legacy(service, { action: 'install', source })
+  }
+
+  async legacyMutate(service: PluginService, input: unknown): Promise<ProcessOutcome> {
+    if (isRecord(input) && input.kind === 'mcp') return service.mutateCapability(input)
+    return this.legacy(service, validateCapabilityMutation(input))
+  }
+
+  private async legacy(service: PluginService, operation: object): Promise<ProcessOutcome> {
+    try {
+      const { dispatch } = await this.prepare(service, { ...operation, type: 'start', requestKey: randomUUID() }, true)
+      if (!dispatch) throw new Error('Missing legacy plugin dispatch')
+      return await dispatch()
+    } catch (error) {
+      if (!(error instanceof PendingOperation)) throw error
+      return { ok: false, reason: 'blocked', output: error.message }
+    }
+  }
+
+  private async prepare(service: PluginService, input: unknown, legacy = false) {
+    const submitted = Date.now()
     if (!isRecord(input)) throw new TypeError('Invalid plugin operation')
     const project = input.projectPath === undefined ? '' :
       await this.authorize(requireString(input.projectPath, 'projectPath', { min: 1, max: 4096 }))
     const scope = digest('aio-desktop', this.principal, 'omp', project)
-    let dispatch: (() => Promise<void>) | undefined
+    let dispatch: (() => Promise<ProcessOutcome>) | undefined
     const rows = this.write((db) => {
       // Recovery is lazy and scoped. A queued command cannot have passed the spawn gate.
       db.prepare(`UPDATE operations_v1 SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'unknown' END,
@@ -101,25 +131,36 @@ export class PluginOperations {
         return read(String(prior.operationId))
       }
       if (db.prepare(`SELECT 1 FROM operations_v1 WHERE binding=? AND status IN ${pending}`).get(binding)) {
-        throw new Error('Plugin operation pending reconciliation')
+        throw new PendingOperation('Plugin operation pending reconciliation')
+      }
+      // Legacy callers cannot supply a request key. A late success may have lost
+      // its receiver. Require a keyed command to repeat it until the binding changes.
+      if (legacy) {
+        const last = db.prepare(`SELECT operationId, action, args FROM operations_v1
+          WHERE binding=? AND status='succeeded' ORDER BY rowid DESC LIMIT 1`).get(binding)
+        if (last?.action === action && last.args === args &&
+          db.prepare('SELECT 1 FROM plugin_late_success WHERE operationId=?').get(last.operationId)) {
+          throw new PendingOperation('Plugin operation already succeeded after the bridge deadline')
+        }
       }
       const id = randomUUID()
       // Persist only a display label for potentially sensitive URLs and paths.
       const label = mutation?.name ?? (source.startsWith('npm:') ? target : binding.slice(0, 12))
       db.prepare(`INSERT INTO operations_v1 (operationId,scope,owner,request,args,binding,target,action,status)
         VALUES (?,?,?,?,?,?,?,?,'queued')`).run(id, scope, this.owner, request, args, binding, label, action)
-      dispatch = () => this.execute(id, project, (gate) =>
+      dispatch = () => this.execute(id, project, submitted, legacy, (gate) =>
         mutation ? service.mutateCapability(mutation, gate) : service.install(source, gate))
       return read(id)
     })
     // Never turn a lost response or a journal failure into a second dispatch.
-    if (dispatch) void dispatch().catch(() => console.error('Plugin receipt write failed'))
-    return rows as unknown as PluginReceipt[]
+    return { receipts: rows as unknown as PluginReceipt[], dispatch }
   }
 
-  private async execute(id: string, project: string, run: (gate: () => Promise<void>) => Promise<ProcessOutcome>) {
+  private async execute(id: string, project: string, submitted: number, legacy: boolean,
+    run: (gate: () => Promise<void>) => Promise<ProcessOutcome>) {
     let started = false
     let result: ProcessOutcome | undefined
+    let failure: unknown
     try {
       result = await run(async () => {
         if (project && await this.authorize(project) !== project) throw new Error('Project authorization changed')
@@ -127,13 +168,21 @@ export class PluginOperations {
           WHERE operationId=? AND owner=? AND status='queued'`).run(id, this.owner).changes === 1)
         if (!started) throw new Error('Plugin operation cancelled')
       })
-    } catch {
+    } catch (error) {
       // An exception after spawn cannot establish whether OMP changed its files.
+      failure = error
     }
     const reason = result?.reason ?? (result?.ok ? null : started ? 'interrupted' : 'blocked')
     const status = result?.ok ? 'succeeded' : !started || reason === 'exit' ? 'failed' : 'unknown'
-    this.write((db) => db.prepare(`UPDATE operations_v1 SET status=?,reason=? WHERE operationId=? AND owner=?
-      AND (status IN ('queued','running','cancelRequested') OR (status='unknown' AND reason='restart'))`)
-      .run(status, reason, id, this.owner))
+    this.write((db) => {
+      const updated = db.prepare(`UPDATE operations_v1 SET status=?,reason=? WHERE operationId=? AND owner=?
+        AND (status IN ('queued','running','cancelRequested') OR (status='unknown' AND reason='restart'))`)
+        .run(status, reason, id, this.owner)
+      if (updated.changes && result?.ok && Date.now() - submitted >= bridgeMs) {
+        db.prepare('INSERT INTO plugin_late_success (operationId) VALUES (?)').run(id)
+      }
+    })
+    if (!result && legacy) throw failure
+    return result ?? { ok: false, output: 'Plugin operation interrupted' }
   }
 }

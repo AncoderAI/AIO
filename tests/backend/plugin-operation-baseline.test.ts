@@ -51,21 +51,12 @@ function simulateInstall(durationMs: number) {
 }
 
 describe('P0 OMP plugin installation through plugins:install', () => {
-  beforeEach(() => {
-    vi.useFakeTimers()
-    vi.mocked(acquireSettingsLock).mockResolvedValue(release)
-  })
-
-  afterEach(() => {
-    vi.useRealTimers()
-    vi.resetAllMocks()
-  })
-
   it('routes to PluginService with the default Rust deadline, separate from CLI installation', () => {
     const root = 'research/tauri-spike/'
     const service = readFileSync(`${root}workbench-service.ts`, 'utf8')
     const rust = readFileSync(`${root}src-tauri/src/workbench.rs`, 'utf8')
-    expect(service).toMatch(/case 'plugins:install':\s*return context\.plugins\.install\(first\)/)
+    expect(service).toMatch(/case 'plugins:install':\s*return pluginOperations\(context\)\.legacyInstall\(context\.plugins, first\)/)
+    expect(service).toMatch(/case 'plugins:mutate-capability':\s*return pluginOperations\(context\)\.legacyMutate\(context\.plugins, first\)/)
     const routing = rust.match(/let routed_channel = match channel\.as_str\(\) \{([\s\S]*?)\};\s*let service =/)?.[1]
     expect(routing).toContain('other => other')
     expect(routing).not.toContain('"plugins:install"')
@@ -76,59 +67,6 @@ describe('P0 OMP plugin installation through plugins:install', () => {
     expect(rust).toMatch(
       /response\.recv_timeout\(timeout\)[\s\S]*?Err\(err\) => \{\s*pending\.lock\(\).*\.remove\(&id\);\s*Err\(format!\("No response from AIO service/,
     )
-  })
-
-  // Legacy callers have no request key. Keep their ProcessOutcome contract.
-  it('legacy: a 91s success outlives the bridge and an identical retry runs again', async () => {
-    const service = new PluginService('fake-omp', async (path) => path)
-    simulateInstall(91_000)
-    simulateInstall(10)
-    const first = service.install(source)
-    // Model only the Rust receiver deadline. Losing the receiver leaves Node running.
-    const reply = Promise.race([
-      first,
-      new Promise<string>((resolve) => setTimeout(() => resolve('receiver expired'), bridgeMs)),
-    ])
-    await vi.advanceTimersByTimeAsync(bridgeMs)
-    expect(await reply).toBe('receiver expired')
-    expect(runProcess).toHaveBeenCalledWith(
-      'fake-omp',
-      ['plugin', 'install', 'aio-baseline', '--json'],
-      expect.objectContaining({ timeoutMs: processMs }),
-    )
-
-    const retry = service.install(source)
-    await vi.advanceTimersByTimeAsync(999)
-    expect(release).not.toHaveBeenCalled()
-    expect(runProcess).toHaveBeenCalledTimes(1)
-    await vi.advanceTimersByTimeAsync(1)
-    expect(await first).toEqual({ ok: true, output: 'installed' })
-    expect(release).toHaveBeenCalledTimes(1)
-    expect(runProcess).toHaveBeenCalledTimes(2)
-    expect(vi.mocked(runProcess).mock.calls[1]).toEqual(vi.mocked(runProcess).mock.calls[0])
-    await vi.advanceTimersByTimeAsync(10)
-    expect(await retry).toEqual({ ok: true, output: 'installed' })
-    expect(release).toHaveBeenCalledTimes(2)
-  })
-
-  it('legacy: a process timeout releases the lock and permits replay without reconciliation', async () => {
-    const service = new PluginService('fake-omp', async (path) => path)
-    simulateInstall(processMs + 1)
-    const first = service.install(source)
-    await vi.advanceTimersByTimeAsync(processMs - 1)
-    expect(runProcess).toHaveBeenCalledTimes(1)
-    expect(release).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(1)
-    expect(await first).toEqual({ ok: false, reason: 'timeout', output: '' })
-    expect(release).toHaveBeenCalledTimes(1)
-
-    // P1 (§13.2): block replay until the external effect can be established.
-    simulateInstall(10)
-    const retry = service.install(source)
-    await vi.advanceTimersByTimeAsync(10)
-    expect(await retry).toEqual({ ok: true, output: 'installed' })
-    expect(runProcess).toHaveBeenCalledTimes(2)
-    expect(release).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -155,6 +93,74 @@ describe('P1b durable package operations', () => {
     rmSync(directory, { recursive: true, force: true })
   })
 
+  it('legacy: a 91s success outlives the bridge without replay during or after completion', async () => {
+    simulateInstall(91_000)
+    const first = ledger.legacyInstall(service, source)
+    // Model only the Rust receiver deadline. Losing the receiver leaves Node running.
+    const reply = Promise.race([
+      first,
+      new Promise<string>((resolve) => setTimeout(() => resolve('receiver expired'), bridgeMs)),
+    ])
+    await vi.advanceTimersByTimeAsync(bridgeMs)
+    expect(await reply).toBe('receiver expired')
+    expect(runProcess).toHaveBeenCalledWith(
+      'fake-omp',
+      ['plugin', 'install', 'aio-baseline', '--json'],
+      expect.objectContaining({ timeoutMs: processMs }),
+    )
+
+    await expect(ledger.legacyInstall(service, source)).resolves.toMatchObject({ ok: false, reason: 'blocked' })
+    await expect(ledger.handle(service, request)).rejects.toThrow(/pending/)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(release).not.toHaveBeenCalled()
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await first).toEqual({ ok: true, output: 'installed' })
+    expect(release).toHaveBeenCalledTimes(1)
+    await expect(open().legacyInstall(service, source)).resolves.toMatchObject({ ok: false, reason: 'blocked' })
+    expect(runProcess).toHaveBeenCalledTimes(1)
+  })
+
+  it('legacy: a timeout releases the lock but remains unresolved after restart', async () => {
+    simulateInstall(processMs + 1)
+    const first = ledger.legacyInstall(service, source)
+    await vi.advanceTimersByTimeAsync(processMs - 1)
+    expect(runProcess).toHaveBeenCalledTimes(1)
+    expect(release).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await first).toEqual({ ok: false, reason: 'timeout', output: '' })
+    expect(release).toHaveBeenCalledTimes(1)
+
+    await expect(open().legacyInstall(service, source)).resolves.toMatchObject({ ok: false, reason: 'blocked' })
+    await expect(ledger.handle(service, request)).rejects.toThrow(/pending/)
+    expect(runProcess).toHaveBeenCalledTimes(1)
+  })
+
+  it('shares project bindings in both directions and preserves mutation results', async () => {
+    const mutation = { kind: 'package', action: 'disable', name: 'example', scope: 'project', projectPath: directory, source }
+    simulateInstall(10)
+    const first = ledger.legacyMutate(service, mutation)
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(ledger.handle(service, { ...request, ...mutation })).rejects.toThrow(/pending/)
+    await vi.advanceTimersByTimeAsync(9)
+    expect(await first).toEqual({ ok: true, output: 'installed' })
+    simulateInstall(10)
+    await ledger.handle(service, { ...request, ...mutation })
+    await expect(ledger.legacyMutate(service, mutation)).resolves.toMatchObject({ ok: false, reason: 'blocked' })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(spawned).toHaveBeenCalledTimes(2)
+    authorize.mockRejectedValueOnce(new Error('revoked'))
+    await expect(ledger.legacyMutate(service, mutation)).rejects.toThrow('revoked')
+  })
+
+  it('passes MCP directly to the service without opening the journal', async () => {
+    const input = { kind: 'mcp', action: 'disable', scope: 'user', name: 'example' }
+    const mutate = vi.spyOn(service, 'mutateCapability').mockResolvedValue({ ok: true, output: 'updated' })
+    const unavailable = new PluginOperations(directory, 'desktop', authorize)
+    expect(await unavailable.legacyMutate(service, input)).toEqual({ ok: true, output: 'updated' })
+    expect(mutate).toHaveBeenCalledWith(input)
+  })
+
   it('survives a lost reply, scopes reads and accepts late success after a cancel request', async () => {
     simulateInstall(91_000)
     const [first, retry] = await Promise.all([ledger.handle(service, request), ledger.handle(service, request)])
@@ -169,6 +175,7 @@ describe('P1b durable package operations', () => {
     expect(await ledger.handle(service, { ...get, type: 'cancel' })).toMatchObject([{ status: 'cancelRequested' }])
     await vi.advanceTimersByTimeAsync(1_000)
     expect(await open().handle(service, request)).toMatchObject([{ operationId, status: 'succeeded' }])
+    await expect(open().legacyInstall(service, source)).resolves.toMatchObject({ ok: false, reason: 'blocked' })
     expect(runProcess).toHaveBeenCalledTimes(1)
     authorize.mockRejectedValueOnce(new Error('revoked'))
     await expect(ledger.handle(service, get)).rejects.toThrow('revoked')
@@ -180,6 +187,7 @@ describe('P1b durable package operations', () => {
     await vi.advanceTimersByTimeAsync(processMs)
     expect(await open().handle(service, request)).toMatchObject([{ operationId, status: 'unknown', reason: 'timeout' }])
     await expect(open().handle(service, { ...request, requestKey: 'fresh' })).rejects.toThrow(/pending/)
+    await expect(open().legacyInstall(service, source)).resolves.toMatchObject({ ok: false, reason: 'blocked' })
     expect(runProcess).toHaveBeenCalledTimes(1)
   })
 

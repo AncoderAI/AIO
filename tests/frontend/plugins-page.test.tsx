@@ -2,9 +2,10 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { I18nProvider } from '../../src/lib/i18n'
 import { LOCAL_MCP_STATE_UNAVAILABLE_DETAIL } from '../../src/lib/mcp-policy'
 import { PluginsPage } from '../../src/pages/PluginsPage'
-import type { SkillRecord } from '../../src/types/api'
+import type { PrimeWorkApi, SkillRecord } from '../../src/types/api'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -26,6 +27,77 @@ describe('PluginsPage bundled capability controls', () => {
     root = createRoot(container)
   })
   afterEach(() => { act(() => root.unmount()); container.remove() })
+
+  const guide = { id: 'guide', title: 'Guide', version: '1.0.0', bound: false, text: '<button>Run</button>' }
+  type Resources = NonNullable<PrimeWorkApi['plugins']['resources']>
+  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false) => act(async () => {
+    root.render(<I18nProvider preference={zh ? 'zh-CN' : 'en'}>
+      <PluginsPage resources={resources} projectId={projectId} activeProjectPath={path}
+        harness="omp" skills={[]} warnings={[]} loading={false}
+        askUserEnabled browserEnabled onSetAskUserEnabled={vi.fn()} onSetBrowserEnabled={vi.fn()}
+        onOpenExternal={vi.fn()} onRefresh={vi.fn()} onInstall={vi.fn()} onInstallExtension={vi.fn()}
+        onConnectMcp={vi.fn()} onSetMcpEnabled={vi.fn()}
+      />
+    </I18nProvider>)
+  })
+  function button(label: string) {
+    const match = [...container.querySelectorAll('button')].find(item => item.textContent === label)
+    if (!match) throw new Error(`Missing button: ${label}`)
+    return match
+  }
+
+  it('only shows bound project resources as literal text and hides them on unbind', async () => {
+    const resources = vi.fn<Resources>(async ({ action }) => [{ ...guide, bound: action === 'bind' }])
+    await renderResources(resources, '')
+    await renderResources(resources, 'a', '')
+    expect(resources).not.toHaveBeenCalled()
+    await renderResources(resources)
+    expect(container.textContent).toContain('Guide')
+    expect(container.textContent).toContain('1.0.0')
+    expect(container.textContent).not.toContain(guide.text)
+    await act(async () => button('Bind to project').click())
+    expect(container.textContent).toContain(guide.text)
+    expect(container.querySelector('pre button')).toBeNull()
+    await act(async () => button('Unbind').click())
+    expect(container.textContent).not.toContain(guide.text)
+    const scope = { projectId: 'a', projectPath: '/repo' }
+    expect(resources.mock.calls).toEqual([
+      [{ ...scope, action: 'list' }],
+      [{ ...scope, action: 'bind', id: guide.id }],
+      [{ ...scope, action: 'unbind', id: guide.id }],
+    ])
+  })
+
+  it('isolates pending resource updates across project and path changes', async () => {
+    let finish!: (items: typeof guide[]) => void
+    const pending = new Promise<typeof guide[]>(resolve => { finish = resolve })
+    const resources = vi.fn<Resources>(async ({ action, projectId }) =>
+      action === 'unbind' ? pending : [{ ...guide, bound: projectId === 'a' }])
+    await renderResources(resources)
+    expect(container.textContent).toContain(guide.text)
+    await act(async () => button('Unbind').click())
+    expect(button('Unbind').disabled).toBe(true)
+    await renderResources(resources, 'b')
+    expect(container.textContent).not.toContain(guide.text)
+    await act(async () => finish([{ ...guide, title: 'Stale' }]))
+    expect(container.textContent).not.toContain('Stale')
+    await renderResources(resources, 'b', '/other')
+    expect(resources).toHaveBeenLastCalledWith({ projectId: 'b', projectPath: '/other', action: 'list' })
+  })
+
+  it('recovers from list and binding failures by reloading the project in Chinese', async () => {
+    const resources = vi.fn<Resources>().mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([guide]).mockRejectedValueOnce(new Error('denied')).mockResolvedValue([guide])
+    await renderResources(resources, 'a', '/repo', true)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('加载失败')
+    await act(async () => button('重试').click())
+    await act(async () => button('绑定到项目').click())
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('绑定失败')
+    expect(container.textContent).not.toContain(guide.text)
+    await act(async () => button('重试').click())
+    expect(resources).toHaveBeenLastCalledWith({ projectId: 'a', projectPath: '/repo', action: 'list' })
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
 
   it('confirms before disabling the universal ask_user capability', async () => {
     const setEnabled = vi.fn(async () => undefined)
