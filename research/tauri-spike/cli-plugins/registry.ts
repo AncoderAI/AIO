@@ -182,10 +182,11 @@ export class CodingCliPluginRegistry {
       if (action === 'enable' && (!current.installed || !await this.installedManifest(id))) {
         throw new Error('Install the coding CLI plugin before enabling it')
       }
-      draft.plugins[id] = action === 'install' ? { installed: true, enabled: true }
-        : action === 'enable' ? { installed: true, enabled: true }
-          : action === 'disable' ? { installed: current.installed, enabled: false }
-            : { installed: false, enabled: false }
+      draft.plugins[id] = {
+        ...current,
+        installed: action === 'disable' ? current.installed : action !== 'uninstall',
+        enabled: action === 'install' || action === 'enable',
+      }
       await this.persist(draft)
       this.state = draft
       this.stateExists = true

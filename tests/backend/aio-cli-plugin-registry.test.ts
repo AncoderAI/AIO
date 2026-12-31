@@ -103,8 +103,7 @@ describe('CodingCliPluginRegistry', () => {
   })
 
   describe.each(['install', 'disable', 'enable', 'uninstall'] as const)('%s with a Claude override', (action) => {
-    // P0: set() drops executablePath when replacing the v1 entry. Remove .fails in P1.
-    it.fails('preserves the configured path across restart', async () => {
+    it('preserves the configured path across restart', async () => {
       const { registry, reopen, selected, statePath } = await setupOverride()
       if (action !== 'install') await registry.set('claude', 'install')
       if (action === 'enable') await registry.set('claude', 'disable')
@@ -124,6 +123,25 @@ describe('CodingCliPluginRegistry', () => {
       if (enabled) await expect(restarted.requireReady('claude')).resolves.toBe(selected)
       else await expect(restarted.requireReady('claude')).rejects.toThrow(/disabled|not installed/)
     })
+  })
+
+  it('keeps the override through disable, restart, enable and reinstall', async () => {
+    const { registry, reopen, selected, statePath } = await setupOverride()
+    await registry.set('claude', 'install')
+    await registry.setExecutable('claude', selected)
+    await registry.set('claude', 'disable')
+
+    const restarted = reopen()
+    await restarted.set('claude', 'enable')
+    await expect(restarted.requireReady('claude')).resolves.toBe(selected)
+    await restarted.set('claude', 'uninstall')
+    const snapshot = await readFile(statePath, 'utf8')
+    await expect(restarted.set('claude', 'enable')).rejects.toThrow('Install the coding CLI plugin')
+    expect(await readFile(statePath, 'utf8')).toBe(snapshot)
+
+    const uninstalled = reopen()
+    await uninstalled.set('claude', 'install')
+    await expect(uninstalled.requireReady('claude')).resolves.toBe(selected)
   })
 
   it('reads a disabled v1 override without migrating historical profiles or granting launch access', async () => {
