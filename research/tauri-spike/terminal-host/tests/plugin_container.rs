@@ -173,52 +173,11 @@ fn create_file(path: &Path, acl: &str) -> fs::File {
     }
 }
 
-fn check_token(process: &OwnedHandle, sid: PSID) {
-    unsafe {
-        let mut raw = null_mut();
-        assert_ne!(
-            OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut raw),
-            0,
-            "{}",
-            io::Error::last_os_error()
-        );
-        let token = OwnedHandle::from_raw_handle(raw);
-        // Pointer-bearing results stay in the aligned buffer until inspected.
-        let mut data = [0usize; 128];
-        for class in [TokenIsAppContainer, TokenCapabilities, TokenAppContainerSid] {
-            let mut size = 0;
-            let ptr = data.as_mut_ptr();
-            assert_ne!(
-                GetTokenInformation(
-                    token.as_raw_handle(),
-                    class,
-                    ptr.cast(),
-                    size_of_val(&data) as u32,
-                    &mut size
-                ),
-                0,
-                "class {class}: {}",
-                io::Error::last_os_error()
-            );
-            if class == TokenAppContainerSid {
-                let actual = (*ptr.cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
-                assert!(!actual.is_null() && EqualSid(actual, sid) != 0);
-            } else {
-                // TokenCapabilities starts with TOKEN_GROUPS.GroupCount.
-                assert_eq!(
-                    *ptr.cast::<u32>(),
-                    u32::from(class == TokenIsAppContainer),
-                    "class {class}"
-                );
-            }
-        }
-    }
-}
-
 enum Probe<'a> {
     Loopback(SocketAddr),
     Project(&'a Path, &'a str),
     Hold,
+    UnexpectedCapability,
 }
 
 // Drop the kill-on-close job before waiting for the image to be released,
@@ -255,10 +214,20 @@ fn start(
 ) -> io::Result<Running> {
     let job = PluginJob::new(128 << 20, Duration::from_secs(45)).unwrap();
     let handle = job.handle().as_raw_handle();
-    let caps = SECURITY_CAPABILITIES {
+    // Synthetic capability SID S-1-15-3-314159265. No fixture grants it access.
+    let mut synthetic = [0x201u32, 15u32.to_be(), 3, 314159265];
+    let mut capability = SID_AND_ATTRIBUTES {
+        Sid: synthetic.as_mut_ptr().cast(),
+        Attributes: 4, // SE_GROUP_ENABLED
+    };
+    let mut caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid,
         ..Default::default()
     };
+    if matches!(probe, Probe::UnexpectedCapability) {
+        caps.Capabilities = &mut capability;
+        caps.CapabilityCount = 1;
+    }
     let mut args = wide("probe --exact probe --ignored --test-threads=1");
     let mut block: Vec<_> = "PROBE_FILE="
         .encode_utf16()
@@ -266,7 +235,7 @@ fn start(
         .chain([0])
         .collect();
     match probe {
-        Probe::Hold => block.extend(wide("PROBE_HOLD=1")),
+        Probe::Hold | Probe::UnexpectedCapability => block.extend(wide("PROBE_HOLD=1")),
         Probe::Loopback(addr) => block.extend(wide(format!("PROBE_ADDR={addr}"))),
         Probe::Project(own, expected) => {
             block.extend("PROBE_OWN=".encode_utf16());
@@ -312,15 +281,16 @@ fn start(
             null_mut(),
             null(),
         ) != 0
-            && UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                from_ref(&caps).cast(),
-                size_of_val(&caps),
-                null_mut(),
-                null(),
-            ) != 0
+            && (sid.is_null()
+                || UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                    from_ref(&caps).cast(),
+                    size_of_val(&caps),
+                    null_mut(),
+                    null(),
+                ) != 0)
             && CreateProcessW(
                 exe.as_ptr(),
                 args.as_mut_ptr(),
@@ -345,7 +315,7 @@ fn start(
             root: Root(OwnedHandle::from_raw_handle(info.hProcess)),
         };
         let thread = OwnedHandle::from_raw_handle(info.hThread);
-        check_token(&running.root.0, sid);
+
         running.registration = Some(scope.resume(&running.job, &running.root.0, &thread)?);
         Ok(running)
     }
@@ -359,7 +329,7 @@ fn run(exe: &Path, private: &Path, probe: Probe<'_>, sid: PSID) -> Outcome {
             .as_millis()
     };
     let begin = unix_ms();
-    let scope = ProjectScope::new();
+    let scope = ProjectScope::new(&sid_string(sid)).unwrap();
     let running = start(&scope, exe, private, &probe, sid).unwrap();
     let pid = unsafe { GetProcessId(running.root.0.as_raw_handle()) };
     let outcome = running.wait();
@@ -491,8 +461,8 @@ fn revoking_a_running_container_leaves_the_other_running() {
     assert_ne!(sid_a, sid_b);
     let file_a = sentinel(&dir_a, &sid_a, "A");
     let file_b = sentinel(&dir_b, &sid_b, "B");
-    let scope_a = ProjectScope::new();
-    let scope_b = ProjectScope::new();
+    let scope_a = ProjectScope::new(&sid_a).unwrap();
+    let scope_b = ProjectScope::new(&sid_b).unwrap();
     let first = start(
         &scope_a,
         &dir_a.0.join("probe.exe"),
@@ -533,11 +503,39 @@ fn revoking_a_running_container_leaves_the_other_running() {
 }
 
 #[test]
+fn project_grant_rejects_wrong_container_and_unrestricted_process_before_resume() {
+    for invalid in ["", "S-1-5-18", "S-1-15-2-1", "S-1-15-2-123\0suffix"] {
+        assert!(ProjectScope::new(invalid).is_err());
+    }
+    let (_other, _other_dir, other_sid) = fixture("wrongGrant");
+    let (owner, dir, sid) = fixture("identity");
+    let exe = dir.0.join("probe.exe");
+    let file = sentinel(&dir, &sid, "identity");
+    let scope = ProjectScope::new(&sid).unwrap();
+    let wrong = ProjectScope::new(&other_sid).unwrap();
+    // A null SID omits the security attribute only for this negative control.
+    for (grant, actual) in [(&wrong, owner.0), (&scope, null_mut())] {
+        let error = start(grant, &exe, &file, &Probe::Hold, actual)
+            .err()
+            .expect("unexpected process identity admitted");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+    let error = start(&scope, &exe, &file, &Probe::UnexpectedCapability, owner.0)
+        .err()
+        .expect("unexpected capability admitted");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let valid = start(&scope, &exe, &file, &Probe::Hold, owner.0).unwrap();
+    assert_running(&valid, &file);
+    scope.close().unwrap();
+    assert_revoked(valid);
+}
+
+#[test]
 fn dropping_a_live_registration_revokes_only_that_instance() {
     let (container, dir, sid) = fixture("earlyDrop");
     let exe = dir.0.join("probe.exe");
     let file = sentinel(&dir, &sid, "first");
-    let scope = ProjectScope::new();
+    let scope = ProjectScope::new(&sid).unwrap();
     let mut first = start(&scope, &exe, &file, &Probe::Hold, container.0).unwrap();
     assert_running(&first, &file);
     drop(first.registration.take().unwrap());
@@ -558,8 +556,8 @@ fn closing_a_project_revokes_all_instances_but_preserves_other_grants() {
     let file_a = sentinel(&dir_a, &sid_a, "A");
     let file_a2 = named_sentinel(&dir_a, "second", &sid_a, "A2");
     let file_b = sentinel(&dir_b, &sid_b, "B");
-    let old = ProjectScope::new();
-    let other = ProjectScope::new();
+    let old = ProjectScope::new(&sid_a).unwrap();
+    let other = ProjectScope::new(&sid_b).unwrap();
     let first = start(&old, &exe_a, &file_a, &Probe::Hold, a.0).unwrap();
     let second = start(&old, &exe_a, &file_a2, &Probe::Hold, a.0).unwrap();
     let peer = start(&other, &exe_b, &file_b, &Probe::Hold, b.0).unwrap();
@@ -572,7 +570,7 @@ fn closing_a_project_revokes_all_instances_but_preserves_other_grants() {
     assert_revoked(second);
     assert_running(&peer, &file_b);
 
-    let renewed = ProjectScope::new();
+    let renewed = ProjectScope::new(&sid_a).unwrap();
     let replacement = start(&renewed, &exe_a, &file_a, &Probe::Hold, a.0).unwrap();
     assert_running(&replacement, &file_a);
     old.close().unwrap();
