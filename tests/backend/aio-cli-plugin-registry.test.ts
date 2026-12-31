@@ -1,17 +1,28 @@
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BotConversationIndex } from '../../research/tauri-spike/bots/bot-conversation-index'
 import { CodingCliPluginRegistry } from '../../research/tauri-spike/cli-plugins/registry'
 import type { CodingCliPluginId } from '../../src/types/api'
 
 const directories: string[] = []
 
-async function setup(detect: (id: CodingCliPluginId) => Promise<string | null | undefined> = async () => process.execPath) {
+async function setup(detect: ConstructorParameters<typeof CodingCliPluginRegistry>[1] = async () => process.execPath) {
   const directory = await mkdtemp(join(tmpdir(), 'aio-cli-plugins-'))
   directories.push(directory)
   const statePath = join(directory, 'plugins.json')
-  return { statePath, registry: new CodingCliPluginRegistry(statePath, detect) }
+  const reopen = () => new CodingCliPluginRegistry(statePath, detect)
+  return { statePath, registry: reopen(), reopen }
+}
+
+async function setupOverride() {
+  const fixture = await setup(async (_id, options) => options?.explicitPath
+    ? { path: options.explicitPath, source: 'configured' }
+    : { path: process.execPath, source: 'path' })
+  const selected = join(dirname(fixture.statePath), 'custom claude.exe')
+  await writeFile(selected, 'fixture', { mode: 0o700 })
+  return { ...fixture, selected: await realpath(selected) }
 }
 
 afterEach(async () => {
@@ -89,6 +100,105 @@ describe('CodingCliPluginRegistry', () => {
     const automatic = await reopened.setExecutable('claude', null)
     expect(automatic.find(({ id }) => id === 'claude')).toMatchObject({ executableSource: 'path' })
     expect(JSON.parse(await readFile(statePath, 'utf8')).plugins.claude).not.toHaveProperty('executablePath')
+  })
+
+  describe.each(['install', 'disable', 'enable', 'uninstall'] as const)('%s with a Claude override', (action) => {
+    // P0: set() drops executablePath when replacing the v1 entry. Remove .fails in P1.
+    it.fails('preserves the configured path across restart', async () => {
+      const { registry, reopen, selected, statePath } = await setupOverride()
+      if (action !== 'install') await registry.set('claude', 'install')
+      if (action === 'enable') await registry.set('claude', 'disable')
+      await registry.setExecutable('claude', selected)
+
+      const result = await registry.set('claude', action)
+      const saved = JSON.parse(await readFile(statePath, 'utf8')).plugins.claude
+      const restarted = reopen()
+      const enabled = action === 'install' || action === 'enable'
+      const flags = { installed: action !== 'uninstall', enabled }
+      const status = { ...flags, ready: enabled, executablePath: selected, executableSource: 'configured' }
+      expect({
+        saved,
+        immediate: result.find(({ id }) => id === 'claude'),
+        restarted: (await restarted.list()).find(({ id }) => id === 'claude'),
+      }).toMatchObject({ saved: { ...flags, executablePath: selected }, immediate: status, restarted: status })
+      if (enabled) await expect(restarted.requireReady('claude')).resolves.toBe(selected)
+      else await expect(restarted.requireReady('claude')).rejects.toThrow(/disabled|not installed/)
+    })
+  })
+
+  it('reads a disabled v1 override without migrating historical profiles or granting launch access', async () => {
+    const { registry, reopen, selected, statePath } = await setupOverride()
+    await registry.set('claude', 'install')
+    const legacy = JSON.stringify({
+      version: 1,
+      plugins: { claude: { installed: true, enabled: false, executablePath: selected } },
+    })
+    await writeFile(statePath, legacy)
+
+    const restarted = reopen()
+    const migrate = vi.fn(async (): Promise<CodingCliPluginId[]> => ['claude', 'codex'])
+    const statuses = await restarted.initialize(migrate)
+    expect(migrate).not.toHaveBeenCalled()
+    expect(statuses.find(({ id }) => id === 'claude')).toMatchObject({
+      installed: true, enabled: false, ready: false, executablePath: selected, executableSource: 'configured',
+    })
+    await expect(restarted.requireReady('claude')).rejects.toThrow('disabled')
+    expect(await readFile(statePath, 'utf8')).toBe(legacy)
+  })
+
+  it('only clears the override on explicit reset and resumes automatic detection after restart', async () => {
+    const { registry, reopen, selected, statePath } = await setupOverride()
+    await registry.set('claude', 'install')
+    await registry.setExecutable('claude', selected)
+    await expect(reopen().requireReady('claude')).resolves.toBe(selected)
+    await expect(registry.setExecutable('claude', '  ')).rejects.toThrow()
+    await expect(registry.requireReady('claude')).resolves.toBe(selected)
+
+    const automatic = await registry.setExecutable('claude', null)
+    const expected = { ready: true, executablePath: await realpath(process.execPath), executableSource: 'path' }
+    expect(automatic.find(({ id }) => id === 'claude')).toMatchObject(expected)
+    expect(JSON.parse(await readFile(statePath, 'utf8')).plugins.claude).toEqual({ installed: true, enabled: true })
+    const restarted = reopen()
+    expect((await restarted.list()).find(({ id }) => id === 'claude')).toMatchObject(expected)
+    await expect(restarted.requireReady('claude')).resolves.toBe(expected.executablePath)
+  })
+
+  it('isolates Claude configuration from other plugins and their lifecycle changes', async () => {
+    const { registry, reopen, selected } = await setupOverride()
+    await registry.set('claude', 'install')
+    await registry.setExecutable('claude', selected)
+    for (const id of ['omp', 'codex', 'pi'] as const) {
+      await registry.set(id, 'install')
+      await expect(registry.setExecutable(id, selected)).rejects.toThrow(/automatically|cannot be configured/)
+      await expect(registry.requireReady(id)).resolves.toBe(await realpath(process.execPath))
+      await registry.set(id, 'disable')
+      await registry.set(id, 'uninstall')
+    }
+    await expect(reopen().requireReady('claude')).resolves.toBe(selected)
+  })
+
+  it('keeps five provider histories distinct after disable and uninstall without restoring launch access', async () => {
+    const { registry, reopen, statePath } = await setup()
+    const root = dirname(statePath)
+    const path = join(root, 'bot-conversations-v1.json')
+    const index = new BotConversationIndex(path)
+    const providers = ['omp', 'claude', 'codex', 'pi', 'grok-build'] as const
+    const resume = join(root, 'shared-session')
+    for (const id of providers) await index.bind(id, resume, 'project', root, `history-${id}`)
+    await registry.set('claude', 'install')
+    await registry.set('codex', 'install')
+    await registry.set('claude', 'disable')
+    await registry.set('codex', 'uninstall')
+
+    const restored = new BotConversationIndex(path)
+    for (const id of providers) {
+      await expect(restored.find(id, resume, root, 'project')).resolves.toBe(`history-${id}`)
+      await expect(restored.find(id, resume, root, 'other')).resolves.toBeUndefined()
+    }
+    const restarted = reopen()
+    await expect(restarted.requireReady('claude')).rejects.toThrow('disabled')
+    await expect(restarted.requireReady('codex')).rejects.toThrow('not installed')
+    await expect(restarted.requireReady('grok-build')).rejects.toThrow('Unknown coding CLI plugin')
   })
 
   it('serializes concurrent updates without dropping either plugin', async () => {
