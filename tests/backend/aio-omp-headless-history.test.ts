@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import { describe, expect, it } from 'vitest'
 import type { HeadlessSession, HeadlessSessionSummary, TranscriptMessage } from '../../src/types/api'
 import { buildAgentHandoffPrompt, buildBotHandoffPrompt, buildBotRecoveryPrompt } from '../../src/lib/bot-handoff'
+import { predictionPrompt } from '../../src/lib/prediction-protocol'
 import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript, ompHeadlessTranscriptPage } from '../../research/tauri-spike/headless-history'
 
 function ompBucket(cwd: string, legacy = false): string {
@@ -250,11 +251,25 @@ describe('OMP headless history', () => {
     expect(ompHeadlessSummary('project-one', { ...session, title: 'Renamed' }).id).toBe(summary.id)
   })
 
+  it('restores tool-only OMP replies without exposing arguments or private output', () => {
+    const messages = ompHeadlessTranscript([{ id: 'a', role: 'assistant', parts: [
+      { type: 'thinking', text: 'private' },
+      { type: 'toolCall', name: 'bash', args: { command: 'private' } },
+      { type: 'toolResult', text: 'private' },
+    ] }])
+    expect(messages).toMatchObject([{ text: '', activities: [{ kind: 'tool', name: 'bash', status: 'completed' }] }])
+    expect(JSON.stringify(messages)).not.toContain('private')
+  })
+
   it('hides Bot handoff and recovery history from OMP titles and latest input', () => {
     const history = [{ role: 'user', text: 'Private task' }]
     const prefix = 'You are the AIO Bot for this workspace.\n\nUser task:\n'
-    const title = prefix + buildBotHandoffPrompt(history, 'pi', 'Check results')
-    const lastUserInput = prefix + buildBotRecoveryPrompt(history, 'Continue')
+    const id = '70f5ba40-3994-4e25-aadd-0df6491255fe'
+    const handoff = buildBotHandoffPrompt(history, 'pi', 'Check results')
+    const title = predictionPrompt(prefix + handoff, id)
+    const lastUserInput = predictionPrompt(prefix + buildBotRecoveryPrompt(history, 'Continue'), id)
+    expect(ompHeadlessTranscript([{ id: '1', role: 'user', parts: [{ type: 'text', text: title }] }]))
+      .toEqual([{ role: 'user', text: handoff }])
     expect(ompHeadlessSummary('project', {
       id: 'native', harness: 'omp', filePath: '/sessions/target.jsonl', projectPath: '/tree',
       title, lastUserInput, createdAt: '', updatedAt: '', status: 'idle', depth: 0,

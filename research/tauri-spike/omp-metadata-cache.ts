@@ -9,7 +9,8 @@ const MAX_ENTRIES = 2_000
 type Entry = { key: string; metadata: SessionMetadata }
 
 function fingerprint(stats: Stats): string {
-  return [stats.dev, stats.ino, stats.birthtimeMs, stats.ctimeMs, stats.mtimeMs, stats.size].join(':')
+  // Rebuild titles cached before prediction suffixes were stripped from OMP prompts.
+  return ['v2', stats.dev, stats.ino, stats.birthtimeMs, stats.ctimeMs, stats.mtimeMs, stats.size].join(':')
 }
 
 function validEntry(value: unknown): value is Entry {
