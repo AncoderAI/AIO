@@ -1,12 +1,6 @@
 #![cfg(windows)]
 
-#[path = "../src/plugin_job.rs"]
-mod plugin_job;
-#[path = "../src/plugin_scope.rs"]
-mod plugin_scope;
-
-use plugin_job::{Outcome, PluginJob};
-use plugin_scope::{ProjectScope, Registration};
+use aio_terminal_host::{Outcome, PluginJob, ProjectScope, Registration};
 use std::{
     env, fs, io,
     io::Write,

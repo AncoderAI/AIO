@@ -117,24 +117,29 @@ struct State {
     jobs: BTreeMap<u64, PluginJobRevoker>,
 }
 
-pub(crate) struct ProjectScope(Arc<Mutex<State>>);
+/// Supervises one project grant. Dropping the scope closes it.
+pub struct ProjectScope(Arc<Mutex<State>>);
 
+/// Keep this guard through [`PluginJob::wait`]. Dropping it early revokes the job.
 #[must_use = "keep the registration until the supervised job finishes"]
 #[derive(Debug)]
-pub(crate) struct Registration {
+pub struct Registration {
     scope: Weak<Mutex<State>>,
     id: u64,
 }
 
 impl ProjectScope {
-    pub(crate) fn new(expected_sid: &str) -> io::Result<Self> {
+    /// Binds the grant to the host's expected AppContainer SID in string form.
+    pub fn new(expected_sid: &str) -> io::Result<Self> {
         Ok(Self(Arc::new(Mutex::new(State {
             expected_sid: parse_container_sid(expected_sid)?,
             ..State::default()
         }))))
     }
 
-    pub(crate) fn close(&self) -> io::Result<()> {
+    /// Permanently blocks new launches and revokes all registered jobs.
+    /// Call explicitly to observe the first revocation error.
+    pub fn close(&self) -> io::Result<()> {
         // Even after a panic, drain every registration before releasing the lock.
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
@@ -152,8 +157,11 @@ impl ProjectScope {
         Ok(())
     }
 
-    /// The host supplies the original CREATE_SUSPENDED process/thread pair.
-    pub(crate) fn resume(
+    /// Validates job membership, thread ownership and the capability-free
+    /// AppContainer token, then registers the job before resuming the thread.
+    /// Supply the original CREATE_SUSPENDED process and primary thread handles.
+    /// On failure the scope attempts to revoke the job.
+    pub fn resume(
         &self,
         job: &PluginJob,
         root: &OwnedHandle,

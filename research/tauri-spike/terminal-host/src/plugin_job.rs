@@ -21,18 +21,24 @@ use windows_sys::Win32::{
     },
 };
 
+/// The first terminal outcome recorded for a plugin instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub enum Outcome {
+    /// The root process exited with this Windows exit code.
     Exited(u32),
+    /// The job reached its deadline.
     TimedOut,
+    /// The host revoked the job before its deadline.
     Revoked,
 }
 
+/// A revocation handle that does not keep the job alive.
 #[derive(Clone)]
-pub(crate) struct PluginJobRevoker(Weak<Mutex<State>>);
+pub struct PluginJobRevoker(Weak<Mutex<State>>);
 
 impl PluginJobRevoker {
-    pub(crate) fn revoke(&self) -> io::Result<bool> {
+    /// Returns true only if this call resolved the job as [`Outcome::Revoked`].
+    pub fn revoke(&self) -> io::Result<bool> {
         let Some(shared) = self.0.upgrade() else {
             return Ok(false);
         };
@@ -103,7 +109,9 @@ impl State {
     }
 }
 
-pub(crate) struct PluginJob {
+/// Owns a single instance's process tree. Dropping the last job handle kills
+/// remaining processes. Job limits alone provide no file or network isolation.
+pub struct PluginJob {
     job: Arc<OwnedHandle>,
     state: Arc<Mutex<State>>,
     stop: mpsc::Sender<()>,
@@ -112,7 +120,8 @@ pub(crate) struct PluginJob {
 }
 
 impl PluginJob {
-    pub(crate) fn new(memory_bytes: usize, timeout: Duration) -> io::Result<Self> {
+    /// Sets an aggregate committed-memory limit and starts the timeout now.
+    pub fn new(memory_bytes: usize, timeout: Duration) -> io::Result<Self> {
         if memory_bytes == 0
             || timeout.is_zero()
             || timeout.as_nanos().div_ceil(1_000_000) >= u128::from(INFINITE)
@@ -188,12 +197,13 @@ impl PluginJob {
             .map_err(|_| io::Error::other("job lock poisoned"))
     }
 
-    pub(crate) fn revoker(&self) -> PluginJobRevoker {
+    /// Returns a weak handle for cancelling this instance.
+    pub fn revoker(&self) -> PluginJobRevoker {
         PluginJobRevoker(Arc::downgrade(&self.state))
     }
 
     /// Borrow only for atomic assignment via PROC_THREAD_ATTRIBUTE_JOB_LIST.
-    pub(crate) fn handle(&self) -> BorrowedHandle<'_> {
+    pub fn handle(&self) -> BorrowedHandle<'_> {
         self.job.as_ref().as_handle()
     }
 
@@ -214,6 +224,12 @@ impl PluginJob {
                 ))
             }
             None => (),
+        }
+        if state.root.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "plugin job already has a root",
+            ));
         }
         self.check_member(root)?;
         state.root = Some(root.try_clone()?);
@@ -236,9 +252,9 @@ impl PluginJob {
         Ok(())
     }
 
-    /// Call immediately after creation. Consuming the owner closes the job
-    /// on every return path, including normal root exit and wait errors.
-    pub(crate) fn wait(self, root: &OwnedHandle) -> io::Result<Outcome> {
+    /// Waits for the same root passed to the project scope. Keep its registration
+    /// alive through this call. Returning closes the job even on error.
+    pub fn wait(self, root: &OwnedHandle) -> io::Result<Outcome> {
         self.check_member(root)?;
         let process = root.as_raw_handle();
         loop {

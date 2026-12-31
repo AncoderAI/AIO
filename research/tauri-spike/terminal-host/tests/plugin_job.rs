@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+// These low-level tests exercise the crate-private check_launch directly.
 #[path = "../src/plugin_job.rs"]
 mod plugin_job;
 
@@ -213,6 +214,21 @@ fn timeout_reaps_only_its_own_tree() {
     drop(other);
     check(&[&sibling, &child, &leaf], true);
     assert!(!retained.revoke().unwrap());
+}
+
+#[test]
+fn a_job_cannot_register_a_second_launch() {
+    let job = PluginJob::new(128 * MIB, LONG).unwrap();
+    let (root, id) = start(&job, "live_tree");
+    let (child, id) = descendant(id);
+    let (leaf, _) = descendant(id);
+    assert_eq!(
+        job.check_launch(&root).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert!(job.revoker().revoke().unwrap());
+    assert_eq!(job.wait(&root).unwrap(), Outcome::Revoked);
+    check(&[&root, &child, &leaf], true);
 }
 
 #[test]
