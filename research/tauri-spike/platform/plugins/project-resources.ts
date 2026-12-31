@@ -1,13 +1,15 @@
+import { randomInt, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { ProjectResource } from '../../../../src/types/api'
 import { openPackages, packageDigest } from './packages'
+import { createResourceRpc } from './resource-rpc'
 
 // The host owns both the payload and its identity. No code, paths or permissions from the renderer.
-const resources = [
+const resources = ([
   { id: 'review-checklist', title: 'Code review · 代码审查', text: '检查需求覆盖、权限边界、失败恢复及回归测试。\nCheck requirements, permission boundaries, recovery and regression tests.' },
   { id: 'handoff-checklist', title: 'Task handoff · 任务交接', text: '记录目标、改动文件、验证结果和未决事项。\nRecord the goal, changed files, verification results and open issues.' },
-].map(resource => {
+] as const).map(resource => {
   const version = '1.0.0'
   const json = JSON.stringify({
     publisher: 'aio', id: resource.id, version, hostApi: 1,
@@ -20,18 +22,28 @@ const resources = [
 })
 const trusted = new Set(resources.map(item => item.digest))
 
-export async function projectResources(
-  root: string, input: unknown, authorize: (id: string, path: string) => Promise<void>,
-): Promise<ProjectResource[]> {
+type Authorize = (id: string, path: string) => Promise<void>
+
+function parseRequest(input: unknown) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Invalid resource request')
-  const { projectId, projectPath, action, id } = input as Record<string, unknown>
+  const prototype = Object.getPrototypeOf(input)
+  if (prototype !== null && prototype !== Object.prototype) throw new TypeError('Invalid resource request')
+  const field = (key: string) => Object.getOwnPropertyDescriptor(input, key)?.value as unknown
+  const projectId = field('projectId')
+  const projectPath = field('projectPath')
+  const action = field('action')
+  const id = field('id')
   const target = resources.find(item => item.id === id)
-  if (typeof projectId !== 'string' || !projectId || typeof projectPath !== 'string' || !projectPath
+  if (typeof projectId !== 'string' || !projectId.trim() || projectId.length > 256
+    || typeof projectPath !== 'string' || !projectPath
     || (action === 'list' ? id !== undefined : !target || (action !== 'bind' && action !== 'unbind'))
-    || Object.keys(input).some(key => !['projectId', 'projectPath', 'action', 'id'].includes(key))) {
+    || Reflect.ownKeys(input).some(key => typeof key !== 'string' || !['projectId', 'projectPath', 'action', 'id'].includes(key))) {
     throw new TypeError('Invalid resource request')
   }
-  await authorize(projectId, projectPath)
+  return { projectId, projectPath, action, target }
+}
+
+function bindingsFor(root: string, { projectId, action, target }: ReturnType<typeof parseRequest>) {
   const db = new DatabaseSync(join(root, 'project-resources.sqlite3'))
   try {
     const catalog = openPackages(db, trusted)
@@ -39,12 +51,92 @@ export async function projectResources(
     const state = target
       ? catalog.apply(projectId, action === 'bind' ? { bind: [target.json] } : { unbind: [target.digest] })
       : catalog.project(projectId)
-    const bindings = new Set(state.packages.map(item => item.digest))
-    return resources.map(({ id, title, version, digest, text }) => {
-      const bound = bindings.has(digest)
-      return { id, title, version, bound, ...(bound && { text }) }
-    })
+    return new Set(state.packages.map(item => item.digest))
   } finally {
     db.close()
   }
+}
+
+export function createProjectResourceHost(
+  root: string, authorize: Authorize, current: (id: string, path: string) => boolean,
+) {
+  const rpc = createResourceRpc(async ({ id }, signal) => {
+    signal.throwIfAborted()
+    const resource = resources.find(item => item.id === id)
+    if (!resource) throw Error('Unknown resource')
+    return resource.text
+  })
+  const pending = new Set<{ projectId: string, cancel: () => void }>()
+  let closed = false
+
+  function revokeProject(id: string) {
+    for (const request of pending) if (request.projectId === id) request.cancel()
+  }
+
+  function reset() {
+    for (const request of pending) request.cancel()
+  }
+
+  async function handle(input: unknown): Promise<ProjectResource[]> {
+    if (closed) throw Error('Resource host closed')
+    const request = parseRequest(input)
+    const { projectId, projectPath } = request
+    let rejectAuthorization: (error: Error) => void
+    const channels = new Set<() => void>()
+    const active = { projectId, cancel }
+    function cancel() {
+      pending.delete(active)
+      for (const revoke of channels) revoke()
+      rejectAuthorization(Error('Resource request revoked'))
+    }
+    function allowed() {
+      return current(projectId, projectPath) === true && pending.has(active)
+    }
+
+    // Register before authorization so a late approval cannot resurrect an old request.
+    try {
+      await new Promise<void>((resolve, reject) => {
+        rejectAuthorization = reject
+        pending.add(active)
+        authorize(projectId, projectPath).then(resolve, reject)
+      })
+      if (!allowed()) throw Error('Project authorization changed')
+      const bindings = bindingsFor(root, request)
+      if (request.action === 'unbind') {
+        for (const other of pending) {
+          if (other !== active && other.projectId === projectId) other.cancel()
+        }
+      }
+
+      const result: ProjectResource[] = []
+      for (const { id, title, version, digest } of resources) {
+        const item: ProjectResource = { id, title, version, bound: bindings.has(digest) }
+        if (item.bound) {
+          const scope = { subject: randomUUID(), generation: randomInt(2 ** 47), projectId, id }
+          const channel = rpc.bind(scope, allowed)
+          channels.add(channel.revoke)
+          const reply = await channel.dispatch({ ...scope, version: 1, method: 'resource.read' })
+          if (!reply.ok || typeof reply.text !== 'string') throw Error('Resource read denied')
+          item.text = reply.text
+        }
+        result.push(item)
+      }
+      if (!allowed()) throw Error('Project authorization changed')
+      return result
+    } finally {
+      pending.delete(active)
+      for (const revoke of channels) revoke()
+    }
+  }
+
+  function close() {
+    closed = true
+    reset()
+  }
+
+  return { handle, revokeProject, reset, close }
+}
+
+export function projectResources(root: string, input: unknown, authorize: Authorize): Promise<ProjectResource[]> {
+  return createProjectResourceHost(root, authorize, () => true).handle(input)
 }

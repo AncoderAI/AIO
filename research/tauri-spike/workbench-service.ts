@@ -42,7 +42,7 @@ import { SessionService } from '../../electron/main/sessions'
 import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
-import { projectResources } from './platform/plugins/project-resources'
+import { createProjectResourceHost } from './platform/plugins/project-resources'
 import { PluginOperations } from './integrations/omp/plugin-operations'
 import { userInfo as desktopUser } from 'node:os'
 import { PluginService } from '../../electron/main/plugins'
@@ -138,6 +138,7 @@ interface ServiceContext {
   acp?: AcpService
   remote?: { projectId: string; service: RemoteService }
   plugins: PluginService
+  resourceHost: ReturnType<typeof createProjectResourceHost>
   pluginOperations?: PluginOperations
   store: JsonStateStore
   discovery: HarnessDiscoveryService
@@ -576,6 +577,7 @@ async function addSelectedProject(context: ServiceContext, pathValue: unknown, p
     createdHere = true
     return created
   })
+  if (!createdHere) context.resourceHost.revokeProject(project.id)
   if (createdHere && !id && typeof AIO_PROJECT_TOOLS !== 'undefined') {
     void projectInitialization(context, project.id, captured.path, 'scan', new AbortController().signal)
       .catch(() => diagnostic('Project initialization unavailable. Use project-tool init to retry.'))
@@ -678,6 +680,15 @@ async function restoreHeadlessWorktree(context: ServiceContext, record: AgentWor
   const active = await context.agentWorktrees.restore(record, repository)
   await authorizedCwd(context, active.cwd, active.projectId)
   return { active, repository }
+}
+
+async function removeStoredProject(context: ServiceContext, id: string) {
+  context.resourceHost.revokeProject(id)
+  return context.store.update(state => {
+    const previousLength = state.projects.length
+    state.projects = state.projects.filter(project => project.id !== id)
+    return state.projects.length !== previousLength
+  })
 }
 
 async function projectHistoryScope(context: ServiceContext, value: unknown) {
@@ -1498,6 +1509,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         patch.terminalShell = (await terminalService(context)).validateShell(patch.terminalShell)
       }
       const saved = await context.store.update((state) => Object.assign(state.settings, patch))
+      context.resourceHost.reset()
       if (patch.headlessAutoConcurrency !== undefined || patch.headlessMaxActiveJobs !== undefined) {
         context.headlessCapacity.settingsChanged()
       }
@@ -1573,16 +1585,13 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const id = requireString(first, 'project id', { min: 1, max: 128 })
       const project = context.store.getProjects().find((candidate) => candidate.harness === 'omp' && candidate.id === id)
       if (!project) return false
+      context.resourceHost.revokeProject(id)
       await context.coding.stopForProject(project.folders)
       await context.agents.stopForProjectRoots(project.folders)
       await context.terminals?.killForProjectRoots(project.folders)
       await context.codeReader.closeForRoots(project.folders)
       context.botControl?.revokePairings(id)
-      return context.store.update((state) => {
-        const previousLength = state.projects.length
-        state.projects = state.projects.filter((candidate) => candidate.id !== id)
-        return state.projects.length !== previousLength
-      })
+      return removeStoredProject(context, id)
     }
     case 'projects:list-worktrees': {
       if (context.smoke) return []
@@ -1664,7 +1673,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const projectId = record.projectId
       if (!await context.agentWorktrees.discardClean(cwd, id)) return false
       await context.headlessRecovery.clearProject(projectId)
-      await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
+      await removeStoredProject(context, projectId)
       return true
     }
     case 'projects:claim-agent-worktree': {
@@ -1767,7 +1776,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           }
           result.removed.push(entry.id)
           await context.headlessRecovery.clearProject(projectId)
-          await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
+          await removeStoredProject(context, projectId)
         } catch (error) {
           diagnostic(`[workbench-service] clean worktree recycle bin: ${errorMessage(error)}`)
           if (!result.removed.includes(entry.id)) result.retained.push({ id: entry.id, reason: 'cleanup-failed' })
@@ -1981,13 +1990,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:import-skills': return importSkills(first, aioSkillRoot())
     case 'plugins:set-skill-enabled': return setAioSkillEnabled(context.plugins, first, second, third)
     case 'plugins:refresh': return context.plugins.refresh()
-    case 'plugins:resources':
-      return projectResources(context.appDataPath, first, async (id, path) => {
-        const current = () => context.store.getProjects().find(project => project.id === id && project.primaryFolder === path)
-        if (!current() || context.shuttingDown) throw new Error('Project is unavailable')
-        await authorizedCwd(context, path, id)
-        if (!current() || context.shuttingDown) throw new Error('Project authorization changed')
-      })
+    case 'plugins:resources': return context.resourceHost.handle(first)
     case 'plugins:operation': return pluginOperations(context).handle(context.plugins, first)
     case 'plugins:install': return pluginOperations(context).legacyInstall(context.plugins, first)
     case 'plugins:install-extension': return context.plugins.installExtension(first)
@@ -2275,9 +2278,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         }, record.ownerProjectId)
         await waitForConflictResolver(headless, job)
       } finally {
-        if (!existed) await context.store.update((state) => {
-          state.projects = state.projects.filter((candidate) => candidate.id !== project.id)
-        })
+        if (!existed) await removeStoredProject(context, project.id)
       }
     },
   })
@@ -2530,9 +2531,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         }
         if (await agentWorktrees.discardClean(repository, record.id, record.disposeRequestedAt)) {
           await headlessRecovery.clearProject(record.projectId)
-          await store.update((state) => {
-            state.projects = state.projects.filter((project) => project.id !== record.projectId)
-          })
+          await removeStoredProject(context, record.projectId)
         }
       }
     })().catch((error) => diagnostic(`[workbench-service] dispose closed worktrees: ${errorMessage(error)}`))
@@ -2540,7 +2539,14 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  const currentResourceProject = (id: string, path: string) => !context.shuttingDown &&
+    store.getProjects().some(project => project.id === id && project.primaryFolder === path)
+  const resourceHost = createProjectResourceHost(appDataPath, async (id, path) => {
+    if (!currentResourceProject(id, path)) throw new Error('Project is unavailable')
+    await authorizedCwd(context, path, id)
+    if (!currentResourceProject(id, path)) throw new Error('Project authorization changed')
+  }, currentResourceProject)
+  context = { resourceHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -3332,7 +3338,10 @@ After context compaction or a restart, use task-list --json to find your existin
       const memoryRead = request.channel === 'projects:memory' &&
         ['list', 'read', 'search', 'deleted', 'versions', 'revision', 'settings'].includes(
           String((request.args[1] as { action?: unknown } | null)?.action))
-      if (panelReads.has(request.channel) || memoryRead) startBackgroundRequest()
+      // A delayed resource read must not serialize unbind or project removal behind it.
+      const resourceRead = request.channel === 'plugins:resources'
+        && isRecord(request.args[0]) && request.args[0].action === 'list'
+      if (panelReads.has(request.channel) || memoryRead || resourceRead) startBackgroundRequest()
       else queue = queue.then(() => {
         if (context.shuttingDown) {
           emit({ id: request.id, error: 'Workbench closed before this request started' })
@@ -3379,6 +3388,7 @@ After context compaction or a restart, use task-list --json to find your existin
     return completed
   }
   context.shuttingDown = true
+  context.resourceHost.close()
   recoveryAbort.abort()
   context.acp?.close()
   if (context.remote) await waitForShutdown('remote sharing', context.remote.service.close(), 750)

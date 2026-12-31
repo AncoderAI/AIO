@@ -477,7 +477,17 @@ describe('named Bot tasks through a restarted workbench process', () => {
       service = start()
       expect((await call(owner))[0].bound).toBe(true)
       expect((await call(other))[0].bound).toBe(false)
+      await expect(service.request('plugins:resources', {
+        projectId: owner.id, projectPath: owner.primaryFolder, action: 'list', subject: 'spoofed', generation: 1,
+      })).rejects.toThrow()
+      expect((await call(other, 'bind', item.id))[0].text).toBeTruthy()
       expect((await call(owner, 'unbind', item.id))[0].text).toBeUndefined()
+      expect((await call(other))[0].text).toBeTruthy()
+      await service.request('settings:update', {})
+      expect((await call(other))[0].text).toBeTruthy()
+      expect(await service.request('projects:remove', other.id)).toBe(true)
+      await expect(call(other)).rejects.toThrow()
+      expect((await call(owner))[0].bound).toBe(false)
     } finally {
       await service.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true })
