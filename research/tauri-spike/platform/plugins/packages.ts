@@ -66,7 +66,9 @@ export function openStaticPackages(db: DatabaseSync, trusted: ReadonlySet<string
 }
 
 function createCatalog(db: DatabaseSync, trusted: ReadonlySet<string>, validate?: (json: string) => void) {
-  const format = validate ? 2 : 1
+  // Pin the writer version at open. An explicit G1 migration fences older handles.
+  const migrated = validate && db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='static_origin'").get()
+  const format = validate ? (migrated ? 3 : 2) : 1
   function transaction<T>(write: boolean, fn: () => T): T {
     db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
     try {

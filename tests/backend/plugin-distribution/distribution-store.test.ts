@@ -1,0 +1,310 @@
+import { randomUUID } from 'node:crypto'
+import { readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  type Ctx, type Intent, negotiate, type Plan, type Proof, type Result, type Stamp,
+} from '../../../research/tauri-spike/contracts/plugins/distribution'
+import {
+  type DistributionHost, migrateStaticCatalog, openDistributionStore, resolveDistribution,
+} from '../../../research/tauri-spike/platform/plugins/distribution-store'
+import { openStaticPackages, packageDigest } from '../../../research/tauri-spike/platform/plugins/packages'
+
+const vectors = JSON.parse(readFileSync(new URL('./vectors/v1.json', import.meta.url), 'utf8'))
+const release = JSON.parse(vectors.release.raw)
+const now = vectors.initial.lastSync
+const expiresAt = now + 60000
+const proof: Proof = {
+  domain: 'lab', sourceId: release.sourceId, publisher: release.publisher, id: release.id,
+  target: release.target, sha256: release.sha256, version: release.version, keyId: release.keyId,
+  releaseDigest: packageDigest(vectors.release.raw), sequence: 1, policyDigest: 'a'.repeat(64),
+  originalRef: 'protected', manifest: JSON.parse(vectors.manifest), compatibility: ok(negotiate(release, vectors.host)),
+}
+const empty = { epoch: 0, proofs: [], locks: [] }
+const connections: DatabaseSync[] = []
+const files: string[] = []
+afterEach(() => {
+  for (const db of connections.splice(0)) db.close()
+  for (const path of files.splice(0)) rmSync(path, { force: true })
+})
+
+function ok<T>(result: Result<T>) {
+  if (!result.ok) throw Error(result.code)
+  return result.value
+}
+
+function fixture(path = ':memory:') {
+  const db = new DatabaseSync(path)
+  connections.push(db)
+  let head: ReturnType<DistributionHost['checkpoint']> = { sealed: { seq: 0, digest: '0'.repeat(64) } }
+  let fenced = false
+  const host: DistributionHost = {
+    domain: 'lab', now: () => now, assertCurrent() {}, assertIsolation() {},
+    authorize() { if (fenced) throw Error('fenced') },
+    fence() { fenced = true },
+    isolated() { fenced = false },
+    verify() {}, verifyPlan() {},
+    checkpoint: () => head,
+    prepare(sealed, pending) {
+      expect(sealed).toEqual(head.sealed)
+      head = { sealed, pending }
+    },
+    finish(sealed) {
+      head = { sealed }
+    },
+  }
+  const ctx: Ctx = {
+    principal: { identityDomain: 'company', subjectId: 'alice', session: 'secret', window: 'main',
+      strength: 'mfa', expiresAt, authEpoch: 1 },
+    projectInstance: 'p1', root: 'C:/private', action: 'apply', grantId: 'sensitive', requestId: 'request', deadline: expiresAt,
+  }
+  const stamp: Stamp = { domain: 'lab', rootRevision: 1, sequence: 1, policyDigest: proof.policyDigest,
+    denyGeneration: 0, authEpoch: 1, epoch: 0, expiresAt }
+  const intent: Intent = { v: 1, identityDomain: 'company', projectInstance: 'p1', subjectId: 'alice',
+    binding: 'reader', action: 'apply', opId: 'op1', requestKey: 'key', parameterDigest: 'f'.repeat(64),
+    target: release.target, expectedEpoch: 0, sourceId: 'lab', publisher: 'acme' }
+  const open = () => openDistributionStore(db, host)
+  const count = () => db.prepare('SELECT count(*) n FROM distribution_security_audit').get()?.n
+  function plan(proofs = [proof], removed: string[] = []): Plan {
+    return { epoch: stamp.epoch, proofs, locks: resolveDistribution(proofs, empty),
+      planId: 'plan', stamp: { ...stamp }, digest: 'planDigest', expiresAt,
+      diff: { bound: proofs.map(p => p.sha256), removed, retained: [] } }
+  }
+  const confirm = (nonce = 'once') => ({ principal: ctx.principal, projectInstance: ctx.projectInstance,
+    root: ctx.root, action: intent.action, planDigest: 'planDigest', nonce, expiresAt })
+  async function apply(proofs = [proof], removed: string[] = []) {
+    const store = open()
+    const op = ok(await store.beginIntent(ctx, intent))
+    return ok(await store.commit(ctx, op, plan(proofs, removed), stamp, confirm(intent.opId)))
+  }
+  return { db, host, open, stamp, ctx, intent, plan, confirm, count, apply }
+}
+
+describe('distribution catalog', () => {
+  it('rolls back interrupted G1 migration, fences old handles and keeps receipts private', async () => {
+    const { db } = fixture()
+    const open = () => openStaticPackages(db, new Set(), () => {})
+    const old = open()
+    db.exec(`INSERT INTO static_ops VALUES('p1','op1','h','{"epoch":1,"bound":[],"removed":[],"retained":[]}',1)`)
+    expect(() => migrateStaticCatalog(db, new Set(), () => { throw Error('power') })).toThrow('power')
+    expect(db.prepare('SELECT * FROM catalog').get()).toEqual({ format: 2, min_writer: 2, committed: 1 })
+    expect(old.receipt('p1', 'op1')?.epoch).toBe(1)
+    migrateStaticCatalog(db, new Set())
+    migrateStaticCatalog(db, new Set())
+    const changes = db.prepare('SELECT total_changes() n').get()
+    expect(() => old.write(() => db.exec('DELETE FROM static_ops'))).toThrow('read-only')
+    expect(db.prepare('SELECT total_changes() n').get()).toEqual(changes)
+    expect(open().receipt('p1', 'op1')?.epoch).toBe(1)
+    const f = fixture()
+    expect(await f.open().status({ ...f.ctx, action: 'status' }, 'op1')).toMatchObject({ code: 'denied' })
+    expect((await f.apply()).epoch).toBe(1)
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='distribution_ops'").get()).toBeUndefined()
+  })
+
+  it('recovers interrupted initialization and refuses an older catalog or protected tail', async () => {
+    const f = fixture()
+    f.host.fault = () => { throw Error('power') }
+    expect(f.open).toThrow('power')
+    expect(f.db.prepare('SELECT 1 FROM sqlite_schema').get()).toBeUndefined()
+    delete f.host.fault
+    const store = f.open()
+    ok(await store.snapshot(f.ctx, f.stamp))
+    f.db.exec('UPDATE catalog SET min_writer=4')
+    expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
+    f.db.exec('UPDATE catalog SET min_writer=3')
+    f.host.checkpoint = () => ({ sealed: { seq: 2, digest: 'bad' } })
+    expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
+    expect(f.count()).toBe(1)
+  })
+
+  it('reuses same parameters, conflicts on changes and conceals owner and receipt', async () => {
+    const f = fixture()
+    const s = f.open()
+    const receipt = await f.apply()
+    expect(ok(await s.beginIntent(f.ctx, { ...f.intent, opId: 'retry' })).receipt).toEqual(receipt)
+    expect(await s.beginIntent(f.ctx, { ...f.intent, parameterDigest: 'b'.repeat(64) })).toMatchObject({ code: 'conflict' })
+    const other = { ...f.ctx, principal: { ...f.ctx.principal, subjectId: 'bob' } }
+    expect(await s.beginIntent(other, { ...f.intent, subjectId: 'bob' })).toMatchObject({ code: 'denied' })
+    const query = { ...other, action: 'status' as const }
+    expect(await s.status(query, 'op1')).toEqual(await s.status(query, 'missing'))
+    expect(ok(await s.status({ ...f.ctx, action: 'status' }, 'op1')).receipt).toEqual(receipt)
+    expect(f.count()).toBe(8)
+    const audit = JSON.stringify(f.db.prepare('SELECT * FROM distribution_security_audit').all())
+    expect(audit).not.toMatch(/alice|private|secret|sensitive|Example/)
+    expect(() => f.db.exec('DELETE FROM distribution_security_audit')).toThrow('append only')
+    expect(() => f.db.exec("UPDATE distribution_security_audit SET payload=''")).toThrow('append only')
+  })
+
+  for (const point of ['beforeCommit', 'afterCommit'] as const) {
+    it(`reconciles power loss at ${point} without replay`, async () => {
+      const f = fixture()
+      const s = f.open()
+      const op = ok(await s.beginIntent(f.ctx, f.intent))
+      f.host.fault = p => { if (point === p) throw Error('power') }
+      expect(await s.commit(f.ctx, op, f.plan(), f.stamp, f.confirm())).toMatchObject({ code: 'unavailable' })
+      const result = ok(await f.open().status({ ...f.ctx, action: 'reconcile' }, 'op1'))
+      const expected = vectors.cases.find((v: { name: string }) =>
+        v.name === (point === 'beforeCommit' ? 'power before commit' : 'power after commit')).expected
+      expect(result.state).toBe(expected.state)
+      expect(f.count()).toBe(expected.audits)
+      expect(f.db.prepare('SELECT count(*) n FROM distribution_markers').get()?.n).toBe(expected.writes)
+      expect(ok(await s.beginIntent(f.ctx, f.intent)).state).toBe(result.state)
+    })
+  }
+
+  it.each(['UPDATE distribution_ops SET receipt=NULL', "UPDATE distribution_markers SET digest='invalid'"])(
+    'blocks replays with a different key when evidence conflicts (%s)', async corruption => {
+    const f = fixture()
+    await f.apply()
+    f.db.exec(corruption)
+    const s = f.open()
+    expect(ok(await s.status({ ...f.ctx, action: 'reconcile' }, 'op1')).state).toBe('unknown')
+    expect(await s.beginIntent(f.ctx, { ...f.intent, requestKey: 'new', opId: 'new', expectedEpoch: 1 }))
+      .toMatchObject({ code: 'busy' })
+  })
+
+  it('cannot replay an abandoned intent after restart without commit evidence', async () => {
+    const f = fixture()
+    const op = ok(await f.open().beginIntent(f.ctx, f.intent))
+    const restarted = f.open()
+    expect(ok(await restarted.beginIntent(f.ctx, f.intent)).state).toBe('unknown')
+    expect(await restarted.commit(f.ctx, op, f.plan(), f.stamp, f.confirm())).toMatchObject({ code: 'busy' })
+    expect(f.db.prepare('SELECT 1 FROM distribution_markers').get()).toBeUndefined()
+  })
+
+  it('keeps the protected deny in force after isolation audit failure and restart', async () => {
+    const f = fixture()
+    await f.apply()
+    f.stamp.epoch = 1
+    const decision = { state: 'deny' as const, nextBoundary: expiresAt,
+      rules: [{ ruleId: 'stop', scope: { publisher: 'acme' }, effectiveAt: now, reasonCode: 'revoked' }] }
+    f.db.exec(`CREATE TRIGGER broken BEFORE INSERT ON distribution_security_audit
+      BEGIN SELECT RAISE(ABORT,'offline'); END`)
+    expect(await f.open().isolate('lab', decision, f.stamp)).toMatchObject({ code: 'unavailable' })
+    f.db.exec('DROP TRIGGER broken')
+    const s = f.open()
+    expect(await s.snapshot(f.ctx, f.stamp)).toMatchObject({ ok: false })
+    expect(ok(await s.isolate('lab', decision, f.stamp))).toEqual({ p1: 2 })
+    expect(ok(await s.snapshot(f.ctx, { ...f.stamp, epoch: 2 })).proofs).toEqual([])
+  })
+
+  it('rejects reads and rolls back writes when auditing fails', async () => {
+    const f = fixture()
+    const s = f.open()
+    const op = ok(await s.beginIntent(f.ctx, f.intent))
+    f.db.exec(`CREATE TRIGGER broken BEFORE INSERT ON distribution_security_audit
+      BEGIN SELECT RAISE(ABORT,'offline'); END`)
+    for (const result of [await s.snapshot(f.ctx, f.stamp), await s.beginIntent(f.ctx, f.intent),
+      await s.status({ ...f.ctx, action: 'status' }, 'op1'), await s.commit(f.ctx, op, f.plan(), f.stamp, f.confirm())]) {
+      expect(result).toMatchObject({ code: 'unavailable' })
+    }
+    expect(f.count()).toBe(1)
+    expect(f.db.prepare('SELECT 1 FROM distribution_projects').get()).toBeUndefined()
+    expect(f.db.prepare('SELECT state FROM distribution_ops').get()?.state).toBe('pending')
+  })
+
+  it('serializes two writers competing for the same epoch', async () => {
+    const f = fixture()
+    const s = f.open()
+    const b = ok(await s.beginIntent(f.ctx, { ...f.intent, opId: 'b', binding: 'other', requestKey: 'b' }))
+    await f.apply()
+    expect(await s.commit(f.ctx, b, f.plan(), f.stamp, f.confirm('b'))).toMatchObject({ code: 'stale' })
+    expect(f.db.prepare('SELECT count(*) n FROM distribution_markers').get()?.n).toBe(1)
+  })
+
+  it('rechecks generation, holds and all project references across reinstall', async () => {
+    const path = join(tmpdir(), `distribution-${randomUUID()}.db`)
+    files.push(path)
+    const f = fixture(path)
+    await f.apply()
+    const ticket = () => ({ digest: proof.sha256,
+      generation: String(f.db.prepare('SELECT generation FROM distribution_artifacts').get()?.generation) })
+    const old = ticket()
+    const s = f.open()
+    expect(ok(await s.collect(old))).toBe(false)
+    const advance = (epoch: number) => {
+      f.stamp.epoch = f.intent.expectedEpoch = epoch
+      f.intent.requestKey = f.intent.opId = `op${epoch + 1}`
+    }
+    advance(1)
+    await f.apply([], [proof.sha256])
+    f.db.prepare("INSERT INTO distribution_holds VALUES(?,'recovery','backup')").run(old.digest)
+    expect(ok(await s.collect(old))).toBe(false)
+    f.db.exec('DELETE FROM distribution_holds')
+    advance(2)
+    const other = new DatabaseSync(path)
+    connections.push(other)
+    const collector = openDistributionStore(other, f.host)
+    let race: Result<boolean> | undefined
+    f.host.fault = point => {
+      if (point === 'beforeCommit') race = collector.collect(old)
+    }
+    await f.apply()
+    delete f.host.fault
+    expect(race).toMatchObject({ code: 'busy' })
+    const fresh = ticket()
+    expect(fresh).not.toEqual(old)
+    advance(3)
+    await f.apply([], [proof.sha256])
+    expect(ok(collector.collect(old))).toBe(false)
+    expect(ok(await s.collect(fresh))).toBe(true)
+    expect(f.db.prepare('SELECT digest,proof FROM distribution_artifacts').get()).toEqual({ digest: old.digest, proof: null })
+  })
+
+  function graph() {
+    const provider = structuredClone(proof)
+    provider.id = provider.manifest.id = 'theme'
+    provider.manifest.contributions[0].optional = []
+    provider.manifest.contributions[0].provides = [{ name: 'theme', version: 1 }]
+    provider.sha256 = packageDigest(JSON.stringify(provider.manifest))
+    const required = structuredClone(proof)
+    required.id = required.manifest.id = 'required'
+    const part = required.manifest.contributions[0]
+    part.requires = part.optional
+    part.optional = []
+    required.sha256 = packageDigest(JSON.stringify(required.manifest))
+    return { required, provider }
+  }
+
+  it('propagates isolation to required consumers across projects and degrades optional edges once', async () => {
+    const f = fixture()
+    const { required, provider } = graph()
+    await f.apply([proof, required, provider])
+    f.ctx.projectInstance = f.intent.projectInstance = 'p2'
+    f.intent.opId = 'op2'
+    await f.apply([proof, required, provider])
+    const s = f.open()
+    const rule = { ruleId: 'revoked', scope: { sha256: provider.sha256 }, effectiveAt: now, reasonCode: 'blocked' }
+    const decision = { state: 'deny' as const, rules: [rule], nextBoundary: expiresAt }
+    expect(ok(await s.isolate('lab', decision, f.stamp))).toEqual({ p1: 2, p2: 2 })
+    expect(ok(await s.isolate('lab', decision, f.stamp))).toEqual({})
+    f.stamp.epoch = 2
+    expect(ok(await s.snapshot(f.ctx, f.stamp))).toEqual({ epoch: 2, proofs: [proof], locks: [] })
+    f.stamp.sequence++
+    expect(ok(await s.isolate('lab', { ...decision, state: 'allow', rules: [{ ...rule, liftApproval: 'approved' }] },
+      f.stamp))).toEqual({ p1: 3, p2: 3 })
+    f.stamp.epoch++
+    expect(ok(await s.snapshot(f.ctx, f.stamp)).proofs).toEqual([proof])
+  })
+
+  it('rejects foreign selections and keeps stable pins across consumer upgrades', () => {
+    const { provider, required } = graph()
+    const select = vectors.cases.find((v: { name: string }) => v.name === 'cross domain select').input.select
+    expect(() => resolveDistribution([proof, provider], empty, select)).toThrow('denied')
+    for (const change of [{ domain: 'foreign' }, { sourceId: 'other' }]) {
+      const foreign = { ...provider, ...change }
+      expect(() => resolveDistribution([proof, foreign], empty,
+        { 'acme/reader#panel:theme': 'acme/theme#panel' })).toThrow('denied')
+      expect(resolveDistribution([proof, foreign], empty)).toEqual([])
+      expect(() => resolveDistribution([required, foreign], empty)).toThrow('conflict')
+    }
+    const proofs = [required, provider]
+    const previous = { epoch: 1, proofs, locks: resolveDistribution(proofs, empty) }
+    const changed = proofs.map(p => ({ ...p, sha256: packageDigest(p.id) }))
+    expect(() => resolveDistribution(changed, previous)).toThrow('conflict')
+    expect(resolveDistribution(changed, previous, { 'acme/required#panel:theme': 'acme/theme#panel' })).toHaveLength(1)
+  })
+})
+
