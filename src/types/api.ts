@@ -403,6 +403,29 @@ export interface ProjectResource {
   text?: string
 }
 
+export interface PluginRunMetrics {
+  schemaVersion: 1
+  status: 'exited' | 'timed_out' | 'revoked' | 'failed'
+  exitCode: number | null
+  durationMs: number
+  prepareMs: number
+  launchMs: number
+  runMs: number
+  cleanupMs: number
+  peakCommitBytes: number
+  outputBytes: number
+  stdoutBytes: number
+  stderrBytes: number
+  eventCount: number
+  error?: string
+}
+
+export interface PluginExecutionResult extends PluginRunMetrics {
+  targetId: string
+  projectId: string
+  requestId?: string
+}
+
 export type PluginOperationRequest = { projectPath?: string } & (
   | { type: 'start'; requestKey: string; source: string; action: 'install' }
   | { type: 'start'; requestKey: string; source: string; action: CapabilityMutationInput['action']; scope: 'user' | 'project'; name: string }
@@ -1582,6 +1605,9 @@ export interface PrimeWorkApi {
       files: Array<{ path: string, additions: number, deletions: number, flags: number }>
     }>
     probe?(input: { projectId: string, projectPath: string }): Promise<{ ok: true }>
+    bindExecution?(input: { projectId: string, projectPath: string, targetId: string, action: 'bind' | 'unbind' }): Promise<{ targetId: string, bound: boolean }>
+    execute?(input: { projectId: string, projectPath: string, targetId: string, requestId?: string }): Promise<PluginExecutionResult>
+    cancelExecution?(input: { projectId: string, projectPath: string, targetId: string, requestId: string }): Promise<boolean>
     resources?(input: {
       projectId: string; projectPath: string; action: 'list' | 'bind' | 'unbind'; id?: string
     }): Promise<ProjectResource[]>

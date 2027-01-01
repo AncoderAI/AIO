@@ -3,19 +3,29 @@ use crate::plugin_job::{PluginJob, PluginJobRevoker};
 use std::{
     collections::BTreeMap,
     io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
     sync::{Arc, Mutex, Weak},
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_INSUFFICIENT_BUFFER,
+    Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, HLOCAL},
     Security::{
-        GetTokenInformation, TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer,
-        TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+        Authorization::{
+            GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
+            GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        },
+        GetTokenInformation, TokenAppContainerSid, TokenCapabilities, TokenIsAppContainer, ACL,
+        DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
     },
+    Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ},
     System::Threading::{GetProcessId, GetProcessIdOfThread, OpenProcessToken, ResumeThread},
 };
 
-fn parse_container_sid(text: &str) -> io::Result<Vec<u8>> {
+pub fn parse_container_sid(text: &str) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid AppContainer SID");
     let suffix = text.strip_prefix("S-1-15-2-").ok_or_else(invalid)?;
     // winnt.h: parent and child package SIDs have 8 and 12 RIDs respectively,
@@ -35,6 +45,149 @@ fn parse_container_sid(text: &str) -> io::Result<Vec<u8>> {
         sid.extend_from_slice(&rid.to_le_bytes());
     }
     Ok(sid)
+}
+
+fn container_sid_bytes(text: &str) -> io::Result<Vec<u8>> {
+    parse_container_sid(text)
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn security_error(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(code as i32)
+}
+
+/// Adds one read/execute ACE for a single AppContainer SID and restores the
+/// exact original DACL on revocation. The host owns the file; the package
+/// never receives write, delete or directory-modify rights.
+#[derive(Debug)]
+pub struct AppContainerGrant {
+    path: Vec<u16>,
+    old_dacl: Vec<u8>,
+    restored: bool,
+}
+
+impl AppContainerGrant {
+    pub fn grant(sid_text: &str, path: &Path, execute: bool) -> io::Result<Self> {
+        let sid = container_sid_bytes(sid_text)?;
+        let is_dir = std::fs::metadata(path)?.is_dir();
+        let name = wide(path);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let code = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if code != 0 {
+            return Err(security_error(code));
+        }
+        let old_dacl = if dacl.is_null() {
+            unsafe { LocalFree(descriptor as HLOCAL) };
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to modify an object without a DACL",
+            ));
+        } else {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(dacl.cast::<u8>(), (*dacl).AclSize as usize).to_vec()
+            };
+            bytes
+        };
+        let mask = if execute {
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        } else {
+            FILE_GENERIC_READ
+        };
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: mask,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: if is_dir {
+                SUB_CONTAINERS_AND_OBJECTS_INHERIT
+            } else {
+                NO_INHERITANCE
+            },
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid.as_ptr() as *mut u16,
+            },
+        };
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let code =
+            unsafe { SetEntriesInAclW(1, &entry, old_dacl.as_ptr().cast::<ACL>(), &mut new_dacl) };
+        if code != 0 {
+            unsafe { LocalFree(descriptor as HLOCAL) };
+            return Err(security_error(code));
+        }
+        let code = unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe {
+            LocalFree(new_dacl as HLOCAL);
+            LocalFree(descriptor as HLOCAL);
+        }
+        if code != 0 {
+            return Err(security_error(code));
+        }
+        Ok(Self {
+            path: name,
+            old_dacl,
+            restored: false,
+        })
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        if self.restored {
+            return Ok(());
+        }
+        let code = unsafe {
+            SetNamedSecurityInfoW(
+                self.path.as_ptr() as *mut u16,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.old_dacl.as_ptr().cast::<ACL>(),
+                std::ptr::null_mut(),
+            )
+        };
+        if code != 0 {
+            return Err(security_error(code));
+        }
+        self.restored = true;
+        Ok(())
+    }
+
+    /// Explicitly removes the grant so the caller can observe failures.
+    pub fn revoke(mut self) -> io::Result<()> {
+        self.restore()
+    }
+}
+
+impl Drop for AppContainerGrant {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
 }
 
 fn denied() -> io::Error {

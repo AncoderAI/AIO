@@ -43,6 +43,7 @@ import { SessionService } from '../../electron/main/sessions'
 import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
+import { loadPluginExecutionConfig } from './platform/plugins/plugin-runner'
 import { createProjectResourceHost } from './platform/plugins/project-resources'
 import { PluginOperations } from './integrations/omp/plugin-operations'
 import { userInfo as desktopUser } from 'node:os'
@@ -1997,6 +1998,9 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:cancel-review': return context.resourceHost.cancelReview(first)
     case 'plugins:probe': return context.resourceHost.probe(first)
     case 'plugins:resources': return context.resourceHost.handle(first)
+    case 'plugins:bind-execution': return context.resourceHost.bindExecution(first)
+    case 'plugins:execute': return context.resourceHost.execute(first)
+    case 'plugins:cancel-execution': return context.resourceHost.cancelExecution(first)
     case 'plugins:operation': return pluginOperations(context).handle(context.plugins, first)
     case 'plugins:install': return pluginOperations(context).legacyInstall(context.plugins, first)
     case 'plugins:install-extension': return context.plugins.installExtension(first)
@@ -2552,12 +2556,17 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   let sessionChangesStarted = false
   const currentResourceProject = (id: string, path: string) => !context.shuttingDown &&
     store.getProjects().some(project => project.id === id && project.primaryFolder === path)
+  const pluginHostExe = process.platform === 'win32' ? resolve(__dirname, 'aio-terminal-host.exe') : undefined
+  const pluginExecutionConfig = await loadPluginExecutionConfig(appDataPath, pluginHostExe).catch((error) => {
+    diagnostic(`[workbench-service] plugin execution disabled: ${errorMessage(error)}`)
+    return { hostExe: pluginHostExe, enabled: false, targets: [], platform: process.platform }
+  })
   const resourceHost = createProjectResourceHost(appDataPath, async (id, path) => {
     if (!currentResourceProject(id, path)) throw new Error('Project is unavailable')
     await authorizedCwd(context, path, id)
     if (!currentResourceProject(id, path)) throw new Error('Project authorization changed')
-  }, currentResourceProject, process.platform === 'win32' ? resolve(__dirname, 'aio-terminal-host.exe') : undefined,
-    (path, signal) => git.status(path, { signal, requireProjectRoot: true }))
+  }, currentResourceProject, pluginHostExe,
+    (path, signal) => git.status(path, { signal, requireProjectRoot: true }), pluginExecutionConfig)
   context = { resourceHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
@@ -3355,7 +3364,9 @@ After context compaction or a restart, use task-list --json to find your existin
       const resourceRead = request.channel === 'plugins:resources'
         && isRecord(request.args[0]) && request.args[0].action === 'list'
       if (panelReads.has(request.channel) || memoryRead || resourceRead || request.channel === 'plugins:probe'
-        || request.channel === 'plugins:review' || request.channel === 'plugins:cancel-review') startBackgroundRequest()
+        || request.channel === 'plugins:review' || request.channel === 'plugins:cancel-review'
+        || request.channel === 'plugins:bind-execution' || request.channel === 'plugins:execute'
+        || request.channel === 'plugins:cancel-execution') startBackgroundRequest()
       else queue = queue.then(() => {
         if (context.shuttingDown) {
           emit({ id: request.id, error: 'Workbench closed before this request started' })

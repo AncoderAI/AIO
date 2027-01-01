@@ -7,4 +7,4 @@ mod plugin_job;
 mod plugin_scope;
 
 pub use plugin_job::{Outcome, PluginJob, PluginJobRevoker};
-pub use plugin_scope::{ProjectScope, Registration};
+pub use plugin_scope::{parse_container_sid, AppContainerGrant, ProjectScope, Registration};
