@@ -1,0 +1,38 @@
+{
+  "publisher": "aio",
+  "id": "rsi",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "hypothesize",
+      "kind": "skill",
+      "entry": "从脱敏训练片段提出一个候选 Skill 文本差异，每次人工单轮、零自动续轮。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "inspect",
+      "kind": "command",
+      "entry": "打开 RSI 查看说明",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "candidate-card",
+      "kind": "panel",
+      "entry": "只读核对表：父版本、候选、协议摘要、独立汇总、预算与人工决定。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}

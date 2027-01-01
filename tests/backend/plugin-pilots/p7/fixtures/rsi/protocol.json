@@ -1,0 +1,14 @@
+{
+  "protocolId": "synthetic-rsi-protocol-1",
+  "scorer": {
+    "id": "synthetic-exact-trim",
+    "version": "1.0.0",
+    "digest": "68351aba5126d7749a36f6e7a84fa3ab5ee9da187f642d868f1367c4392786ee"
+  },
+  "split": {
+    "trainingDigest": "96d4f07f30ff71107bf5986dc58682b06dfdaa708b2be45e88bd13612dc3b9c6",
+    "holdoutDigest": "9838ed58b5e7248439418032e7ce268693de29c1459931ff11290e248cb79d7f"
+  },
+  "threshold": 0.05,
+  "budget": 4
+}

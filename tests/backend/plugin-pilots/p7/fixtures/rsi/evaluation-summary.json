@@ -1,0 +1,16 @@
+{
+  "evaluationRef": "rsi-eval-1",
+  "isolated": true,
+  "independenceProof": "d5c4f3c637a054e11cc81276009a279f914f0a5bc5677c77bfea0e891766b498",
+  "aggregate": {
+    "baselineScore": 0.62,
+    "candidateScore": 0.71
+  },
+  "contamination": {
+    "detected": false,
+    "flags": []
+  },
+  "budgetUsed": 3,
+  "reviewerSummary": "Aggregate-only independent review summary: improved; no per-case feedback.",
+  "serviceAvailable": true
+}
