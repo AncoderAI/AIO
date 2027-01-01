@@ -174,6 +174,13 @@ function canonicalContent(value: unknown): string {
     .join(',')}}`
 }
 
+function containsSentinelText(value: unknown, sentinel: string): boolean {
+  if (typeof value === 'string') return value.includes(sentinel)
+  if (value === null || typeof value !== 'object') return false
+  if (Array.isArray(value)) return value.some((item) => containsSentinelText(item, sentinel))
+  return Object.values(value as Record<string, unknown>).some((item) => containsSentinelText(item, sentinel))
+}
+
 export function normalizeSkillDiff(text: string): string {
   return text.replace(/\r\n?/g, '\n')
 }
@@ -319,7 +326,7 @@ function sanitizedManualTurnId(input: unknown): string {
 }
 
 function scrubLeakage(result: RsiResult, sentinel: string | undefined): RsiResult {
-  if (!isNonEmptyText(sentinel) || !JSON.stringify(result).includes(sentinel)) return result
+  if (!isNonEmptyText(sentinel) || !containsSentinelText(result, sentinel)) return result
   const fallback: RsiResult = {
     schema: 'aio.p7.rsi.result.v1',
     manualTurnId: '',
@@ -337,7 +344,7 @@ function scrubLeakage(result: RsiResult, sentinel: string | undefined): RsiResul
     contamination: { detected: false, flags: [] },
     evaluationRef: null,
   }
-  return JSON.stringify(fallback).includes(sentinel) ? { ...fallback, protocolDigest: sha256('redacted-protocol') } : fallback
+  return containsSentinelText(fallback, sentinel) ? { ...fallback, protocolDigest: sha256('redacted-protocol') } : fallback
 }
 
 /**
@@ -395,7 +402,7 @@ export function evaluateRsi(input: RsiInput): RsiResult {
     contamination: { detected: false, flags: [] },
     evaluationRef: null,
   }
-  if (JSON.stringify(base).includes(sentinel)) {
+  if (containsSentinelText(base, sentinel)) {
     return scrubLeakage(leakRejected, sentinel)
   }
 

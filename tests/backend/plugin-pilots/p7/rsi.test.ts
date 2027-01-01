@@ -544,6 +544,43 @@ it('sanitizes holdout sentinel from invalid manual turn ids and skips persistenc
   })
 })
 
+it('detects special-character holdout sentinels without JSON escaping bypass', () => {
+  const specialSentinel = 'sent"\\\ninel'
+  const escapedSentinel = JSON.stringify(specialSentinel).slice(1, -1)
+
+  const clean = makeInput()
+  clean.failureSet.holdout.sentinel = specialSentinel
+  const cleanResult = evaluateRsi(clean)
+  expect(cleanResult.decision).toBe('pending_review')
+  expect(cleanResult.stopReason).toBeNull()
+  expect(JSON.stringify(cleanResult)).not.toContain(escapedSentinel)
+
+  const leakedCandidate = makeInput()
+  leakedCandidate.failureSet.holdout.sentinel = specialSentinel
+  leakedCandidate.candidate.diffText += `\n+ ${specialSentinel}\n`
+  const candidateResult = evaluateRsi(leakedCandidate)
+  expectFrozen(candidateResult, 'leakage_detected')
+  expect(candidateResult.candidateText).toBe('')
+  expect(candidateResult.manualTurnId).not.toContain(specialSentinel)
+  expect(JSON.stringify(candidateResult)).not.toContain(escapedSentinel)
+
+  const leakedTraining = makeInput()
+  leakedTraining.failureSet.holdout.sentinel = specialSentinel
+  leakedTraining.failureSet.trainingSnippets[0].text = `leaked ${specialSentinel}`
+  const trainingResult = evaluateRsi(leakedTraining)
+  expectFrozen(trainingResult, 'leakage_detected')
+  expect(trainingResult.trainingContext).toEqual([])
+  expect(JSON.stringify(trainingResult)).not.toContain(escapedSentinel)
+
+  const leakedTurn = makeInput()
+  leakedTurn.failureSet.holdout.sentinel = specialSentinel
+  leakedTurn.manualTurnId = `turn-${specialSentinel}`
+  const turnResult = evaluateRsi(leakedTurn)
+  expectFrozen(turnResult, 'leakage_detected')
+  expect(turnResult.manualTurnId).toBe('')
+  expect(JSON.stringify(turnResult)).not.toContain(escapedSentinel)
+})
+
 it('binds persisted draft digests to project, manual turn and row content', () => {
   withTempDatabase((path) => {
     const alpha = 'synthetic-rsi-bound-alpha'
