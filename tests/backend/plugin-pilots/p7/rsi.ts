@@ -289,10 +289,10 @@ function computeAggregate(raw: { baselineScore?: number; candidateScore?: number
   }
 }
 
-function invalidInputResult(): RsiResult {
+function invalidInputResult(manualTurnId = ''): RsiResult {
   return {
     schema: 'aio.p7.rsi.result.v1',
-    manualTurnId: '',
+    manualTurnId,
     parentDigest: '',
     candidateDigest: '',
     protocolDigest: '',
@@ -337,7 +337,7 @@ function scrubLeakage(result: RsiResult, sentinel: string | undefined): RsiResul
  * decisions. Project-bound callers must go through createRsiPilot().
  */
 export function evaluateRsi(input: RsiInput): RsiResult {
-  if (!validateInput(input)) return invalidInputResult()
+  if (!validateInput(input)) return invalidInputResult(isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : '')
 
   const frozenProtocolDigest = protocolDigest(input.protocol)
   const computedCandidateDigest = candidateDigest(input.candidate.diffText)
@@ -486,6 +486,7 @@ const rsiSchema = `
     manual_turn_id TEXT NOT NULL,
     result_json TEXT NOT NULL,
     record_key TEXT NOT NULL,
+    content_key TEXT NOT NULL,
     PRIMARY KEY(project, manual_turn_id)
   );
   CREATE TABLE IF NOT EXISTS rsi_dispatch_ledger(
@@ -495,6 +496,8 @@ const rsiSchema = `
     PRIMARY KEY(project, manual_turn_id)
   );
 `
+
+const rsiDraftColumns = ['project', 'manual_turn_id', 'result_json', 'record_key', 'content_key'] as const
 
 function toStoredRsiResult(record: RsiResult): RsiResult {
   const normalized: Record<string, unknown> = { ...record }
@@ -506,17 +509,24 @@ function toStoredRsiResult(record: RsiResult): RsiResult {
   return normalized as unknown as RsiResult
 }
 
-function rsiRecordKey(record: RsiResult): string {
+function rsiContentKey(record: RsiResult): string {
   return sha256(canonicalContent(toStoredRsiResult(record)))
 }
 
+function rsiDraftDigest(project: string, turnId: string, record: RsiResult): string {
+  return sha256(canonicalContent([project, turnId, toStoredRsiResult(record)]))
+}
+
 interface RsiDraftRow {
+  project?: unknown
+  manual_turn_id?: unknown
   result_json?: unknown
   record_key?: unknown
+  content_key?: unknown
 }
 
 function parseDraftRow(row: RsiDraftRow): RsiResult {
-  if (typeof row.result_json !== 'string' || typeof row.record_key !== 'string') {
+  if (typeof row.project !== 'string' || typeof row.manual_turn_id !== 'string' || typeof row.result_json !== 'string' || typeof row.record_key !== 'string' || typeof row.content_key !== 'string') {
     throw Error('RSI draft is corrupted')
   }
   let parsed: RsiResult
@@ -525,7 +535,9 @@ function parseDraftRow(row: RsiDraftRow): RsiResult {
   } catch {
     throw Error('RSI draft is corrupted')
   }
-  if (rsiRecordKey(parsed) !== row.record_key) throw Error('RSI draft digest mismatch')
+  if (parsed.manualTurnId !== row.manual_turn_id) throw Error('RSI draft digest mismatch')
+  if (rsiContentKey(parsed) !== row.content_key) throw Error('RSI draft digest mismatch')
+  if (rsiDraftDigest(row.project, row.manual_turn_id, parsed) !== row.record_key) throw Error('RSI draft digest mismatch')
   return parsed
 }
 
@@ -533,6 +545,15 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions) {
   if (!options?.db) throw Error('RSI pilot requires a SQLite database')
   const db = options.db
   db.exec(rsiSchema)
+  const draftColumns = new Set(
+    db
+      .prepare('PRAGMA table_info(rsi_drafts)')
+      .all()
+      .map((row) => String((row as { name: unknown }).name)),
+  )
+  for (const column of rsiDraftColumns) {
+    if (!draftColumns.has(column)) throw Error('RSI draft schema is outdated or corrupt')
+  }
 
   function withTransaction<T>(run: () => T): T {
     db.exec('BEGIN IMMEDIATE')
@@ -546,41 +567,50 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions) {
     }
   }
 
+  const draftSelect = 'SELECT project, manual_turn_id, result_json, record_key, content_key FROM rsi_drafts'
+
   function findDraft(project: string, turnId: string): RsiResult | undefined {
-    const row = db.prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ? AND manual_turn_id = ?').get(project, turnId) as RsiDraftRow | undefined
+    const row = db.prepare(`${draftSelect} WHERE project = ? AND manual_turn_id = ?`).get(project, turnId) as RsiDraftRow | undefined
     return row ? parseDraftRow(row) : undefined
   }
 
-  function findDraftByKey(project: string, key: string): RsiResult | undefined {
-    const row = db.prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ? AND record_key = ?').get(project, key) as RsiDraftRow | undefined
-    return row ? parseDraftRow(row) : undefined
+  function findDraftByContent(project: string, contentKey: string): RsiResult | undefined {
+    const rows = db.prepare(`${draftSelect} WHERE project = ? AND content_key = ? ORDER BY manual_turn_id`).all(project, contentKey) as RsiDraftRow[]
+    for (const row of rows) parseDraftRow(row)
+    return rows.length > 0 ? parseDraftRow(rows[0]) : undefined
   }
 
-  function recordExistsElsewhere(project: string, key: string): boolean {
-    const row = db.prepare('SELECT 1 FROM rsi_drafts WHERE record_key = ? AND project <> ? LIMIT 1').get(key, project)
-    return Boolean(row)
+  function recordExistsElsewhere(project: string, contentKey: string): boolean {
+    const row = db.prepare(`${draftSelect} WHERE content_key = ? AND project <> ? LIMIT 1`).get(contentKey, project) as RsiDraftRow | undefined
+    if (!row) return false
+    parseDraftRow(row)
+    return true
   }
 
   function verifyRecords(project: string, records: readonly RsiResult[]) {
     for (const record of records) {
-      const key = rsiRecordKey(record)
-      if (findDraftByKey(project, key)) continue
-      if (recordExistsElsewhere(project, key)) throw Error('RSI record belongs to another project')
+      const contentKey = rsiContentKey(record)
+      if (findDraftByContent(project, contentKey)) continue
+      if (recordExistsElsewhere(project, contentKey)) throw Error('RSI record belongs to another project')
       throw Error('RSI record is not registered for project')
     }
   }
 
   function loadDrafts(project: string): RsiResult[] {
     return db
-      .prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ? ORDER BY manual_turn_id')
+      .prepare(`${draftSelect} WHERE project = ? ORDER BY manual_turn_id`)
       .all(project)
       .map((row) => parseDraftRow(row as RsiDraftRow))
   }
 
   function saveTurn(project: string, turnId: string, result: RsiResult, dispatchCount: number) {
-    const key = rsiRecordKey(result)
+    if (result.manualTurnId !== turnId) throw Error('RSI draft turn mismatch')
+    const contentKey = rsiContentKey(result)
+    const recordKey = rsiDraftDigest(project, turnId, result)
     return withTransaction(() => {
-      const inserted = db.prepare('INSERT OR IGNORE INTO rsi_drafts(project, manual_turn_id, result_json, record_key) VALUES(?, ?, ?, ?)').run(project, turnId, JSON.stringify(result), key)
+      const inserted = db
+        .prepare('INSERT OR IGNORE INTO rsi_drafts(project, manual_turn_id, result_json, record_key, content_key) VALUES(?, ?, ?, ?, ?)')
+        .run(project, turnId, JSON.stringify(result), recordKey, contentKey)
       if (Number(inserted.changes) > 0) {
         db.prepare('INSERT OR IGNORE INTO rsi_dispatch_ledger(project, manual_turn_id, dispatch_count) VALUES(?, ?, ?)').run(project, turnId, dispatchCount)
         return { inserted: true, record: result }
@@ -613,7 +643,7 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions) {
     const turnId = isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : ''
     const result = evaluateRsi(input)
     const dispatchCount = result.stopReason === 'invalid_input' ? 0 : 1
-    if (turnId) {
+    if (turnId && result.manualTurnId === turnId) {
       const saved = saveTurn(project, turnId, result, dispatchCount)
       if (!saved.inserted) {
         return {

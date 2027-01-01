@@ -495,6 +495,89 @@ it('reopens existing drafts without dispatching or promoting and still gates by 
   })
 })
 
+it('binds persisted draft digests to project, manual turn and row content', () => {
+  withTempDatabase((path) => {
+    const alpha = 'synthetic-rsi-bound-alpha'
+    const beta = 'synthetic-rsi-bound-beta'
+    const gamma = 'synthetic-rsi-bound-gamma'
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([rsiDigest]))
+      store.apply(alpha, { bind: [manifest] })
+      store.apply(beta, { bind: [manifest] })
+      store.apply(gamma, { bind: [manifest] })
+      const pilot = createRsiPilot(store, { db })
+      const inputA = makeInput()
+      inputA.manualTurnId = 'shared-template-turn'
+      const inputB = makeInput()
+      inputB.manualTurnId = 'shared-template-turn'
+      inputB.candidate.diffText += '\n+ beta candidate for swapped rows\n'
+      const turnA = pilot.hypothesize(alpha, inputA)
+      const turnB = pilot.hypothesize(beta, inputB)
+      expect(turnA.reused).toBe(false)
+      expect(turnB.reused).toBe(false)
+      expect(turnA.candidateDigest).not.toBe(turnB.candidateDigest)
+
+      const readRow = (project: string) =>
+        db.prepare('SELECT project, manual_turn_id, result_json, record_key, content_key FROM rsi_drafts WHERE project = ?').get(project) as {
+          project: string
+          manual_turn_id: string
+          result_json: string
+          record_key: string
+          content_key: string
+        }
+      const rowA = readRow(alpha)
+      const rowB = readRow(beta)
+
+      // a) Modify only the project column of a persisted row.
+      db.prepare('UPDATE rsi_drafts SET project = ? WHERE project = ? AND manual_turn_id = ?').run(gamma, alpha, rowA.manual_turn_id)
+      expect(() => pilot.resume(gamma)).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.inspect(gamma, [turnA])).toThrow(/digest mismatch|corrupt/i)
+      db.prepare('UPDATE rsi_drafts SET project = ? WHERE project = ? AND manual_turn_id = ?').run(alpha, gamma, rowA.manual_turn_id)
+
+      // b) Swap complete result_json, record_key and content_key between two projects sharing a manual turn id.
+      db.prepare('UPDATE rsi_drafts SET result_json = ?, record_key = ?, content_key = ? WHERE project = ? AND manual_turn_id = ?').run(
+        rowB.result_json,
+        rowB.record_key,
+        rowB.content_key,
+        alpha,
+        rowA.manual_turn_id,
+      )
+      db.prepare('UPDATE rsi_drafts SET result_json = ?, record_key = ?, content_key = ? WHERE project = ? AND manual_turn_id = ?').run(
+        rowA.result_json,
+        rowA.record_key,
+        rowA.content_key,
+        beta,
+        rowB.manual_turn_id,
+      )
+      expect(() => pilot.resume(alpha)).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.resume(beta)).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.inspect(alpha, [turnA])).toThrow(/digest mismatch|corrupt/i)
+      db.prepare('UPDATE rsi_drafts SET result_json = ?, record_key = ?, content_key = ? WHERE project = ? AND manual_turn_id = ?').run(
+        rowA.result_json,
+        rowA.record_key,
+        rowA.content_key,
+        alpha,
+        rowA.manual_turn_id,
+      )
+      db.prepare('UPDATE rsi_drafts SET result_json = ?, record_key = ?, content_key = ? WHERE project = ? AND manual_turn_id = ?').run(
+        rowB.result_json,
+        rowB.record_key,
+        rowB.content_key,
+        beta,
+        rowB.manual_turn_id,
+      )
+
+      // c) Change the manual_turn_id column so it no longer matches the result's internal manualTurnId.
+      db.prepare('UPDATE rsi_drafts SET manual_turn_id = ? WHERE project = ? AND manual_turn_id = ?').run('tampered-turn', alpha, rowA.manual_turn_id)
+      expect(() => pilot.resume(alpha)).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.inspect(alpha, [turnA])).toThrow(/digest mismatch|corrupt/i)
+    } finally {
+      db.close()
+    }
+  })
+})
+
 it('gates hypothesize, inspect, candidateCard and resume through real A/B project bindings', () => {
   withTempDatabase((path) => {
     const alpha = 'synthetic-rsi-binding-alpha'
