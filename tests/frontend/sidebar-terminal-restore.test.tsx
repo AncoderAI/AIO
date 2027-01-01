@@ -381,6 +381,46 @@ describe('sidebar terminal restoration', () => {
     expect(groups[1].textContent).toContain('Second conversation')
   })
 
+  it('tracks a background worktree across root replay, truncation, collapse and completion', async () => {
+    const projectId = secondProject.id
+    const row: HeadlessSessionSummary = {
+      id: 'tree', projectId, cwd: '/tree', pluginId: 'codex', role: 'bot', title: 'Same',
+      botConversationId: 'canonical', resume: 'tree', updatedAt: firstProject.lastOpenedAt,
+    }
+    const source = { ...row, id: 'source', resume: 'source', botConversationId: 'old', cwd: '/second' }
+    const job: HeadlessJob = { ...row, id: 'job', projectId: 'grant', ownerProjectId: projectId,
+      requestedBotConversationId: 'old', status: 'running', text: '' }
+    const render = async (history: HeadlessSessionSummary[], jobs: HeadlessJob[], expanded = true) => {
+      await act(async () => root.render(<Sidebar projects={[firstProject, secondProject]} sessions={[]}
+        activeProjectId={firstProject.id} activeView="session" expandedHistoryProjects={new Set(expanded ? [projectId] : [])}
+        headlessSessions={{ [projectId]: history }} runningHeadlessJobs={jobs} onSelectProject={noop}
+        onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
+        onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined} />))
+    }
+    const dots = () => container.querySelectorAll('.session-status-mark--running')
+    await render([source, row], [job])
+    expect(dots()).toHaveLength(1)
+    expect(dots()[0].closest('button')?.dataset.headlessSessionId).toBe('tree')
+    await render([source, { ...row, id: 'coding:tree', resume: undefined }], [job])
+    expect(dots()).toHaveLength(1)
+    await render([source, row, { ...row, id: 'older', resume: 'older' }], [job])
+    expect(dots()).toHaveLength(1)
+    expect(dots()[0].closest('button')?.dataset.headlessSessionId).toBe('tree')
+    await render([source, row], [{ ...job, resume: undefined }])
+    expect(dots()).toHaveLength(1)
+    await render([row], [{ ...job, ownerProjectId: firstProject.id }])
+    expect(dots()).toHaveLength(0)
+    await render([source], [job])
+    expect(dots()).toHaveLength(0)
+    expect(container.querySelectorAll('.project-working')).toHaveLength(1)
+    await render([...Array.from({ length: 7 }, (_, i) => ({ ...source, id: String(i) })), row], [job])
+    expect(container.querySelectorAll('.project-working')).toHaveLength(1)
+    await render([], [job], false)
+    expect(container.querySelectorAll('.project-working')).toHaveLength(1)
+    await render([source, row], [{ ...job, status: 'completed' }])
+    expect(container.querySelector('.project-working, .session-status-mark--running')).toBeNull()
+  })
+
   it('shows blue running dots on expanded rows and the collapsed project', async () => {
     const runningSession: SessionRecord = { ...oldSession, id: 'running-session', title: 'Running conversation', status: 'running' }
     const headless: HeadlessSessionSummary = {

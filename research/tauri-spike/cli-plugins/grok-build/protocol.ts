@@ -10,7 +10,24 @@ export interface GrokBuildStatus {
 
 export type WireTurn = Pick<CodingTurn, 'cwd' | 'prompt' | 'model' | 'images' | 'nativeId'>
 
-export function sdkExecutionFailure(stage: string, error: unknown): string {
+const ANSI_ESCAPE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
+const CONTROL_CHARACTERS = new RegExp(`[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`, 'g')
+
+// Keep only the diagnostic headline. SDK payloads may include request dumps and stacks.
+export function diagnosticLine(message: string, credential?: string): string {
+  const headline = message.slice(0, 8192).split(/[\r\n\u2028\u2029]/, 1)[0]
+  return (credential ? headline.replaceAll(credential, '[redacted]') : headline)
+    .replace(ANSI_ESCAPE, '')
+    .replace(CONTROL_CHARACTERS, ' ')
+    .replace(/(?:\{|\[\s*["'{]|(?:^|\s)at\s+\S+\s*\().*$/, '')
+    .replace(/["']?\b(?:[\w-]*headers?|(?:proxy-)?authorization|authentication|(?:set-)?cookie|x-[\w-]+)["']?\s*[:=].*$/i, '')
+    .replace(/["']?\b(?:[\w-]*(?:api[-_]?key|token|secret|password|capability)|key|session[-_]?id)["']?\s*[:=].*$/i, '')
+    .replace(/\b(?:bearer|basic)\s+\S+|\b(?:sk|xai|key|crsr|cursor)[-_][\w.=-]+|[\w+/=-]{48,}/gi, '[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .trim().slice(0, 500)
+}
+
+export function sdkExecutionFailure(stage: string, error: unknown, credential?: string): string {
   const name = error instanceof Error ? error.name : ''
   const category = {
     AuthenticationError: 'authentication failed',
@@ -21,7 +38,8 @@ export function sdkExecutionFailure(stage: string, error: unknown): string {
     AgentNotFoundError: 'agent not found',
     FeatureUnavailableError: 'feature unavailable',
   } as const
-  const detail = Object.hasOwn(category, name) ? category[name as keyof typeof category] : 'unknown SDK error'
+  const detail = Object.hasOwn(category, name) ? category[name as keyof typeof category]
+    : (error instanceof Error && typeof error.message === 'string' && diagnosticLine(error.message, credential).replace(/\.$/, '')) || 'unknown SDK error'
   const status = error instanceof Error && 'status' in error ? error.status : undefined
   const http = typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? ` (HTTP ${status})` : ''
   return `Grok Build SDK failed while ${stage}: ${detail}${http}.`

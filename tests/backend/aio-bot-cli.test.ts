@@ -61,8 +61,8 @@ describe('AIO Bot CLI', () => {
       await bot.continueTask({ task: 'settings-fix', prompt: 'Add regression coverage.' })
       await expect(bot.listTasks()).resolves.toEqual({ tasks: [{ task: 'settings-fix', agent: 'codex' }] })
       expect(calls.map(({ url }) => url)).toEqual([
-        '/v1/tasks', '/v1/tasks/settings-fix?generation=1&waitMs=0', '/v1/tasks/settings-fix/input',
-        '/v1/tasks/settings-fix?generation=2&waitMs=0', '/v1/tasks',
+        '/v1/tasks', '/v1/tasks/settings-fix?generation=1&waitMs=900000', '/v1/tasks/settings-fix/input',
+        '/v1/tasks/settings-fix?generation=2&waitMs=900000', '/v1/tasks',
       ])
       expect(calls[0]?.body).toEqual({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.', requestId: expect.any(String) })
       expect(calls[2]?.body).toEqual({ prompt: 'Add regression coverage.', requestId: expect.any(String) })
@@ -75,14 +75,14 @@ describe('AIO Bot CLI', () => {
     expect(parseBotCliArgs(['task-list', '--json'])).toEqual({ command: 'task-list', args: {}, json: true })
     expect(parseBotCliArgs(['task-start', 'settings-fix', 'claude', 'Fix', 'saving.', '--model', 'sonnet'])).toEqual({
       command: 'task-start',
-      args: { task: 'settings-fix', agent: 'claude', prompt: 'Fix saving.', model: 'sonnet', timeoutMs: 0 },
+      args: { task: 'settings-fix', agent: 'claude', prompt: 'Fix saving.', model: 'sonnet', timeoutMs: 900_000 },
       json: false,
     })
     expect(parseBotCliArgs(['task-start', 'settings-fix', 'omp', '--stdin', '--json'])).toEqual({
-      command: 'task-start', args: { task: 'settings-fix', agent: 'omp', stdin: true, timeoutMs: 0 }, json: true,
+      command: 'task-start', args: { task: 'settings-fix', agent: 'omp', stdin: true, timeoutMs: 900_000 }, json: true,
     })
     expect(parseBotCliArgs(['task-continue', 'settings-fix', '--stdin'])).toEqual({
-      command: 'task-continue', args: { task: 'settings-fix', stdin: true, timeoutMs: 0 }, json: false,
+      command: 'task-continue', args: { task: 'settings-fix', stdin: true, timeoutMs: 900_000 }, json: false,
     })
     expect(parseBotCliArgs(['task-continue', 'settings-fix', 'Check', '--timeout-ms', '60000'])).toMatchObject({
       command: 'task-continue', args: { task: 'settings-fix', prompt: 'Check', timeoutMs: 60_000 },
@@ -171,6 +171,25 @@ describe('AIO Bot CLI', () => {
     })
   })
 
+  it('returns running progress on the default wait deadline without stopping the task', async () => {
+    const receipt = { task: 'analysis', generation: 2, status: 'running' }
+    const running = { ...receipt, progress: { text: 'partial', updatedAt: new Date().toISOString() } }
+    await withJsonSequence([receipt, running, receipt, running], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+      const expected = { ...running, timedOut: true }
+      expect(JSON.parse(await runBotCli(['task-wait', 'analysis', '--json'], env))).toEqual(expected)
+      await expect(createBotClient(env).waitTask('analysis')).resolves.toEqual(expected)
+      expect(calls.map(({ url }) => url)).toEqual(Array(2).fill([
+        '/v1/tasks/analysis', '/v1/tasks/analysis?generation=2&waitMs=900000',
+      ]).flat())
+    })
+    for (const timeoutMs of [0, 86_400_000]) {
+      const parsed = parseBotCliArgs(['task-wait', 'analysis', '--timeout-ms', String(timeoutMs)])
+      if (!('args' in parsed)) throw new Error('Expected a task-wait command')
+      expect(parsed.args.timeoutMs).toBe(timeoutMs)
+    }
+  })
+
   it('waits for the current generation before a dependent dispatch', async () => {
     const receipt = { task: 'analysis', generation: 2, status: 'running' }
     const outcome = { ...receipt, status: 'idle', lastResult: 'analysis complete' }
@@ -199,9 +218,9 @@ describe('AIO Bot CLI', () => {
       expect(calls[0]).toMatchObject({ url: '/v1/tasks', body: {
         task: 'settings-fix', agent: 'pi', prompt: 'Inspect state.\nImplement the fix.', requestId: expect.any(String),
       } })
-      expect(calls[1]?.url).toBe('/v1/tasks/settings-fix?generation=1&waitMs=0')
+      expect(calls[1]?.url).toBe('/v1/tasks/settings-fix?generation=1&waitMs=900000')
       expect(calls[2]).toMatchObject({ url: '/v1/tasks/settings-fix/input', body: { prompt: 'Add tests' } })
-      expect(calls[3]?.url).toBe('/v1/tasks/settings-fix?generation=2&waitMs=0')
+      expect(calls[3]?.url).toBe('/v1/tasks/settings-fix?generation=2&waitMs=900000')
     })
   })
 
@@ -245,7 +264,7 @@ describe('AIO Bot CLI', () => {
         .resolves.toMatchObject({ task: 'fixed', status: 'idle', lastResult: 'done' })
       expect(calls).toEqual([
         { url: '/v1/tasks', method: 'POST', body: { task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'start-1' } },
-        { url: '/v1/tasks/fixed?generation=1&waitMs=0', method: 'GET' },
+        { url: '/v1/tasks/fixed?generation=1&waitMs=900000', method: 'GET' },
       ])
     })
   })
@@ -388,7 +407,7 @@ describe('AIO Bot CLI', () => {
 
   it('accepts multiline stdin for a named headless task', () => {
     expect(parseBotCliArgs(['task-start', 'inspect', 'pi', '--stdin', '--json'])).toEqual({
-      command: 'task-start', args: { task: 'inspect', agent: 'pi', stdin: true, timeoutMs: 0 }, json: true,
+      command: 'task-start', args: { task: 'inspect', agent: 'pi', stdin: true, timeoutMs: 900_000 }, json: true,
     })
   })
 

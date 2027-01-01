@@ -5,12 +5,14 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import App from '../../src/App'
 import { DEFAULT_SETTINGS, SAMPLE_PROJECTS } from '../../src/lib/data'
-import type { AgentWorktreeRecord, AgentWorktreeTrashEntry, HeadlessSessionSummary } from '../../src/types/api'
+import type { AgentWorktreeRecord, AgentWorktreeTrashEntry, HeadlessJob, HeadlessSessionSummary } from '../../src/types/api'
 
 let openHistory: (summary: HeadlessSessionSummary) => Promise<void>
+let sidebarJobs: HeadlessJob[] = []
 vi.mock('../../src/components/Sidebar', async (original) => ({
   ...await original<typeof import('../../src/components/Sidebar')>(),
-  Sidebar: ({ onOpenHeadlessSession, pendingHeadlessSession, activeHeadlessSessionId, activeProjectId }: { activeHeadlessSessionId?: string; activeProjectId?: string; onOpenHeadlessSession: typeof openHistory; pendingHeadlessSession?: HeadlessSessionSummary }) => {
+  Sidebar: ({ onOpenHeadlessSession, pendingHeadlessSession, activeHeadlessSessionId, activeProjectId, runningHeadlessJobs }: { runningHeadlessJobs: HeadlessJob[]; activeHeadlessSessionId?: string; activeProjectId?: string; onOpenHeadlessSession: typeof openHistory; pendingHeadlessSession?: HeadlessSessionSummary }) => {
+    sidebarJobs = runningHeadlessJobs
     openHistory = onOpenHeadlessSession
     return <span data-highlight={pendingHeadlessSession?.id ?? activeHeadlessSessionId} data-project={activeProjectId} data-pending={pendingHeadlessSession?.id} />
   },
@@ -37,7 +39,7 @@ function toolsButton(container: HTMLElement) {
   return button
 }
 
-async function withTabs(check: (container: HTMLElement, resolve: () => void) => Promise<void>) {
+async function withTabs(check: (container: HTMLElement, resolve: () => void) => Promise<void>, overrides = {}) {
   let resolve!: () => void
   const pending = new Promise<void>((done) => { resolve = done })
   const readSession = vi.fn(async (_owner: string, id: string) => {
@@ -92,7 +94,7 @@ async function withTabs(check: (container: HTMLElement, resolve: () => void) => 
       listTrashedAgentWorktrees: vi.fn(empty),
     },
     projectTools: { request: vi.fn() },
-    headless: { run: vi.fn(), readSession, listSessions: empty, onEvent: subscribe },
+    headless: { run: vi.fn(), readSession, listSessions: empty, onEvent: subscribe, ...overrides },
     sessions: { list: empty, onChanged: subscribe },
     agent: { list: empty, onEvent: subscribe },
     browser: {
@@ -143,6 +145,38 @@ async function withTabs(check: (container: HTMLElement, resolve: () => void) => 
     window.localStorage.clear()
   }
 }
+
+it('reconciles background jobs without reviving a completion that raced the snapshot', async () => {
+  const job: HeadlessJob = { id: 'background', pluginId: 'codex', projectId: 'grant', ownerProjectId: 'other', status: 'running', text: '' }
+  let finish!: (jobs: HeadlessJob[]) => void
+  const snapshot = new Promise<HeadlessJob[]>(resolve => { finish = resolve })
+  const listRunningJobs = vi.fn(async (): Promise<HeadlessJob[]> => []).mockReturnValueOnce(snapshot)
+  const listeners = new Set<(job: HeadlessJob) => void>()
+  const onEvent = (listener: (job: HeadlessJob) => void) => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  await withTabs(async () => {
+    expect(listRunningJobs).toHaveBeenCalledWith('sidebar')
+    await act(async () => {
+      for (const listener of listeners) listener({ ...job, status: 'completed' })
+      finish([job])
+      await frame()
+    })
+    expect(sidebarJobs).toEqual([])
+    listRunningJobs.mockResolvedValueOnce([job])
+    const focus = () => act(async () => {
+      window.dispatchEvent(new Event('focus'))
+      await Promise.resolve()
+      await frame()
+    })
+    await focus()
+    expect(sidebarJobs).toEqual([job])
+    await focus()
+    expect(sidebarJobs).toEqual([])
+  }, { listRunningJobs, onEvent })
+})
 
 it.each([['unrelated', 1], ['same', 2]] as const)('handles closing the %s tab during a history read', async (_, index) => {
   await withTabs(async (container, resolve) => {

@@ -295,7 +295,7 @@ describe('HeadlessBotWorkspace', () => {
     steer.mockClear()
     steer.mockResolvedValue(true)
     await typeAndSend('Change the target')
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-omp-1', 'Change the target')
+    expect(steer).toHaveBeenCalledExactlyOnceWith('job-omp-1', 'Change the target', [], expect.any(String))
     expect(run).toHaveBeenCalledTimes(2)
   })
 
@@ -322,7 +322,17 @@ describe('HeadlessBotWorkspace', () => {
     expect(moved.prompt).toContain('Codex progress')
     expect(moved.prompt).toContain('/handoff omp continue with the fix')
     expect(moved.prompt).not.toContain('Queued for later')
-    expect(container.textContent).toContain('OMP is running. No text response yet.')
+    const tool = 'bash\r\n' + 'x'.repeat(500)
+    await act(async () => pending.get('job-omp-1')!.update?.({
+      id: 'job-omp-1', pluginId: 'omp', status: 'running', text: '', tools: [{ id: 'tool', name: tool, status: 'running' }],
+    }))
+    const notices = input.form!.querySelectorAll<HTMLElement>('[role="status"], [role="alert"]')
+    expect(notices).toHaveLength(1)
+    expect(notices[0].classList.contains('composer-notice')).toBe(true)
+    expect(notices[0].textContent).toMatch(/^OMP is running. No text response yet. Latest tool: bash x/)
+    expect(notices[0].textContent).not.toMatch(/[\r\n]/)
+    expect(notices[0].title).toContain(tool)
+    expect(notices[0].title).toContain('Handed off to OMP')
     expect(container.querySelector('[data-testid="headless-bot-input"]')).toBe(input)
     expect(input.value).toBe('Unsent draft')
     expect(container.textContent).not.toContain('[AIO Bot handoff]')
@@ -815,7 +825,7 @@ describe('HeadlessBotWorkspace', () => {
     run.mockImplementation(succeed)
     await act(async () => vi.advanceTimersByTimeAsync(1_000))
     expect(run.mock.calls.length).toBe(attempts + 1)
-    expect(container.querySelector('[role="status"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('OMP is running. No text response yet.')
   })
 
   it('distinguishes a starting session worktree from a running turn', async () => {
@@ -828,7 +838,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="status"]')?.textContent).toContain('Preparing this session worktree')
     await act(async () => vi.advanceTimersByTimeAsync(2_000))
     expect(run).toHaveBeenCalledTimes(2)
-    expect(container.querySelector('[role="status"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('OMP is running. No text response yet.')
   })
 
   it.each([
@@ -1110,7 +1120,7 @@ describe('HeadlessBotWorkspace', () => {
     }
     // The provider had no steering channel, so the inputs stayed queued and
     // became the next turns. Steering is best effort, never a requirement.
-    expect(steer).toHaveBeenCalledWith(expect.stringMatching(/^job-/), 'second PI message')
+    expect(steer).toHaveBeenCalledWith(expect.stringMatching(/^job-/), 'second PI message', [], expect.any(String))
   })
 
   it('shows ordinary queued follow-ups inline instead of a queue banner', async () => {
@@ -1334,7 +1344,7 @@ describe('HeadlessBotWorkspace', () => {
     await render()
     await typeAndSend('original task')
     await typeAndSend('steer this requirement')
-    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer this requirement'))
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer this requirement', [], expect.any(String)))
     expect(offerBotInput).not.toHaveBeenCalled()
     // The follow-up appears directly in the transcript; there is no separate
     // queue banner even while the running turn owns the input.
@@ -1348,7 +1358,7 @@ describe('HeadlessBotWorkspace', () => {
       expect.objectContaining({ text: 'steer this requirement', status: 'uncertain' }),
     ]))
     await act(async () => pending.get('job-claude-0')!.result.resolve({
-      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-steer',
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-steer', handledInputIds: [steer.mock.calls[0][3]],
     }))
     expect(run).toHaveBeenCalledTimes(1)
     expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
@@ -1383,7 +1393,7 @@ describe('HeadlessBotWorkspace', () => {
       id: 'job-claude-0', pluginId: 'claude', status: 'running', text: 'before submission',
     }))
     await typeAndSend('follow-up requirement')
-    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'follow-up requirement'))
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'follow-up requirement', [], expect.any(String)))
     await act(async () => active.update?.({
       id: 'job-claude-0', pluginId: 'claude', status: 'running', text: 'before submission after submission',
     }))
@@ -1406,7 +1416,7 @@ describe('HeadlessBotWorkspace', () => {
       .toEqual(['original task', 'follow-up requirement'])
   })
 
-  it('consumes several queued follow-ups that native steering merged into one turn', async () => {
+  it('consumes only confirmed native inputs and retains unconfirmed siblings without replay', async () => {
     const offerBotInput = vi.fn(async () => true)
     Object.assign(window.prime!.headless!, { offerBotInput })
     steer.mockResolvedValue(true)
@@ -1417,18 +1427,54 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(2))
     expect(steer.mock.calls.map(([, text]) => text)).toEqual(['first follow-up', 'second follow-up'])
     expect(offerBotInput).not.toHaveBeenCalled()
-    // Claude Code can coalesce both appended inputs into one provider result;
-    // the frontend still owns both IDs and must retire both on success.
     await act(async () => pending.get('job-claude-0')!.result.resolve({
       id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-multi-steer',
-      handledInputIds: [],
+      handledInputIds: [steer.mock.calls[0][3]],
     }))
     expect(run).toHaveBeenCalledTimes(1)
     expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
       .toEqual(['original task', 'first follow-up', 'second follow-up'])
     const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
-    expect(window.localStorage.getItem(key)).toBeNull()
-    expect(container.textContent).not.toContain('Queued messages')
+    expect(loadPendingInputs(window.localStorage, key, 'claude')).toEqual([
+      expect.objectContaining({ text: 'second follow-up', status: 'uncertain' }),
+    ])
+    expect(container.textContent).toContain('Delivery needs confirmation')
+  })
+
+  it('resumes only the explicitly deferred input after a renderer reload', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'later', text: 'independent task', status: 'uncertain', submittedAt: Date.now() },
+      { id: 'unknown', text: 'check this first', status: 'uncertain', submittedAt: Date.now() },
+    ], { cwd: '/repo', jobId: 'restored-job' })
+    const job: HeadlessJob = {
+      id: 'restored-job', pluginId: 'claude', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'working',
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      active: async () => [{ projectId: 'project-a', state: 'running', job }],
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    await render()
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => emit({ ...job, status: 'idle', deferredInputIds: ['later'] }))
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    expect(run.mock.calls[0][0].prompt).toBe('independent task')
+    expect(container.textContent).toContain('Delivery needs confirmation')
+  })
+
+  it('starts an explicitly deferred native input once', async () => {
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('different request')
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done',
+      deferredInputIds: [steer.mock.calls[0][3]],
+    }))
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0].prompt).toBe('different request')
   })
 
   it('does not offer an input while its native steering request is in flight', async () => {
@@ -1439,7 +1485,7 @@ describe('HeadlessBotWorkspace', () => {
     await render()
     await typeAndSend('original task')
     await typeAndSend('first follow-up')
-    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'first follow-up'))
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'first follow-up', [], expect.any(String)))
     // A later queue update re-runs the delivery effect. The in-flight steer must
     // not be mistaken for a declined one.
     await typeAndSend('second follow-up')
@@ -1450,8 +1496,8 @@ describe('HeadlessBotWorkspace', () => {
       .toEqual(['original task', 'first follow-up', 'second follow-up'])
   })
 
-  it('falls back to the inbox when native steering rejects', async () => {
-    steer.mockRejectedValue(new Error('steering unavailable'))
+  it('falls back to the inbox when native steering declines', async () => {
+    steer.mockResolvedValue(false)
     const offerBotInput = vi.fn(async () => true)
     Object.assign(window.prime!.headless!, { offerBotInput })
     await render()
@@ -1468,12 +1514,12 @@ describe('HeadlessBotWorkspace', () => {
     await render()
     await typeAndSend('original task')
     await typeAndSend('steer then fail')
-    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer then fail'))
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer then fail', [], expect.any(String)))
     await act(async () => pending.get('job-claude-0')!.result.resolve({
       id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
     }))
-    // A failed turn did not consume the steered input. It remains queued and
-    // becomes the next Bot turn instead of disappearing.
+    expect(run).toHaveBeenCalledTimes(1)
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Retry sending: steer then fail"]')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'steer then fail' })
     expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
@@ -2358,6 +2404,27 @@ describe('HeadlessBotWorkspace', () => {
       images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
     }), expect.any(Function), expect.any(AbortSignal)))
     expect(container.querySelector('[aria-label="Remove first.png"]')).toBeNull()
+  })
+
+  it('preserves an uncertain native input while dispatching an independent picture once', async () => {
+    steer.mockRejectedValue(new Error('lost native reply'))
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('uncertain delivery')
+    await pasteImage()
+    await typeAndSend('new picture task')
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-1',
+    }))
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(steer).toHaveBeenCalledTimes(1)
+    expect(offerBotInput).not.toHaveBeenCalled()
+    expect(run.mock.calls[1][0]).toMatchObject({
+      prompt: 'new picture task', images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
+    })
+    expect(container.textContent).toContain('Delivery needs confirmation')
   })
 
   it('delivers queued pictures in the next turn instead of steering with text only', async () => {

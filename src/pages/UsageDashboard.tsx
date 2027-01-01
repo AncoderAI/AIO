@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import type { PrimeWorkApi } from '@/types/api'
-import type { UsageQuery, UsageResult, UsageSummary } from '@/types/usage'
+import type { UsageQuery, UsageRequest, UsageResult, UsageSummary } from '@/types/usage'
 import '@/styles/usage.css'
 
 const ranges = ['24h', '7d', '30d', 'all'] as const
@@ -124,21 +124,21 @@ function Trend({ data, range, now, metric, setMetric }: {
   </section>
 }
 
-function UsageTable({ data, onPage, tab, setTab }: {
-  data: UsageResult; onPage(page: number): void; tab: Tab; setTab(tab: Tab): void
+function UsageTable({ data, recent, onPage, tab, setTab }: {
+  data?: UsageResult; recent?: UsageRequest[]; onPage(page: number): void; tab: Tab; setTab(tab: Tab): void
 }) {
   const { t } = useI18n()
   const { cost, number, value, full } = useFormats()
-  const { requests, providers, models } = data
-  const counts = { details: requests.total, provider: providers.length, model: models.length }
-  const pages = Math.ceil(requests.total / requests.pageSize)
-  const rows = tab === 'details' ? requests.items : tab === 'provider' ? providers : models
+  const { requests, providers = [], models = [] } = data ?? {}
+  const counts = { details: requests?.total ?? 0, provider: providers.length, model: models.length }
+  const pages = requests ? Math.ceil(requests.total / requests.pageSize) : 0
+  const rows = tab === 'details' ? recent ?? requests?.items ?? [] : tab === 'provider' ? providers : models
   const columns = tab === 'details' ? ['time', 'app', 'measurementSource', 'provider', 'model'] as const : [tab, 'requests'] as const
   const headers = [...columns, ...tokens, 'costUsd', tab === 'details' ? 'source' : 'cacheHitRate'] as const
   return <section className="usage-panel">
     <div className="usage-tabs">
       {tabs.map(key => <button type="button" key={key} onClick={() => setTab(key)} aria-pressed={tab === key}>
-        {t(`usage.${key}`)} <span>{number.format(counts[key])}</span>
+        {t(`usage.${key}`)} {data && <span>{number.format(counts[key])}</span>}
       </button>)}
     </div>
     <div className="usage-scroll">
@@ -158,7 +158,7 @@ function UsageTable({ data, onPage, tab, setTab }: {
         })}</tbody>
       </table>
     </div>
-    {tab === 'details' && pages > 1 && <div className="usage-pages">
+    {tab === 'details' && requests && pages > 1 && <div className="usage-pages">
       <button type="button" aria-label={t('usage.previous')} disabled={requests.page <= 1} onClick={() => onPage(requests.page - 1)}><ChevronLeft size={14} /></button>
       {requests.page} / {pages}
       <button type="button" aria-label={t('usage.next')} disabled={requests.page >= pages} onClick={() => onPage(requests.page + 1)}><ChevronRight size={14} /></button>
@@ -174,6 +174,7 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
   const [tab, setTab] = useState<Tab>('details')
   const [result, setResult] = useState<{ data: UsageResult; now: number; query: UsageQuery }>()
   const [loading, setLoading] = useState(true)
+  const [recent, setRecent] = useState<UsageRequest[]>()
   const [error, setError] = useState<string>()
   useEffect(() => {
     if (!api) return
@@ -181,6 +182,12 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
     let refreshed = false
     setLoading(true)
     setError(undefined)
+    setRecent(undefined)
+    const unsubscribe = query.refresh && query.range === '24h' && !query.app && !query.provider && !query.model
+      ? api.onRecent?.(rows => {
+          if (current && !refreshed && rows.length) setRecent(rows)
+        })
+      : undefined
     if (query === initialQuery) {
       void api.snapshot?.().then(data => {
         if (current && !refreshed && data?.asOf !== undefined && validTime(data.asOf)) {
@@ -190,7 +197,7 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
         // Snapshot failures leave the main query in charge of loading and errors.
       })
     }
-    api.query(query).then(data => {
+    api.query(query.snapshot ? { ...query, followLatest: true } : query).then(data => {
       refreshed = true
       if (current) {
         const { asOf } = data
@@ -199,9 +206,15 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
     }).catch(reason => {
       if (current) setError(errorMessage(reason))
     }).finally(() => {
-      if (current) setLoading(false)
+      if (current) {
+        setLoading(false)
+        setRecent(undefined)
+      }
     })
-    return () => { current = false }
+    return () => {
+      current = false
+      unsubscribe?.()
+    }
   }, [api, query])
   const refresh = () => setQuery(previous => ({ ...previous, snapshot: undefined, page: 1, refresh: true }))
   const change = (patch: UsageQuery) => setQuery(previous => ({ ...previous, snapshot: undefined, refresh: false, page: 1, ...patch }))
@@ -252,10 +265,10 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
           {summary.estimatedRequests > 0 && <span>{t('usage.estimates', { count: summary.estimatedRequests })}</span>}
           {data.skippedFiles > 0 && <span>{t('usage.skipped', { count: data.skippedFiles })}</span>}
         </div>
-        {summary.requests === 0 ? <div className="usage-message" role="status">{t('usage.empty')}</div> : <>
-          <Trend data={data} now={matchingResult.now} range={query.range ?? '24h'} metric={metric} setMetric={setMetric} />
-          <UsageTable data={data} onPage={page => change({ page, snapshot: data.snapshot })} tab={tab} setTab={setTab} />
-        </>}
+        {summary.requests === 0 ? !recent && <div className="usage-message" role="status">{t('usage.empty')}</div>
+          : <Trend data={data} now={matchingResult.now} range={query.range ?? '24h'} metric={metric} setMetric={setMetric} />}
     </>}
+    {(recent || !!summary?.requests) && <UsageTable data={data} recent={recent}
+      onPage={page => change({ page, snapshot: data?.snapshot })} tab={tab} setTab={setTab} />}
   </div>
 }

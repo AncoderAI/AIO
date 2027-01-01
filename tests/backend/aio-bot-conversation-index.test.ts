@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { botConversationOwnerId } from '../../research/tauri-spike/contracts/bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from '../../research/tauri-spike/bots/bot-conversation-index'
 import { HeadlessService } from '../../research/tauri-spike/headless/headless-service'
 
@@ -12,6 +13,17 @@ afterEach(async () => {
 })
 
 describe('BotConversationIndex', () => {
+  it('maps only live child owners to their exact grant, directory and conversation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-active-'))
+    roots.push(root)
+    const index = new BotConversationIndex(join(root, 'bindings.json'))
+    await index.bind('codex', 'first', 'grant', root, 'one')
+    await index.bind('codex', 'second', 'grant', root, 'two')
+    const owners = new Set([botConversationOwnerId('parent', root, 'two'), botConversationOwnerId('grant', root, 'one')])
+    expect(await index.activeBindings(owners)).toMatchObject([{ resume: 'first', conversationId: 'one' }])
+    expect(await index.activeBindings(new Set())).toEqual([])
+  })
+
   it('retries a failed load and preserves other provider and ordinary bindings across restart', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-index-'))
     roots.push(root)

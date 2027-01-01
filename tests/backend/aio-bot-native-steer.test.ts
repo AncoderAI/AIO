@@ -35,7 +35,7 @@ it.each(['claude', 'omp'] as const)('wakes only the current %s Bot wait on accep
   })
   const steer = vi.fn(async () => true)
   const offerBotInput = vi.fn((id: string, input: string, text: string) => control.offerInput(id, input, text))
-  const notifyBotSteered = vi.fn((id: string) => control.notifySteered(id))
+  const notifyBotSteered = vi.fn((id: string, input?: string, text?: string) => control.notifySteered(id, input, text))
   const projectBot = pluginId === 'omp'
   let env!: Record<string, string>
   const headless = new HeadlessService({
@@ -77,6 +77,18 @@ it.each(['claude', 'omp'] as const)('wakes only the current %s Bot wait on accep
     expect(await (await request(env, '/v1/inputs')).json()).toEqual({ inputs: [] })
     expect(headless.get(job.id).handledInputIds ?? []).toEqual([])
 
+    expect(await headless.steer(job.id, 'first', [], 'one')).toBe(true)
+    expect(await headless.steer(job.id, 'second', [], 'two')).toBe(true)
+    expect(await (await request(env, '/v1/inputs')).json()).toEqual({ inputs: [
+      { id: 'one', preview: 'first', nativeSteered: true },
+      { id: 'two', preview: 'second', nativeSteered: true },
+    ] })
+    expect((await request(other.env, '/v1/inputs/handled', { id: 'one' })).status).toBe(404)
+    await request(env, '/v1/inputs/handled', { id: 'one' })
+    await request(env, '/v1/inputs/next-turn', { id: 'two' })
+    expect((await request(env, '/v1/inputs/handled', { id: 'two' })).status).toBe(409)
+    expect(headless.get(job.id)).toMatchObject({ handledInputIds: ['one'], deferredInputIds: ['two'] })
+    expect(await (await request(env, '/v1/inputs')).json()).toEqual({ inputs: [] })
     expect(await headless.steer(job.id, 'between waits')).toBe(true)
     const later = wait(env)
     await vi.waitFor(() => expect(signals).toHaveLength(3))

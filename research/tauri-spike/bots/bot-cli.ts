@@ -15,6 +15,7 @@ type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | '
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
+const DEFAULT_TASK_WAIT_MS = 15 * 60_000
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -67,6 +68,9 @@ Usage:
   aio-bot workflow-start <omp|claude|codex|grok-build> <prompt>|--stdin [--json]
   aio-bot workflow-resume <run-id> <continue|retry> <attempt-id> [--json]
 
+The default wait for task-start, task-continue and task-wait is 15 minutes.
+Use --timeout-ms 0 to wait indefinitely or 1 to 86400000 for a bounded wait.
+A timeout returns the running task with timedOut=true and leaves it running.
 Commands operate within the current AIO Bot session.`
 
 const MEMORY_HELP = `Usage: aio-bot project-memory <command> [--json]
@@ -254,7 +258,7 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     if (values.length !== 1 && (values.length !== 3 || flag !== '--timeout-ms' || !/^\d+$/.test(value))) {
       fail(`${command} accepts only --timeout-ms <milliseconds>`)
     }
-    const timeoutMs = namedTaskWaitTimeout(Number(value ?? 0))
+    const timeoutMs = namedTaskWaitTimeout(Number(value ?? (command === 'task-wait' ? DEFAULT_TASK_WAIT_MS : 0)))
     return { command, args: { task, timeoutMs }, json }
   }
   if (command === 'agent-list' || command === 'project-agent-list') {
@@ -297,7 +301,7 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
       values.splice(modelIndex, 2)
     }
     const timeoutIndex = values.indexOf('--timeout-ms')
-    let timeoutMs = 0
+    let timeoutMs = DEFAULT_TASK_WAIT_MS
     if (timeoutIndex >= 0) {
       const value = values[timeoutIndex + 1]
       timeoutMs = Number(value)
@@ -321,7 +325,7 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     }
     const id = { ...dependencies, ...(index >= 0 ? { requestId } : {}) }
     const timeoutIndex = values.indexOf('--timeout-ms')
-    let timeoutMs = 0
+    let timeoutMs = command === 'task-continue' ? DEFAULT_TASK_WAIT_MS : 0
     if (timeoutIndex >= 0) {
       const value = values[timeoutIndex + 1]
       timeoutMs = Number(value)
@@ -457,7 +461,7 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
       let member: Record<string, unknown> = receipt
       if (!inputPending && receipt.status !== 'idle' && receipt.status !== 'failed') {
         try {
-          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt)
+          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt, 0)
         } catch (error) {
           tasks.push({
             ...receipt,
@@ -557,7 +561,7 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     report: (status: string, summary: string) => call('/v1/events', 'POST', { status, summary }),
     async startTask(options: { task: string; agent: NamedBotTaskAgent; prompt: string; model?: string; timeoutMs?: number; requestId?: string }) {
       taskPath(options.task)
-      const { timeoutMs = 0, ...input } = options
+      const { timeoutMs = DEFAULT_TASK_WAIT_MS, ...input } = options
       if (input.requestId !== undefined && !isContinuationId(input.requestId)) fail('Invalid --request-id')
       namedTaskWaitTimeout(timeoutMs)
       return startNamedTask(baseUrl, token, input, timeoutMs, 30_000)
@@ -565,12 +569,12 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number; requestId?: string }, prompt?: string) {
       const task = typeof taskOrOptions === 'string' ? taskOrOptions : taskOrOptions.task
       const turnPrompt = typeof taskOrOptions === 'string' ? prompt : taskOrOptions.prompt
-      const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === 'string' ? 0 : taskOrOptions.timeoutMs ?? 0)
+      const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === 'string' ? DEFAULT_TASK_WAIT_MS : taskOrOptions.timeoutMs ?? DEFAULT_TASK_WAIT_MS)
       return continueTask(baseUrl, token, '/v1/tasks', task, turnPrompt,
         typeof taskOrOptions === 'string' ? undefined : taskOrOptions.requestId, timeoutMs, 10_000)
     },
     listTasks: () => call('/v1/tasks'),
-    waitTask(task: string, timeoutMs = 0) {
+    waitTask(task: string, timeoutMs = DEFAULT_TASK_WAIT_MS) {
       taskPath(task)
       return waitForCurrentTask(baseUrl, token, '/v1/tasks', task, namedTaskWaitTimeout(timeoutMs))
     },
@@ -693,7 +697,7 @@ async function startNamedTask(baseUrl: string, token: string, input: Record<stri
   return waitForNamedTask(baseUrl, token, task, admitted, waitMs)
 }
 
-async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0,
+async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = DEFAULT_TASK_WAIT_MS,
   tasksPath = '/v1/tasks'): Promise<Record<string, unknown>> {
   const generation = admitted.generation
   if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== 'running') {

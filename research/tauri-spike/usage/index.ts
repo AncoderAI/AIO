@@ -12,7 +12,7 @@ export { recordUsage } from './capture'
 
 import type { UsageApp, UsageQuery, UsageRequest, UsageResult, UsageSummary } from '../../../src/types/usage'
 import { pricing } from './pricing'
-import { isDefaultUsageView, publishUsageSnapshot, snapshotPageSize } from './snapshot'
+import { beginPages, isDefaultUsageView, publishUsageSnapshot, readPage, snapshotPageSize } from './snapshot'
 import { locations, sync } from './sync'
 
 function empty(): UsageSummary {
@@ -72,7 +72,15 @@ function indexedSessions(db: DatabaseSync, scope: UsageScope, roots: Map<string,
   })
 }
 
-async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q: UsageQuery, now: number, scope?: UsageScope): Promise<UsageResult> {
+const timeline = `SELECT r.data,matched.data AS matched,coalesce(matched.path,r.path) AS nativePath FROM winners w INDEXED BY timeline
+ CROSS JOIN requests r ON r.rowid=w.seq
+ LEFT JOIN hidden h ON h.gateway=w.seq
+ LEFT JOIN requests matched ON matched.rowid=h.seq
+ WHERE w.ts BETWEEN ? AND ? AND NOT EXISTS(SELECT 1 FROM hidden WHERE seq=w.seq)
+ AND NOT(w.app='grok-build' AND w.source='session' AND w.ts>?)
+ ORDER BY w.ts DESC,w.id`
+
+async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q: UsageQuery, now: number, scope?: UsageScope, pages?: ReturnType<typeof beginPages>): Promise<UsageResult> {
   const project = scope && scopedUsage(scope, empty, add)
   const range = q.range ?? '24h'
   const start = range === 'all' ? Number.MIN_SAFE_INTEGER : now - windows[range] * hour
@@ -103,13 +111,7 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
       merge.run(kind, key, s.requests, s.inputTokens, s.outputTokens, s.cacheReadTokens, s.cacheWriteTokens, s.costUsd ?? 0, s.estimatedRequests, s.unpricedRequests)
     pending.clear()
   }
-  const scan = db.prepare(`SELECT r.data,matched.data AS matched,coalesce(matched.path,r.path) AS nativePath FROM winners w INDEXED BY timeline
- CROSS JOIN requests r ON r.rowid=w.seq
- LEFT JOIN hidden h ON h.gateway=w.seq
- LEFT JOIN requests matched ON matched.rowid=h.seq
- WHERE w.ts BETWEEN ? AND ? AND NOT EXISTS(SELECT 1 FROM hidden WHERE seq=w.seq)
- AND NOT(w.app='grok-build' AND w.source='session' AND w.ts>?)
- ORDER BY w.ts DESC,w.id`)
+  const scan = db.prepare(timeline)
   let n = 0
   for (const item of scan.iterate(start, now, now - 60_000)) {
     if (++n % 512 === 0) {
@@ -124,6 +126,7 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
     group('m', raw.model)
     if ((q.app && q.app !== raw.app) || (q.provider && q.provider !== raw.provider) || (q.model && q.model !== raw.model)) continue
     const row = matchedCost(raw, item.matched, price)
+    pages?.append(row)
     version.update(JSON.stringify([owner?.task, row]))
     if (owner) project?.include(owner, row)
     if (overview.requests >= offset && items.length < pageSize) items.push(row)
@@ -134,7 +137,7 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
   }
   flush()
   const snapshot = version.digest('hex')
-  if (q.snapshot !== undefined && q.snapshot !== snapshot) throw new Error('Usage changed. Restart at page 1.')
+  if (q.snapshot !== undefined && q.snapshot !== snapshot && (project || !q.followLatest)) throw new Error('Usage changed. Restart at page 1.')
   const result: UsageResult = {
     snapshot,
     asOf: now,
@@ -209,18 +212,33 @@ export function createUsageQuery(env = process.env, home = homedir(), clock = Da
   let skipped = 0
   let queue = Promise.resolve()
   let price: Price
-  return (q: UsageQuery = {}, scope?: UsageScope): Promise<UsageResult> => {
+  return (q: UsageQuery = {}, scope?: UsageScope, recent?: (items: UsageRequest[]) => void): Promise<UsageResult> => {
+    if (!scope && !q.refresh && q.snapshot) {
+      const cached = readPage(profile, q)
+      if (cached) return Promise.resolve(cached)
+    }
     const task = queue.then(() =>
       withDatabase(profile, async (db, temporary) => {
-        if (!ready || temporary || q.refresh || !db.prepare('SELECT 1 FROM cursors LIMIT 1').get()) {
+        const syncing = !ready || temporary || q.refresh || !db.prepare('SELECT 1 FROM cursors LIMIT 1').get()
+        if (syncing) {
           ready = false
           price = await pricing(paths)
+          if (recent && !scope && q.refresh && isDefaultUsageView(q)) {
+            const now = clock()
+            await sync(db, paths.roots, measurementFile(profile), now)
+            await reconcile(db)
+            const rows = db.prepare(timeline + ' LIMIT ?').all(now - 24 * hour, now, now - 60_000, snapshotPageSize)
+            if (rows.length) recent(rows.map(item => matchedCost(JSON.parse(String(item.data)), item.matched, price)))
+          }
           skipped = await sync(db, paths.roots, measurementFile(profile))
           await reconcile(db)
           ready = !temporary
         }
         const sessions = scope && indexedSessions(db, scope, paths.roots)
-        const result = await aggregate(db, price, skipped, q, clock(), sessions)
+        const pages = !scope && !temporary && q.pageSize === snapshotPageSize ? beginPages(db, q, syncing) : undefined
+        if (syncing && !pages) db.exec('DROP TABLE IF EXISTS dashboard_pages')
+        const result = await aggregate(db, price, skipped, q, clock(), sessions, pages)
+        pages?.finish(result)
         if (!scope && q.refresh && isDefaultUsageView(q) && result.requests.pageSize >= snapshotPageSize && !skipped) {
           await publishUsageSnapshot(profile, result)
         }

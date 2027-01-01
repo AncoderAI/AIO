@@ -13,9 +13,20 @@ describe('Grok Build worker boundaries', () => {
     expect(sdkExecutionFailure('submitting the request', error)).toBe(
       'Grok Build SDK failed while submitting the request: authentication failed (HTTP 401).',
     )
-    expect(sdkExecutionFailure('reading SDK events', new Error('secret'))).toBe(
+    expect(sdkExecutionFailure('reading SDK events', 'secret')).toBe(
       'Grok Build SDK failed while reading SDK events: unknown SDK error.',
     )
+  })
+
+  it('keeps plain SDK errors useful without forwarding credentials, headers or stacks', () => {
+    const error = Object.assign(new Error(
+      '  Agent agent-123 already has active run Bearer top-secret sk-test-key headers: x-test=value\n    at sdk(secret)',
+    ), { status: 409 })
+    expect(sdkExecutionFailure('submitting the request', error)).toBe(
+      'Grok Build SDK failed while submitting the request: Agent agent-123 already has active run [redacted] [redacted] (HTTP 409).',
+    )
+    expect(sdkExecutionFailure('sending', new Error('failed apiKey=private'))).toBe('Grok Build SDK failed while sending: failed.')
+    expect(sdkExecutionFailure('sending', new Error('word '.repeat(500))).length).toBeLessThan(550)
   })
 
   it('accepts only official HTTPS login URLs', () => {

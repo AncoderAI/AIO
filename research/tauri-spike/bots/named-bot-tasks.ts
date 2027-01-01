@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { isContinuationId } from '../contracts/continuation-id'
 
 import type { BotRecoveryResult, HeadlessProvider } from '../../../src/types/api'
+import type { CodingActivityUpdate } from '../../../src/types/coding'
+import type { CodingTurn } from '../coding/types'
 import { isRecord } from '../../../electron/main/validation'
 import { codingCliAdapter, isTerminalAgent } from '../cli-plugins/adapters'
 import { GitCheckUnavailableError } from '../worktrees/git-ancestry'
@@ -19,7 +21,15 @@ export class NamedBotTaskConflict extends Error {}
 
 interface ContinuationReceipt { requestId: string; promptHash: string; generation: number }
 
+interface NamedTaskProgress {
+  updatedAt: string
+  text?: string
+  activity?: string
+  phase?: Parameters<NonNullable<CodingTurn['onProgress']>>[0]
+}
+
 export interface NamedBotTaskSummary {
+  progress?: NamedTaskProgress
   codexReasoningEffort?: string
   replayed?: boolean
   task: string
@@ -99,7 +109,7 @@ interface RecoveryOptions {
   acquireProjectDirectory?(cwd: string, signal: AbortSignal): Promise<() => void>
 }
 
-export interface NamedBotTaskRun {
+export interface NamedBotTaskRun extends Required<Pick<CodingTurn, 'onDelta' | 'onActivity' | 'onProgress'>> {
   checkRoot?: () => void
   projectReceipt?: { owner: string; task: string; generation: number }
   codexReasoningEffort?: string
@@ -156,6 +166,29 @@ export interface NamedBotTaskCapacity {
 
 const TASK_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MAX_RESULT_BYTES = 1024 * 1024
+const MAX_PROGRESS_BYTES = 64 * 1024
+const STALL_MINUTES = 10
+class NamedTaskStall extends Error {}
+
+// Live snapshots never enter durable checkpoints or recovery history.
+const liveProgress = new WeakMap<StoredNamedBotTask, NamedTaskProgress>()
+
+function progressTail(text: string): string {
+  if (Buffer.byteLength(text) <= MAX_PROGRESS_BYTES) return text
+  const bytes = Buffer.from(text.slice(-MAX_PROGRESS_BYTES))
+  let offset = bytes.length - MAX_PROGRESS_BYTES
+  while ((bytes[offset] & 0xc0) === 0x80) offset++
+  return bytes.toString('utf8', offset)
+}
+
+function activityLabel(update: CodingActivityUpdate): string {
+  if (update.type === 'reasoning-delta') return 'Thinking'
+  if (update.type === 'command-output') return 'Command output'
+  const activity = update.activity
+  const label = activity.kind === 'tool' ? activity.name.slice(0, 256)
+    : activity.kind === 'command' ? 'Command' : 'Thinking'
+  return `${label} (${activity.status})`
+}
 const MAX_WAIT_MS = 24 * 60 * 60_000
 const MAX_ROUNDS = 100
 
@@ -353,7 +386,8 @@ function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
   const { ownerId: _ownerId, dispatchHash: _dispatchHash, resume: _resume, workspace: _workspace, previous: _previous, receipts: _receipts,
     prompt: _prompt, round: _round, interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId,
     phase: _phase, selectionHash: _selectionHash, budgetRoot: _budgetRoot, ...visible } = task
-  return { ...visible }
+  const progress = liveProgress.get(task)
+  return { ...visible, ...(progress && { progress: { ...progress } }) }
 }
 
 // The execution summary describes a session. A receipt describes one turn.
@@ -407,16 +441,18 @@ export class NamedBotTaskService {
     })
   }
 
-  async listResults(ownerId: string, includeRunning = false): Promise<BotRecoveryResult[]> {
+  async listResults(ownerId: string, includeRunning = false): Promise<Array<BotRecoveryResult & Pick<NamedBotTaskSummary, 'progress'>>> {
     await this.load()
     const results = this.state.tasks.filter((task) => task.ownerId === ownerId).flatMap((task) => {
       const turn = outcome(task)
       const entries = includeRunning || turn.status !== 'running' ? [...task.previous, turn] : task.previous
       return entries.map((entry) => {
         const current = entry.generation === task.generation
+        const progress = current && entry.status === 'running' && liveProgress.get(task)
         return {
           id: JSON.stringify([ownerId, task.task, entry.generation]), task: task.task, agent: task.agent, model: task.model,
           ...entry,
+          ...(progress && { progress: { ...progress } }),
           ...(includeRunning ? { source: 'agent' as const, cwd: task.cwd } : {}),
           ...(current && task.dispatchId ? { dispatchId: task.dispatchId } : {}),
           ...(current && task.replaces ? { replaces: task.replaces } : {}),
@@ -884,6 +920,14 @@ export class NamedBotTaskService {
     }
   }
 
+  activeBotOwners(): Set<string> {
+    const owners = new Set<string>()
+    if (this.active.size) for (const task of this.state.tasks) {
+      if (task.status === 'running' && this.active.has(this.key(task.ownerId, task.task))) owners.add(task.ownerId)
+    }
+    return owners
+  }
+
   hasActiveProject(projectId: string): boolean {
     return [...this.admissions.values()].some((project) => project() === projectId)
       || [...this.turns.values()].includes(projectId)
@@ -904,6 +948,54 @@ export class NamedBotTaskService {
     this.admissions.set(admission, project)
     void admission.finally(() => this.admissions.delete(admission))
     return operation
+  }
+
+  private async runRound(task: StoredNamedBotTask, controller: AbortController,
+    input: Omit<NamedBotTaskRun, 'onDelta' | 'onActivity' | 'onProgress' | 'signal'>): Promise<NamedBotTaskResult> {
+    const { signal } = controller
+    let rejectStalled!: (error: Error) => void
+    const stalled = new Promise<never>((_, reject) => { rejectStalled = reject })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let finished = false
+    const clear = () => {
+      finished = true
+      clearTimeout(timer)
+      liveProgress.delete(task)
+    }
+    const report = (change: Partial<NamedTaskProgress>) => {
+      if (finished) return
+      liveProgress.set(task, { ...liveProgress.get(task), ...change, updatedAt: new Date().toISOString() })
+      if (timer) {
+        timer.refresh()
+        return
+      }
+      timer = setTimeout(() => {
+        const name = task.agent === 'grok-build' ? 'Grok Build' : task.agent
+        const error = new NamedTaskStall(`${name} produced no progress for ${STALL_MINUTES} minutes. Check the provider and retry.`)
+        rejectStalled(error)
+        controller.abort(error)
+      }, STALL_MINUTES * 60_000)
+      timer.unref()
+    }
+    signal.addEventListener('abort', clear, { once: true })
+    try {
+      const running = this.runners[task.agent]({
+        ...input, signal,
+        onProgress: (phase) => report({ phase }),
+        onActivity: (update) => report({ activity: activityLabel(update), phase: undefined }),
+        onDelta: (delta) => report({ text: progressTail((liveProgress.get(task)?.text ?? '') + delta), phase: undefined }),
+        onResume: (resume) => {
+          if (finished) return
+          // OMP checkpoints sessions but does not stream events. Only refresh an armed timer.
+          if (timer) report({})
+          input.onResume(resume)
+        },
+      })
+      return await Promise.race([running, stalled])
+    } finally {
+      signal.removeEventListener('abort', clear)
+      clear()
+    }
   }
 
   private async run(
@@ -1010,7 +1102,7 @@ export class NamedBotTaskService {
           resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment,
         }
         const hooks = { checkRoot, signal: controller.signal, onResume: checkpoint }
-        let turn: NamedBotTaskRun = { ...payload, ...hooks }
+        let turn: Omit<NamedBotTaskRun, 'onDelta' | 'onActivity' | 'onProgress'> = { ...payload, ...hooks }
         if (budgetRoot) {
           const budget = this.recovery.budget
           if (!budget || !task.recoveryId) throw new Error('Missing root budget or turn identity')
@@ -1026,7 +1118,7 @@ export class NamedBotTaskService {
           if (frozen.projectReceipt) Object.freeze(frozen.projectReceipt)
           turn = Object.freeze({ ...frozen, ...hooks })
         }
-        const result = await this.runners[turn.agent](turn)
+        const result = await this.runRound(task, controller, turn)
         // Revoking admission prevents the next turn, but preserves a result already delivered.
         checkRoot(controller.signal)
         if (task.resume && result.resume !== task.resume) throw new Error('The Agent returned a different continuation point for this named Bot task')
@@ -1052,7 +1144,8 @@ export class NamedBotTaskService {
     } catch (error) {
       task.status = 'failed'
       // Readiness can fail before the next round starts. Preserve the last verified checkpoint.
-      task.interrupted = task.phase === 'round-completed' || (controller.signal.aborted && !(error instanceof GitCheckUnavailableError))
+      task.interrupted = task.phase === 'round-completed' || (controller.signal.aborted
+        && !(error instanceof NamedTaskStall) && !(error instanceof GitCheckUnavailableError))
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
       unwatch?.()

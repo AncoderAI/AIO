@@ -25,6 +25,21 @@ async function fixture(capacity?: NamedBotTaskCapacity) {
   return { run, service, start, onSettled, file, runners, workspace }
 }
 
+it('reports the owner only while its child is live', async () => {
+  const { service, run, start } = await fixture()
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  run.mockImplementationOnce(async () => {
+    await pending
+    return { resume: 'native', text: 'done' }
+  })
+  await start('inspect', 'codex')
+  expect(service.activeBotOwners()).toEqual(new Set(['owner']))
+  finish()
+  await service.waitForProject('project')
+  expect(service.activeBotOwners().size).toBe(0)
+})
+
 it.each(['claude', 'pi', 'omp'] as const)('runs exactly N sequential %s rounds in one generation and session', async (agent) => {
   const { service, run, start, onSettled } = await fixture()
   run.mockImplementationOnce(async ({ onResume }) => {

@@ -72,18 +72,18 @@ export interface HeadlessServiceDependencies {
     cwd: string,
     projectId: string,
     conversationId: string,
-    inputHandled: (id: string) => void,
+    inputHandled: (id: string, deferred?: boolean) => void,
     dispatchSummary: (summary: BotDispatchSummary) => void,
     withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>,
     turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume' | 'images' | 'projectFiles'>,
     budgetRoot?: RootTicket,
   ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void }>
   /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
-  prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string, deferred?: boolean) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   /** Override the follow-up inbox timeout (tests use a short value). */
   followUpInboxTimeoutMs?: number
   offerBotInput?(botId: string, inputId: string, text: string): boolean
-  notifyBotSteered?(botId: string): void
+  notifyBotSteered?(botId: string, inputId?: string, text?: string): void
   authorizeBotIdentity?(options: HeadlessStartOptions, cwd: string): Promise<void>
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string, projectId: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string, projectId: string): Promise<string | undefined>
@@ -421,9 +421,10 @@ export class HeadlessService {
       throw new TypeError('Project Bot resume requires its authorized identity')
     }
     const botConversationId = options.role === 'bot' ? projectBotId ?? indexedConversationId ?? randomUUID() : undefined
-    const inputHandled = (id: string) => {
+    const inputHandled = (id: string, deferred = false) => {
       if (job.status !== 'running') return
-      job.handledInputIds = [...(job.handledInputIds ?? []), id]
+      const field = deferred ? 'deferredInputIds' : 'handledInputIds'
+      job[field] = [...(job[field] ?? []), id]
       this.publish(job)
     }
     const dispatchSummary = (summary: BotDispatchSummary) => {
@@ -727,7 +728,8 @@ export class HeadlessService {
     return true
   }
 
-  async steer(value: unknown, text: unknown, imageInput?: unknown): Promise<boolean> {
+  async steer(value: unknown, text: unknown, imageInput?: unknown, inputValue?: unknown): Promise<boolean> {
+    const inputId = inputValue === undefined ? undefined : requireId(inputValue, 'Bot input id')
     const id = requireId(value, 'headless job id')
     const prompt = requireString(text, 'supplemental prompt', { min: 1, max: 1024 * 1024, trim: true })
     const job = this.jobs.get(id)
@@ -743,7 +745,10 @@ export class HeadlessService {
     } else return false
     if (accepted && active.botId && this.active.get(id) === active && job.status === 'running') {
       // Native delivery is final even if notifying the blocked tool fails.
-      try { this.dependencies.notifyBotSteered?.(active.botId) }
+      try {
+        if (inputId) this.dependencies.notifyBotSteered?.(active.botId, inputId, prompt)
+        else this.dependencies.notifyBotSteered?.(active.botId)
+      }
       catch (error) { this.diagnostic(`[headless-service] steer notification failed: ${errorMessage(error)}`) }
     }
     return accepted

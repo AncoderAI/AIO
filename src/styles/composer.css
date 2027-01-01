@@ -168,3 +168,4 @@
 .composer-menu button > span { min-width: 0; display: flex; flex-direction: column; }
 .composer-menu strong { color: var(--text); font-size: 12px; font-weight: 540; }
 .composer-menu small { overflow: hidden; color: var(--text-tertiary); font-size: 10.5px; white-space: nowrap; text-overflow: ellipsis; }
+.composer-notice { flex: 0 0 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

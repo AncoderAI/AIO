@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { AIO_FOLLOW_UP_INTRO, BOT_INTRO, BOT_PROMPT_BOUNDARY } from '../../src/lib/headlessPrompt'
 import { BotConversationIndex } from '../../research/tauri-spike/bots/bot-conversation-index'
 import { botConversationOwnerId } from '../../research/tauri-spike/contracts/bot-conversation'
 import { projectTaskOwner } from '../../research/tauri-spike/project-bot/agent-access'
@@ -144,7 +145,7 @@ async function buildSidecars(directory: string, inject: string[] = []): Promise<
         handoff: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/SKILL.md'), 'utf8'),
         handoffScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/scripts/handoff.mjs'), 'utf8'),
       }),
-      AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.'),
+      AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(resolve('assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
       AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
       AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-overview/SKILL.md'), 'utf8')),
       AIO_PROJECT_CONTEXT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-context/SKILL.md'), 'utf8')),
@@ -200,13 +201,60 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     resumed = true
     return send({ id: message.id, result: { thread: { id: threadId } } })
   }
+  if (message.method === 'turn/steer') {
+    return send({ id: message.id, result: { turnId: message.params.expectedTurnId } })
+  }
   if (message.method !== 'turn/start') return
   const turnId = 'turn-' + (++turn)
   send({ id: message.id, result: { turn: { id: turnId } } })
   try {
     const prompt = message.params.input.map((entry) => entry.text || '').join('\n')
     let text
-    if (prompt.includes('FIRST BOT TURN') || prompt.includes('SECOND BOT TURN')) {
+    const ordinaryTurn = prompt.includes('FIRST BOT TURN') || prompt.includes('SECOND BOT TURN')
+    if (ordinaryTurn || prompt.includes('READ PROJECT OVERVIEW')) {
+      const intro = ordinaryTurn ? ${JSON.stringify(BOT_INTRO)} : ${JSON.stringify(AIO_FOLLOW_UP_INTRO)}
+      if (!prompt.startsWith(intro) || !prompt.includes(${JSON.stringify(BOT_PROMPT_BOUNDARY)})) {
+        throw new Error('Bot prompt cannot be stripped from history')
+      }
+      const required = ['Coordinate only', 'Status alone requires zero dispatch', 'independent work',
+        ordinaryTurn ? 'task-list --json' : 'project-task-list',
+        ordinaryTurn ? 'task-continue' : 'project-task-continue',
+        'Use input-next-turn only with an inbox ID returned by input-list',
+        'without an inbox ID, never assume automatic requeue',
+        'dispatch a new named task via ' + (ordinaryTurn ? 'task-plan' : 'project-task-plan') + ' before ending this turn',
+        'verify each native request against receipts and results',
+        ordinaryTurn ? 'retain the delta' : 'retain only the undelivered change']
+      if (prompt.includes('anything not handled') || prompt.includes('input-next-turn for independent live inputs')) {
+        throw new Error('Native input must not rely on automatic requeue')
+      }
+      for (const rule of required) if (!prompt.includes(rule)) throw new Error('Missing Bot policy: ' + rule)
+    }
+    if (prompt.includes('remember-secret') || prompt.includes('recall-secret')) {
+      if (!prompt.includes('Do not recursively delegate') || prompt.includes('Coordinate only') || prompt.includes('You may delegate')) {
+        throw new Error('Wrong named Agent role')
+      }
+    }
+    if (prompt.includes('OBSERVE GROK PROGRESS')) {
+      let live = JSON.parse(await runCli(['task-start', 'stream', 'grok-build', 'inspect', '--timeout-ms', '500', '--json']))
+      const deadline = Date.now() + 10000
+      while (live.status === 'running' && !live.progress?.text && Date.now() < deadline) {
+        live = JSON.parse(await runCli(['task-wait', 'stream', '--timeout-ms', '500', '--json']))
+      }
+      const listed = JSON.parse(await runCli(['task-list', '--json'])).tasks[0]
+      require('node:fs').writeFileSync('release-grok', '')
+      const done = JSON.parse(await runCli(['task-wait', 'stream', '--json']))
+      const grok = JSON.parse(await runCli(['agent-list', '--json'])).agents.find(agent => agent.id === 'grok-build')
+      text = JSON.stringify({ live, listed, done, grok })
+    } else if (prompt.includes('TRACK NATIVE RECEIPT')) {
+      const deadline = Date.now() + 15000
+      while (!text && Date.now() < deadline) {
+        const [receipt] = JSON.parse(await runCli(['input-list', '--json'])).inputs
+        if (receipt) {
+          await runCli(['input-next-turn', receipt.id, '--json'])
+          text = JSON.stringify(receipt)
+        } else await new Promise(resolve => setTimeout(resolve, 100))
+      }
+    } else if (ordinaryTurn) {
       send({ method: 'error', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', willRetry: false, error: { message: 'subagent-only failure' } } })
       send({ method: 'item/completed', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', item: { id: 'sub-answer', type: 'agentMessage', text: 'SUBAGENT TEXT MUST NOT COMPLETE PARENT' } } })
       send({ method: 'turn/completed', params: { threadId: 'native-subagent-thread', turn: { id: 'native-subagent-turn', status: 'completed' } } })
@@ -419,6 +467,65 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
+  it('streams Grok task progress through the CLI and preserves worker failures in dispatch and readiness', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-grok-progress-'))
+    const profile = join(root, 'profile')
+    const fixture = join(root, 'grok-fixture.ts')
+    const failure = 'The Grok Build worker is unavailable.'
+    await mkdir(profile)
+    await configureCodex(profile)
+    await writeFile(fixture, `
+      import { existsSync } from 'node:fs'
+      import { join } from 'node:path'
+      import { GrokBuildProvider } from ${JSON.stringify(resolve('research/tauri-spike/cli-plugins/grok-build/client.ts'))}
+      let failed = false
+      GrokBuildProvider.prototype.status = async () => failed
+        ? { status: 'failed', error: ${JSON.stringify(failure)} } : { status: 'logged-in' }
+      GrokBuildProvider.prototype.listModels = async () => [{ id: 'grok-4.7' }]
+      GrokBuildProvider.prototype.run = async turn => {
+        turn.onDelta('streamed ')
+        turn.onDelta('text')
+        turn.onActivity({ type: 'upsert', activity: { id: 't', kind: 'tool', name: 'Read', status: 'running' } })
+        turn.onProgress('waiting')
+        const deadline = Date.now() + 15000
+        while (!existsSync(join(turn.cwd, 'release-grok'))) {
+          if (Date.now() > deadline) throw new Error('Grok fixture was not released')
+          await new Promise(resolve => setTimeout(resolve, 20))
+        }
+        failed = true
+        return { text: 'complete', nativeId: 'grok-session', finalText: 'complete' }
+      }
+    `)
+    const { service } = await buildSidecars(root, [fixture])
+    const child = new WorkbenchProcess(spawn(process.execPath, [service, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(), windowsHide: true,
+    }))
+    try {
+      const [project] = await child.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      const cwd = project.primaryFolder
+      await writeFile(join(cwd, 'app-server'), fakeCodex)
+      const job = await child.request<{ id: string }>('headless:start', {
+        projectId: project.id, cwd, pluginId: 'codex', role: 'bot', botConversationId: 'process-conversation',
+        prompt: 'OBSERVE GROK PROGRESS',
+      })
+      const answer = await waitForJob(child, job.id)
+      expect(answer.status, answer.error).toBe('idle')
+      const { live, listed, done, grok } = JSON.parse(answer.text)
+      const progress = { text: 'streamed text', activity: 'Read (running)', phase: 'waiting' }
+      expect(live).toMatchObject({ status: 'running', timedOut: true, progress })
+      expect(listed).toMatchObject({ status: 'running', progress })
+      expect(live).not.toHaveProperty('lastResult')
+      expect(done).toMatchObject({ status: 'idle', lastResult: 'complete' })
+      expect(done).not.toHaveProperty('progress')
+      expect(grok).toMatchObject({ ready: false, reason: failure })
+      await expect(child.request('headless:start', {
+        projectId: project.id, cwd, pluginId: 'grok-build', prompt: 'inspect',
+      })).rejects.toThrow(failure)
+    } finally {
+      try { await child.close() } finally { await rm(root, { recursive: true, force: true }) }
+    }
+  }, 60_000)
+
   it.each(['reject', 'timeout'])('PB08 reports incomplete persistence when Bot control fails to stop (%s)', async (faultMode) => {
     const root = await mkdtemp(join(tmpdir(), 'pb08-stop-'))
     try {
@@ -831,6 +938,39 @@ describe('named Bot tasks through a restarted workbench process', () => {
       await rm(root, { recursive: true, force: true })
     }
   }, 90_000)
+
+  it('passes the native input ID through the workbench and records CLI deferral', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))
+    const profile = join(root, 'profile')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    let service: WorkbenchProcess | undefined
+    try {
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        env: workbenchEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+
+      const first = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'TRACK NATIVE RECEIPT', role: 'bot', botConversationId: 'process-conversation',
+      })
+      const host = service
+      await vi.waitFor(async () => {
+        expect(await host.request('headless:steer', first.id, 'independent', [], 'tracked-input')).toBe(true)
+      }, { timeout: 15_000, interval: 100 })
+      const result = await waitForJob(host, first.id)
+      expect(result).toMatchObject({ status: 'idle', deferredInputIds: ['tracked-input'] })
+      expect(JSON.parse(result.text)).toEqual({ id: 'tracked-input', preview: 'independent', nativeSteered: true })
+    } finally {
+      await service?.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 60_000)
 
   it('restores the main Bot history and resumes its named Codex child through the bundled CLI', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))

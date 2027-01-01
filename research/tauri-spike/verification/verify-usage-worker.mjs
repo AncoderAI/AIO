@@ -57,11 +57,13 @@ try {
   })
   const exited = once(child, 'exit')
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  let recent
   async function receive(matches) {
     for (;;) {
       const line = await lines.next()
       assert(!line.done, 'service closed')
       const reply = JSON.parse(line.value)
+      if (reply.event === 'usage:recent') recent = reply.payload
       if (matches(reply)) {
         assert(!reply.error, reply.error)
         return reply.result
@@ -99,6 +101,7 @@ try {
   console.log({ total: first.overview.requests, elapsed, warmMs: Date.now() - warm })
   const home = await request({ range: '24h', page: 1, pageSize: 25, refresh: true })
   assert(home.asOf > 0)
+  if (!real) assert.deepEqual(recent, home.requests.items)
   await delay(11000)
   const rows = (await samples()).filter(([, , time]) => time >= start)
   const worker = rows.find(([pid]) => pid !== child.pid)[0]

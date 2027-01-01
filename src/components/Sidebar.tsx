@@ -204,14 +204,20 @@ function trashSessionKey(projectId: string, cwd: string, platform: NodeJS.Platfo
   return `${projectId}\0${normalizedRuntimePath(cwd, platform)}`
 }
 
-function runningJobMatchesHistory(job: HeadlessJob, session: HeadlessSessionSummary, platform: NodeJS.Platform): boolean {
-  if (job.status !== 'running') return false
-  const botConversationIds = [job.botConversationId, job.requestedBotConversationId].filter(Boolean)
-  if (job.pluginId !== session.pluginId || (job.role ?? undefined) !== (session.role ?? undefined)) return false
-  if (session.botConversationId && botConversationIds.length) return botConversationIds.includes(session.botConversationId)
-  if (job.resume && session.resume) return normalizedRuntimePath(job.resume, platform) === normalizedRuntimePath(session.resume, platform)
-  return Boolean(job.cwd && session.cwd
-    && normalizedRuntimePath(job.cwd, platform) === normalizedRuntimePath(session.cwd, platform))
+function runningHistoryId(job: HeadlessJob, history: HeadlessSessionSummary[], platform: NodeJS.Platform) {
+  // A replay may request the root Bot's ID while the host binds a new worktree Bot.
+  const conversation = job.botConversationId ?? job.requestedBotConversationId
+  const candidates = history.filter(row => row.pluginId === job.pluginId && row.role === job.role
+    && (!job.cwd || normalizedRuntimePath(job.cwd, platform) === normalizedRuntimePath(row.cwd, platform))
+    && (!conversation || !row.botConversationId || row.botConversationId === conversation))
+  const resume = job.resume
+  const matches = resume
+    ? candidates.filter(row => job.pluginId === 'omp'
+      ? row.resume && normalizedRuntimePath(resume, platform) === normalizedRuntimePath(row.resume, platform)
+      : resume === row.resume || (!row.resume && row.id === `coding:${resume}`))
+    : conversation ? candidates.filter(row => row.botConversationId === conversation)
+      : job.cwd ? candidates : []
+  return matches.length === 1 ? matches[0].id : undefined
 }
 const NO_PENDING_TERMINAL_RESTORES: ReadonlySet<string> = new Set()
 
@@ -560,17 +566,21 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
             + Math.min(SIDEBAR_SESSION_LIMIT, projectHeadlessSessions.length - displayedHeadless.length)
           const hasHistory = projectTerminalSessions.length + projectSessions.length + projectHeadlessSessions.length > 0
           const historyPending = !isCollapsed && ((catalogLoading && project.id === activeProjectId) || pendingHistoryProjects?.has(project.id) === true)
-          const runningJobs = runningHeadlessJobs.filter((job) => job.status === 'running'
-            && (job.ownerProjectId ? job.ownerProjectId === project.id : job.projectId === project.id
-              || history.some((session) => runningJobMatchesHistory(job, session, platform))))
-          const running = (sessionsByProject.get(project.id) ?? []).some((session) => session.status === 'running') || runningJobs.length > 0
-          const runningHistoryIds = new Set(runningJobs.flatMap((job) => {
-            const matches = history.filter((session) => runningJobMatchesHistory(job, session, platform))
-            return matches.length === 1 ? [matches[0].id] : []
-          }))
+          const runningHistoryIds = new Set<string>()
+          let projectBotRunning = false
+          let showProjectDot = (sessionsByProject.get(project.id) ?? []).some(session =>
+            session.status === 'running' && (isCollapsed || !displayedSessions.includes(session)))
+          for (const job of runningHeadlessJobs) {
+            if (job.status !== 'running' || (job.ownerProjectId && job.ownerProjectId !== project.id)) continue
+            const id = runningHistoryId(job, history, platform)
+            if ((job.ownerProjectId ?? job.projectId) !== project.id && !(id && (job.resume || job.botConversationId))) continue
+            if (isCollapsed) showProjectDot = true
+            else if (onOpenProjectBot && isProjectBot(job, project.id)) projectBotRunning = true
+            else if (id && displayedHeadless.some(row => row.id === id)) runningHistoryIds.add(id)
+            else showProjectDot = true
+          }
           const selected = selectedProjectIds.has(project.id)
           const projectBotSelected = !pendingHeadlessSession && activeProjectBotOwnerId === project.id && activeView === 'session'
-          const projectBotRunning = runningJobs.some((job) => isProjectBot(job, project.id))
           return (
             <div className="project-group" key={project.id} style={row.depth ? { marginLeft: `${row.depth * 14}px` } : undefined}>
               <div
@@ -608,7 +618,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                   {activeProjectId === project.id ? <FolderOpen size={14} /> : <Folder size={14} />}
                   <span>{project.name}</span>
                 </button>
-                {running && isCollapsed ? <span className="project-working" title={t('sidebar.agentWorking')}><span /></span> : null}
+                {showProjectDot ? <span className="project-working" title={t('sidebar.agentWorking')}><span /></span> : null}
                 {onOpenProjectFolder && !project.inferred ? <IconButton size="small" className="project-row__open-folder row-action" label={t('sidebar.project.openFolder', { name: project.name })} onClick={() => { setProjectMenu(null); onOpenProjectFolder(project) }}><FolderOpen size={13} /></IconButton> : null}
                 <IconButton size="small" className="project-row__new-session row-action" label={t('sidebar.project.newSessionIn', { name: project.name })} onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={13} /></IconButton>
                 {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={t('sidebar.project.optionsAria', { name: project.name })}>

@@ -1,3 +1,4 @@
+import { ComposerNotice } from './ComposerNotice'
 import { usePrediction } from '@/hooks/usePrediction'
 import { predictionScope } from '@/lib/prediction'
 import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, MessageCirclePlus, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
@@ -822,14 +823,12 @@ export const Composer = memo(function Composer({
             ))}
           </div>
         ) : null}
-        {!terminalMode && canScheduleNightTasks && !images.length && !unsupportedFiles.length && isLongRunStartRequest(value) && !parseNightTaskCommand(value) ? (
-          <small className="field-help" role="status">{t('composer.longRun.sendHint')}</small>
-        ) : null}
-        {attachmentError ? (
-          <p className="composer-attachment-error" role="alert">
-            {attachmentError}
-          </p>
-        ) : null}
+        <ComposerNotice
+          errorClass="composer-attachment-error"
+          hintClass="field-help"
+          errors={[attachmentError]}
+          hints={[!terminalMode && canScheduleNightTasks && !images.length && !unsupportedFiles.length && isLongRunStartRequest(value) && !parseNightTaskCommand(value) && t('composer.longRun.sendHint')]}
+        />
         <p id={imageStatusId} className="sr-only" role="status" aria-live="polite">
           {imageAttachments.dragging ? t('composer.status.dropHint') : processingImages ? t('composer.status.addingFiles') : images.length + unsupportedFiles.length ? t('composer.status.filesAttached', { count: images.length + unsupportedFiles.length }) : ''}
         </p>

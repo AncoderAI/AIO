@@ -1,14 +1,51 @@
 import { fork, type ChildProcess, type ForkOptions } from 'node:child_process'
+import { appendFileSync, mkdirSync, statSync, truncateSync } from 'node:fs'
 import { join } from 'node:path'
 import type { GrokBuildModel } from '../../../../src/types/api'
 import type { CodingActivityUpdate } from '../../../../src/types/coding'
 import type { CodingReceipt, CodingTurn } from '../../coding/types'
-import { isGrokBuildLoginUrl, type GrokBuildStatus, type WorkerRequest } from './protocol'
+import { diagnosticLine, isGrokBuildLoginUrl, type GrokBuildStatus, type WorkerRequest } from './protocol'
 
 export type { GrokBuildStatus } from './protocol'
 
 type WithoutRequestId<T> = T extends unknown ? Omit<T, 'id'> : never
 type Request = WithoutRequestId<WorkerRequest>
+class WorkerFailure extends Error {}
+
+function captureStderr(child: ChildProcess, directory: string, capability?: string) {
+  const file = join(directory, 'grok-build-worker.log')
+  const limit = 1024 * 1024
+  let pending = ''
+  let warned = false
+  function log(raw: string) {
+    const line = diagnosticLine(raw, capability)
+    if (!line || /^\s*at\s/.test(line)) return
+    try {
+      mkdirSync(directory, { recursive: true })
+      const entry = new Date().toISOString() + ' ' + line + '\n'
+      if ((statSync(file, { throwIfNoEntry: false })?.size ?? 0) + Buffer.byteLength(entry) > limit) truncateSync(file)
+      appendFileSync(file, entry, { mode: 0o600 })
+    } catch {
+      if (!warned) console.warn('Could not write the Grok Build worker log.')
+      warned = true
+    }
+  }
+  // Buffer across pipe chunks so split tokens are sanitized as a unit.
+  child.stderr?.setEncoding('utf8')
+  child.stderr?.on('data', (chunk: string) => {
+    const lines = chunk.split(/\r?\n/)
+    for (const [index, part] of lines.entries()) {
+      pending += part.slice(0, 8192 - pending.length)
+      if (index < lines.length - 1) {
+        log(pending)
+        pending = ''
+      }
+    }
+  })
+  child.stderr?.once('end', () => log(pending))
+  child.stderr?.once('error', () => log('Failed to read Grok Build worker stderr.'))
+}
+
 interface Pending {
   child: ChildProcess
   resolve(value: unknown): void
@@ -29,7 +66,10 @@ export class GrokBuildProvider {
   constructor(private readonly profileDir: string) {}
 
   status(): Promise<GrokBuildStatus> {
-    return this.request<GrokBuildStatus>({ method: 'status' }).catch(() => ({ status: 'failed', error: 'The Grok Build worker is unavailable.' }))
+    return this.request<GrokBuildStatus>({ method: 'status' }).catch((error) => ({
+      status: 'failed' as const,
+      error: error instanceof WorkerFailure ? error.message : 'The Grok Build worker is unavailable.',
+    }))
   }
 
   listModels(): Promise<GrokBuildModel[]> {
@@ -60,8 +100,6 @@ export class GrokBuildProvider {
     }))
     const scoped = Object.keys(environment).length > 0
     const worker = scoped ? this.spawnWorker(environment) : this.worker()
-    const cancel = () => { void this.request({ method: 'cancel', runId: id }, undefined, undefined, worker).catch(() => undefined) }
-    turn.signal.addEventListener('abort', cancel, { once: true })
     try {
       turn.onProgress?.(turn.nativeId ? 'reconnecting' : 'connecting')
       const { cwd, prompt, model, nativeId, images } = turn
@@ -72,11 +110,10 @@ export class GrokBuildProvider {
         if (event === 'activity') turn.onActivity?.(value as CodingActivityUpdate)
         if (event === 'ready') {
           turn.onProgress?.('waiting')
-          turn.onSteerReady?.((text) => this.request<boolean>({ method: 'steer', runId: id, text }, undefined, undefined, worker))
+          turn.onSteerReady?.((text) => this.request<boolean>({ method: 'steer', runId: id, text }, undefined, undefined, worker, turn.signal))
         }
-      }, id, worker)
+      }, id, worker, turn.signal)
     } finally {
-      turn.signal.removeEventListener('abort', cancel)
       if (scoped) await this.stopWorker(worker)
     }
   }
@@ -90,14 +127,9 @@ export class GrokBuildProvider {
 
   private async stopWorker(worker: ChildProcess): Promise<void> {
     if (!worker.connected) return
-    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      await Promise.race([
-        this.request({ method: 'close' }, undefined, undefined, worker).catch(() => undefined),
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_000) }),
-      ])
+      await this.request({ method: 'close' }, undefined, undefined, worker).catch(() => undefined)
     } finally {
-      clearTimeout(timer)
       if (worker.connected) worker.kill()
     }
   }
@@ -116,9 +148,10 @@ export class GrokBuildProvider {
     }))
     Object.assign(env, scopedEnvironment)
     const options: ForkOptions & { windowsHide: boolean } = {
-      execArgv: [], env, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      execArgv: [], env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     }
     const child = fork(join(__dirname, 'grok-build-runtime', 'grok-build-worker.cjs'), [this.profileDir], options)
+    captureStderr(child, this.profileDir, scopedEnvironment?.AIO_BOT_CAPABILITY)
     if (scopedEnvironment) this.scopedWorkers.add(child)
     else this.child = child
     const lost = () => {
@@ -141,7 +174,7 @@ export class GrokBuildProvider {
       if (event === 'result' || event === 'error') {
         this.pending.delete(id)
         if (event === 'result') entry.resolve(value)
-        else entry.reject(new Error(typeof value === 'string' ? value : 'Grok Build worker request failed.'))
+        else entry.reject(new WorkerFailure(typeof value === 'string' ? value : 'Grok Build worker request failed.'))
       } else {
         try { entry.onEvent?.(event, value) } catch (error) {
           this.pending.delete(id)
@@ -153,16 +186,40 @@ export class GrokBuildProvider {
     return child
   }
 
-  private async request<T>(request: Request, onEvent?: Pending['onEvent'], id = ++this.sequence, child = this.worker()): Promise<T> {
+  private async request<T>(request: Request, onEvent?: Pending['onEvent'], id = ++this.sequence, child = this.worker(), signal?: AbortSignal): Promise<T> {
     if (!child.connected) throw new Error('The Grok Build worker is unavailable.')
-    return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { child, resolve: (value) => resolve(value as T), reject, onEvent })
-      child.send({ id, ...request }, (error) => {
-        if (error) {
-          this.pending.delete(id)
-          reject(new Error('Could not send a request to Grok Build.'))
+    signal?.throwIfAborted()
+    const abort = () => {
+      const entry = this.pending.get(id)
+      if (!entry) return
+      this.pending.delete(id)
+      if (request.method === 'run') {
+        void this.request({ method: 'cancel', runId: id }, undefined, undefined, child).catch(() => undefined)
+      }
+      entry.reject(signal?.reason ?? new Error('Grok Build run cancelled.'))
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        this.pending.set(id, { child, resolve: (value) => resolve(value as T), reject, onEvent })
+        signal?.addEventListener('abort', abort, { once: true })
+        // Interactive login allows ten minutes. Other controls allow a minute
+        // for DPAPI/network calls. Runs have no deadline beyond caller abort.
+        if (request.method !== 'run') {
+          const ms = request.method === 'close' ? 2_000 : request.method === 'login' ? 600_000 : 60_000
+          timer = setTimeout(() => {
+            reject(new WorkerFailure('Grok Build ' + request.method + ' timed out.'))
+            if (request.method === 'login') void this.request({ method: 'cancelLogin' }, undefined, undefined, child).catch(() => undefined)
+          }, ms)
         }
+        child.send({ id, ...request }, (error) => {
+          if (error) reject(new Error('Could not send a request to Grok Build.'))
+        })
       })
-    })
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      this.pending.delete(id)
+    }
   }
 }

@@ -1,12 +1,74 @@
 import { randomUUID } from 'node:crypto'
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { UsageQuery, UsageResult } from '../../../src/types/usage'
+import { DatabaseSync } from 'node:sqlite'
+import type { UsageQuery, UsageRequest, UsageResult } from '../../../src/types/usage'
 
 export const snapshotPageSize = 25
 
 export function isDefaultUsageView(q: UsageQuery) {
   return (q.range ?? '24h') === '24h' && (q.page ?? 1) === 1 && !q.app && !q.provider && !q.model
+}
+
+function viewKey(q: UsageQuery) {
+  return JSON.stringify([q.range ?? '24h', q.app, q.provider, q.model])
+}
+
+// Keep the default dashboard and at most one other view. WAL readers can still
+// page the previous, fully priced result while the next one is being built.
+export function beginPages(db: DatabaseSync, q: UsageQuery, synced: boolean) {
+  const slot = Number(!isDefaultUsageView({ ...q, page: 1 }))
+  db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS dashboard_pages(slot INTEGER, page INTEGER, data TEXT NOT NULL,
+      PRIMARY KEY(slot,page)) WITHOUT ROWID`)
+  if (synced) db.exec('DELETE FROM dashboard_pages')
+  else db.prepare('DELETE FROM dashboard_pages WHERE slot=?').run(slot)
+  const insert = db.prepare('INSERT INTO dashboard_pages VALUES(?,?,?)')
+  let page = 0
+  const rows: UsageRequest[] = []
+  function flush() {
+    if (rows.length) insert.run(slot, ++page, JSON.stringify(rows))
+    rows.length = 0
+  }
+  return {
+    append(row: UsageRequest) {
+      rows.push(row)
+      if (rows.length === snapshotPageSize) flush()
+    },
+    finish(result: UsageResult) {
+      flush()
+      const { requests, ...summary } = result
+      insert.run(slot, 0, JSON.stringify({ key: viewKey(q), summary }))
+      db.exec('COMMIT')
+    },
+  }
+}
+
+export function readPage(profile: string, q: UsageQuery): UsageResult | undefined {
+  let page = q.page ?? 1
+  if (!q.snapshot || q.pageSize !== snapshotPageSize || !Number.isSafeInteger(page) || page < 1) return
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(join(profile, 'usage', 'usage-v1.sqlite3'), { readOnly: true })
+    db.exec('BEGIN')
+    const slot = Number(!isDefaultUsageView({ ...q, page: 1 }))
+    const lookup = db.prepare('SELECT data FROM dashboard_pages WHERE slot=? AND page=?')
+    const header = lookup.get(slot, 0)
+    if (!header) return
+    const { key, summary } = JSON.parse(String(header.data))
+    if (key !== viewKey(q) || (!q.followLatest && summary.snapshot !== q.snapshot)) return
+    const total = summary.overview.requests
+    if (q.followLatest) page = Math.min(page, Math.max(1, Math.ceil(total / snapshotPageSize)))
+    const data = lookup.get(slot, page)
+    const items = data ? JSON.parse(String(data.data)) : []
+    if (items.length !== Math.max(0, Math.min(snapshotPageSize, total - (page - 1) * snapshotPageSize))) return
+    return { ...summary, requests: { page, items, total, pageSize: snapshotPageSize } }
+  } catch {
+    // Older profiles and incomplete caches fall back to the checked query.
+    return
+  } finally {
+    db?.close()
+  }
 }
 
 function snapshotFile(profile: string) {
