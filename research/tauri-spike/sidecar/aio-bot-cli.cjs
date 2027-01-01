@@ -2621,6 +2621,7 @@ function projectAttachmentIds(value) {
 // research/tauri-spike/bots/bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
+var DEFAULT_TASK_WAIT_MS = 15 * 6e4;
 var MAX_BODY_BYTES = 128 * 1024;
 var MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024;
 var BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -2666,6 +2667,9 @@ Usage:
   aio-bot workflow-start <omp|claude|codex|grok-build> <prompt>|--stdin [--json]
   aio-bot workflow-resume <run-id> <continue|retry> <attempt-id> [--json]
 
+The default wait for task-start, task-continue and task-wait is 15 minutes.
+Use --timeout-ms 0 to wait indefinitely or 1 to 86400000 for a bounded wait.
+A timeout returns the running task with timedOut=true and leaves it running.
 Commands operate within the current AIO Bot session.`;
 var MEMORY_HELP = `Usage: aio-bot project-memory <command> [--json]
   list [--path <prefix>] [--offset N]
@@ -2843,7 +2847,7 @@ function parseBotCliArgs(argv) {
     if (values.length !== 1 && (values.length !== 3 || flag !== "--timeout-ms" || !/^\d+$/.test(value))) {
       fail(`${command} accepts only --timeout-ms <milliseconds>`);
     }
-    const timeoutMs = namedTaskWaitTimeout(Number(value ?? 0));
+    const timeoutMs = namedTaskWaitTimeout(Number(value ?? (command === "task-wait" ? DEFAULT_TASK_WAIT_MS : 0)));
     return { command, args: { task, timeoutMs }, json };
   }
   if (command === "agent-list" || command === "project-agent-list") {
@@ -2886,7 +2890,7 @@ function parseBotCliArgs(argv) {
       values.splice(modelIndex, 2);
     }
     const timeoutIndex = values.indexOf("--timeout-ms");
-    let timeoutMs = 0;
+    let timeoutMs = DEFAULT_TASK_WAIT_MS;
     if (timeoutIndex >= 0) {
       const value = values[timeoutIndex + 1];
       timeoutMs = Number(value);
@@ -2910,7 +2914,7 @@ function parseBotCliArgs(argv) {
     }
     const id = { ...dependencies, ...index >= 0 ? { requestId } : {} };
     const timeoutIndex = values.indexOf("--timeout-ms");
-    let timeoutMs = 0;
+    let timeoutMs = command === "task-continue" ? DEFAULT_TASK_WAIT_MS : 0;
     if (timeoutIndex >= 0) {
       const value = values[timeoutIndex + 1];
       timeoutMs = Number(value);
@@ -3065,7 +3069,7 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
       let member = receipt;
       if (!inputPending && receipt.status !== "idle" && receipt.status !== "failed") {
         try {
-          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt);
+          member = await waitForNamedTask(baseUrl, token, receipt.task, receipt, 0);
         } catch (error) {
           tasks.push({
             ...receipt,
@@ -3173,7 +3177,7 @@ function createBotClient(env = process.env) {
     report: (status, summary) => call("/v1/events", "POST", { status, summary }),
     async startTask(options) {
       taskPath(options.task);
-      const { timeoutMs = 0, ...input } = options;
+      const { timeoutMs = DEFAULT_TASK_WAIT_MS, ...input } = options;
       if (input.requestId !== void 0 && !isContinuationId(input.requestId)) fail("Invalid --request-id");
       namedTaskWaitTimeout(timeoutMs);
       return startNamedTask(baseUrl, token, input, timeoutMs, 3e4);
@@ -3181,7 +3185,7 @@ function createBotClient(env = process.env) {
     async continueTask(taskOrOptions, prompt) {
       const task = typeof taskOrOptions === "string" ? taskOrOptions : taskOrOptions.task;
       const turnPrompt = typeof taskOrOptions === "string" ? prompt : taskOrOptions.prompt;
-      const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === "string" ? 0 : taskOrOptions.timeoutMs ?? 0);
+      const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === "string" ? DEFAULT_TASK_WAIT_MS : taskOrOptions.timeoutMs ?? DEFAULT_TASK_WAIT_MS);
       return continueTask(
         baseUrl,
         token,
@@ -3194,7 +3198,7 @@ function createBotClient(env = process.env) {
       );
     },
     listTasks: () => call("/v1/tasks"),
-    waitTask(task, timeoutMs = 0) {
+    waitTask(task, timeoutMs = DEFAULT_TASK_WAIT_MS) {
       taskPath(task);
       return waitForCurrentTask(baseUrl, token, "/v1/tasks", task, namedTaskWaitTimeout(timeoutMs));
     },
@@ -3308,7 +3312,7 @@ async function startNamedTask(baseUrl, token, input, waitMs, timeoutMs) {
   if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation) && Number(admitted.generation) > 0 && (admitted.status === "idle" || admitted.status === "failed")) return admitted;
   return waitForNamedTask(baseUrl, token, task, admitted, waitMs);
 }
-async function waitForNamedTask(baseUrl, token, task, admitted, timeoutMs = 0, tasksPath = "/v1/tasks") {
+async function waitForNamedTask(baseUrl, token, task, admitted, timeoutMs = DEFAULT_TASK_WAIT_MS, tasksPath = "/v1/tasks") {
   const generation = admitted.generation;
   if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== "running") {
     fail("AIO Bot control returned an invalid named task receipt");
