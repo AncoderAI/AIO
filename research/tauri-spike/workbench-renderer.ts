@@ -51,6 +51,7 @@ const domainNames: Record<DesktopDomain, string> = {
   diagnostics: 'diagnostics',
   workflows: 'workflows',
   projectTools: 'project-tools',
+  scheduledTasks: 'scheduled-tasks',
 }
 
 const eventMethods = new Map<string, string>([

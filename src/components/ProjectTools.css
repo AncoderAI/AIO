@@ -22,3 +22,34 @@
 .project-tools > dialog:has(.feishu-settings) > header { justify-content: flex-end; margin-bottom: 0; }
 .project-tools > dialog > .settings-content { overflow: visible; }
 .project-tools > dialog .feishu-settings:last-child { margin-bottom: 0; }
+.scheduled-tasks { border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-raised); }
+.scheduled-tasks__toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 9px; background: transparent; color: var(--text); font-size: 13px; text-align: left; }
+.scheduled-tasks__toggle > svg:nth-child(2) { color: var(--accent); }
+.scheduled-tasks__toggle > span:first-of-type { flex: 1; }
+.scheduled-tasks__toggle:hover { background: var(--surface-hover); border-radius: 5px; }
+.scheduled-tasks__count { color: var(--text-tertiary); font-size: 11px; white-space: nowrap; }
+.scheduled-tasks__body { display: flex; flex-direction: column; gap: 8px; padding: 8px 9px 10px; border-top: 1px solid var(--border-subtle); }
+.scheduled-tasks__toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-tertiary); font-size: 11px; }
+.scheduled-tasks__refresh { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--text-secondary); font-size: 11px; }
+.scheduled-tasks__refresh:hover:not(:disabled) { color: var(--text); background: var(--surface-hover); }
+.scheduled-tasks__refresh:disabled { opacity: .6; cursor: default; }
+.scheduled-tasks__note { margin: 0; color: var(--text-tertiary); font-size: 12px; }
+.scheduled-tasks__error { margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+.scheduled-tasks__list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; margin: 0; padding: 0; overflow: auto; overscroll-behavior: contain; list-style: none; }
+.scheduled-tasks__item { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 8px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface); font-size: 11px; }
+.scheduled-tasks__item.is-danger { border-color: var(--danger); }
+.scheduled-tasks__item-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.scheduled-tasks__item-head strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+.scheduled-tasks__item-head > span { flex: none; color: var(--text-tertiary); }
+.scheduled-tasks__path { color: var(--text-tertiary); overflow-wrap: anywhere; }
+.scheduled-tasks__badges { display: flex; flex-wrap: wrap; gap: 4px; }
+.scheduled-tasks__badges > span { padding: 1px 5px; border: 1px solid currentColor; border-radius: 999px; font-size: 10px; }
+.scheduled-tasks__badges > .is-danger { color: var(--danger); }
+.scheduled-tasks__badges > .is-warning { color: var(--warning); }
+.scheduled-tasks__badges > .is-managed { color: var(--accent); }
+.scheduled-tasks__commands { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.scheduled-tasks__commands > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.scheduled-tasks__commands code { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text); font-size: 11px; }
+.scheduled-tasks__commands span, .scheduled-tasks__times, .scheduled-tasks__triggers { color: var(--text-tertiary); overflow-wrap: anywhere; }
+.scheduled-tasks__times { display: flex; flex-wrap: wrap; gap: 2px 8px; }
+.scheduled-tasks__triggers { display: flex; flex-direction: column; gap: 2px; }

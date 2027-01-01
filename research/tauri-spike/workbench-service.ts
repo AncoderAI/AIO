@@ -38,6 +38,7 @@ import { listSubscriptionUsage, readCodexUsage } from './usage/codex-usage'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
+import { WindowsScheduledTasksService } from '../../electron/main/windows-scheduled-tasks'
 import { SessionService } from '../../electron/main/sessions'
 import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
@@ -169,6 +170,7 @@ interface ServiceContext {
   headlessStarts: HeadlessStartRequests
   headlessCapacity: AdaptiveCapacityController
   agentWorktrees: AgentWorktreeManager
+  windowsScheduledTasks: WindowsScheduledTasksService
   worktreeAutomation: SessionWorktreeAutomation
   terminalWorktreeDelivery: TerminalWorktreeDelivery
   settlingWorktreeProjects: Map<string, Promise<void>>
@@ -1093,6 +1095,7 @@ function pluginOperations(context: ServiceContext) {
 async function dispatch(context: ServiceContext, request: WireRequest, startSignal?: AbortSignal): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
+    case 'scheduled-tasks:list': return context.windowsScheduledTasks.listRegistered()
     case 'project-tools:request': {
       const projectId = requireId(first, 'project id')
       const cwd = await authorizedCwd(context, requireString(second, 'workspace', { min: 1, max: 4096 }), projectId)
@@ -2241,8 +2244,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     publishText: (runtimeId, update) => headless.onPluginTextUpdate(runtimeId, update),
     botConfigOverlayPath: ompBotConfigOverlayPath,
   })
+  const windowsScheduledTasks = new WindowsScheduledTasksService({
+    enabled: process.platform === 'win32' && !smoke,
+    log: (message) => diagnostic(`[workbench-service] scheduled tasks: ${message}`),
+  })
   const agentWorktrees = new AgentWorktreeManager({
     onChange: (owner, id, state) => projectActivity.record(owner, 'worktree', id, state),
+    onWorktreeRemoved: (cwd) => windowsScheduledTasks.removeForWorktree(cwd),
     statePath: resolve(appDataPath, 'agent-worktrees-v1.json'),
     authorizeOwner: (cwd) => agentWorktreeOwner(context, cwd),
     registerProject: (cwd, id) => addSelectedProject(context, cwd, id),
@@ -2550,7 +2558,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     if (!currentResourceProject(id, path)) throw new Error('Project authorization changed')
   }, currentResourceProject, process.platform === 'win32' ? resolve(__dirname, 'aio-terminal-host.exe') : undefined,
     (path, signal) => git.status(path, { signal, requireProjectRoot: true }))
-  context = { resourceHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  context = { resourceHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -2639,6 +2647,7 @@ async function main(): Promise<void> {
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
   const { admission, pendingBotSessions, budget } = context
+  context.windowsScheduledTasks.start()
   void autoStartGateway({
     smoke: context.smoke,
     gateway: context.gateway,
@@ -3394,6 +3403,7 @@ After context compaction or a restart, use task-list --json to find your existin
   }
   context.shuttingDown = true
   context.resourceHost.close()
+  const scheduledTaskCleanup = context.windowsScheduledTasks.shutdown()
   recoveryAbort.abort()
   context.acp?.close()
   if (context.remote) await waitForShutdown('remote sharing', context.remote.service.close(), 750)
@@ -3465,6 +3475,7 @@ After context compaction or a restart, use task-list --json to find your existin
     waitForShutdown('Bot conversation checkpoint', context.botConversations.flush(), 1_200, shutdownDeadline),
     waitForShutdown('launch ledger close', context.launchLedger.close(), 1_200, shutdownDeadline),
     waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),
+    waitForShutdown('scheduled task cleanup', scheduledTaskCleanup, 1_800, shutdownDeadline),
   ])
   const closed = await waitForShutdown('workspace store shutdown', context.store.beginShutdown(), 600, shutdownDeadline)
   if (!writesFinished || !botControlStopped || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')

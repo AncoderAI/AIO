@@ -77,6 +77,7 @@ async function rollbackCreatedWorktree(
 
 interface AgentWorktreeManagerOptions {
   onChange?(ownerProjectId: string, id: string, state: string): void
+  onWorktreeRemoved?(cwd: string): void | Promise<void>
   statePath: string
   authorizeOwner(cwd: string): Promise<{ cwd: string; ownerProjectId: string }>
   registerProject(cwd: string, projectId?: string): Promise<ProjectRecord>
@@ -360,6 +361,14 @@ export class AgentWorktreeManager {
 
   constructor(private readonly options: AgentWorktreeManagerOptions) {}
 
+  private async notifyWorktreeRemoved(cwd: string): Promise<void> {
+    try {
+      await this.options.onWorktreeRemoved?.(cwd)
+    } catch {
+      // Worktree removal must not fail because scheduled-task cleanup failed.
+    }
+  }
+
   private async load(): Promise<void> {
     this.loaded ??= readFile(this.options.statePath, 'utf8').then((text) => {
       const value: unknown = JSON.parse(text)
@@ -640,6 +649,7 @@ export class AgentWorktreeManager {
       stored.error = undefined
       stored.updatedAt = new Date().toISOString()
       await this.persist()
+      await this.notifyWorktreeRemoved(stored.cwd)
       return true
     } finally {
       this.discarding.delete(stored.projectId)
@@ -1019,6 +1029,7 @@ export class AgentWorktreeManager {
       }
       this.state.worktrees = this.state.worktrees.filter(item => item !== record)
       await this.persist()
+      for (const path of targets.keys()) await this.notifyWorktreeRemoved(path)
       return true
     } finally {
       this.discarding.delete(record.projectId)
@@ -1057,6 +1068,7 @@ export class AgentWorktreeManager {
           record.disposeCommit = undefined
           record.updatedAt = new Date().toISOString()
           await this.persist()
+          await this.notifyWorktreeRemoved(record.cwd)
           return true
         }
         const worktrees = expectedTrash ? await listGitWorktrees(owner.cwd) : []
@@ -1069,6 +1081,7 @@ export class AgentWorktreeManager {
         }
         this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
         await this.persist()
+        await this.notifyWorktreeRemoved(record.cwd)
         return true
       }
       const worktrees = await listGitWorktrees(owner.cwd)
@@ -1136,6 +1149,7 @@ export class AgentWorktreeManager {
           }
           this.state.worktrees = this.state.worktrees.filter(item => item.id !== id)
           await this.persist()
+          await this.notifyWorktreeRemoved(record.cwd)
           return true
         }
         if (!requestedAt || !commit || worktrees.some((tree) => tree.branch === record.branch)) return keepWorktree()
@@ -1167,6 +1181,7 @@ export class AgentWorktreeManager {
         record.disposeCommit = undefined
         record.updatedAt = new Date().toISOString()
         await this.persist()
+        await this.notifyWorktreeRemoved(record.cwd)
         return true
       }
       const removedRef = await runProcess('git', ['update-ref', '-d', ref, commit], { ...options, cwd: owner.cwd })
@@ -1177,6 +1192,7 @@ export class AgentWorktreeManager {
       }
       this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
       await this.persist()
+      await this.notifyWorktreeRemoved(record.cwd)
       return true
     } finally {
       this.discarding.delete(record.projectId)

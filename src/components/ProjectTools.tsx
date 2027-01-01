@@ -5,17 +5,19 @@ import { FeishuSettings } from '@/pages/settings/FeishuSettings'
 import type { PrimeWorkApi } from '@/types/api'
 import { AcpPanel } from './AcpPanel'
 import { RemotePanel } from './RemotePanel'
+import { ScheduledTasksSection } from './ScheduledTasksSection'
 import './ProjectTools.css'
 
 type Tool = 'acp' | 'remote' | 'feishu'
 
 interface Props {
   api: NonNullable<PrimeWorkApi['projectTools']>
+  scheduledTasks?: PrimeWorkApi['scheduledTasks']
   projectId: string
   cwd: string
 }
 
-export function ProjectTools({ api, projectId, cwd }: Props) {
+export function ProjectTools({ api, scheduledTasks, projectId, cwd }: Props) {
   const { t } = useI18n()
   const dialog = useRef<HTMLDialogElement>(null)
   const [tool, setTool] = useState<Tool | null>(null)
@@ -32,6 +34,7 @@ export function ProjectTools({ api, projectId, cwd }: Props) {
       <button type="button" onClick={() => open('acp')}><Terminal size={16} />ACP Agent<ChevronRight size={14} /></button>
       <button type="button" onClick={() => open('remote')}><Monitor size={16} />远程工作台<ChevronRight size={14} /></button>
       {window.prime?.feishu && <button type="button" aria-haspopup="dialog" onClick={() => open('feishu')}><MessagesSquare size={16} />{t('settings.feishu')}<ChevronRight size={14} /></button>}
+      <ScheduledTasksSection api={scheduledTasks} />
       <dialog ref={dialog} aria-label={tool === 'feishu' ? t('settings.feishu') : tool === 'acp' ? 'ACP Agent' : '远程工作台'} onClose={() => setTool(null)}>
         <header>
           {tool !== 'feishu' && <strong title={cwd}>{cwd}</strong>}
