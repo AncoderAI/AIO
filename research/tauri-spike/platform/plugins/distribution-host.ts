@@ -164,29 +164,94 @@ export function createDistributionHost(s: DistributionServices, env: Environment
       const { stamp, snapshot, visible } = await read()
       const locks = snapshot.locks.filter(l => owned(l.consumerProof) && owned(l.providerProof))
       const owner = hash([principal, project, grant.domain, grant.sourceId, grant.publisher, revision(stamp), stamp.epoch])
-      const repairAllowed = (removed: string[]) => {
+      const repairAllowed = (c: Ctx, removed: string[]) => {
         live()
-        const keys = s.repairKeys(ctx, grant)
+        const keys = s.repairKeys(c, grant)
         check(removed.every(key => keys.includes(key)))
+      }
+      const completeReceipt = (i: Intent, receipt: Receipt) =>
+        receipt.opId === i.opId && typeof receipt.auditId === 'string' && receipt.auditId.length > 0 &&
+        receipt.epoch === i.expectedEpoch + 1 && receipt.epoch <= stamp.epoch &&
+        [receipt.bound, receipt.removed, receipt.retained].every(keys => Array.isArray(keys) &&
+          keys.every(key => typeof key === 'string'))
+      const validateCommittedReceipt = async (c: Ctx, i: Intent, receipt: Receipt) => {
+        check(completeReceipt(i, receipt))
+        const { bound, removed, retained } = receipt
+        let repairRemoved: string[] | undefined
+        if (i.action === 'repair') {
+          check(grant.mode === 'repair' && !bound.length && removed.length)
+          repairRemoved = [...removed]
+          repairAllowed(c, repairRemoved)
+        }
+        for (const key of new Set([...bound, ...removed, ...retained])) {
+          live()
+          if (receipt.epoch === stamp.epoch && !removed.includes(key)) {
+            check(visible.some(p => p.sha256 === key))
+          }
+          const proof = s.historicalProof(c, receipt, key, stamp)
+          check(proof && owned(proof) && proof.sha256 === key && same(proof.target, i.target))
+          const decision = unwrap(await policy.checkRevocation(c, proof, stamp))
+          // A sealed isolation permits the owner to see the old transaction
+          // metadata only. It never makes the package visible or usable.
+          check(Date.now() < decision.nextBoundary)
+          if (decision.state !== 'allow') {
+            check(decision.state === 'deny' && decision.rules.length && !visible.some(p => p.sha256 === key))
+            if (i.action !== 'repair' || !removed.includes(key)) check(isolatedAtRead(receipt, proof))
+          }
+          live()
+        }
+        return repairRemoved
       }
       if (r.action === 'repair') {
         check(grant.mode === 'repair')
-        repairAllowed(r.unbind)
+        repairAllowed(ctx, r.unbind)
       }
       const native = ['confirm', 'apply', 'promote', 'rollback', 'repair'].includes(action)
       check(native === (prepare || !!token) && !(prepare && token))
       const entry = 'planId' in r ? plans.get(r.planId) : undefined
-      if ('planId' in r) {
+      let replay: { c: Ctx; intent: Intent; receipt: Receipt; repairRemoved?: string[] } | undefined
+      if (entry === undefined && (r.action === 'apply' || r.action === 'promote' || r.action === 'rollback')) {
+        const c: Ctx = { ...structuredClone(ctx), action: 'status' }
+        const op = unwrap(await store.status(c, r.opId))
+        const i = op.intent
+        check(i.v === 1 && i.opId === r.opId && i.identityDomain === principal.identityDomain &&
+          i.subjectId === principal.subjectId && i.projectInstance === project.projectInstance &&
+          i.sourceId === grant.sourceId && i.publisher === grant.publisher &&
+          i.requestKey === r.planId && i.expectedEpoch === r.expectedEpoch &&
+          typeof i.parameterDigest === 'string' && /^[0-9a-f]{64}$/.test(i.parameterDigest))
+        if (r.action === 'apply') {
+          check((grant.mode === 'apply' && i.action === 'apply') || (grant.mode === 'repair' && i.action === 'repair'))
+        } else {
+          check(grant.mode === r.action && i.action === r.action)
+        }
+        if (op.state !== 'committed') throw new Failure('denied')
+        const receipt = op.receipt
+        check(completeReceipt(i, receipt))
+        if (i.action === 'apply' || i.action === 'repair') {
+          const target = { os: 'any', arch: 'any', abi: 'none' } as const
+          check(same(i.target, target) &&
+            i.binding === hash([grant.domain, grant.sourceId, grant.publisher, target, i.action]))
+        } else {
+          check(receipt.bound.length === 1 && receipt.removed.length === 1)
+          const candidate = s.historicalProof(c, receipt, receipt.bound[0], stamp)
+          check(candidate && owned(candidate) && candidate.sha256 === receipt.bound[0] &&
+            same(candidate.target, i.target) && i.binding === `${candidate.publisher}/${candidate.id}`)
+        }
+        const repairRemoved = await validateCommittedReceipt(c, i, receipt)
+        replay = { c, intent: i, receipt, repairRemoved }
+      }
+      if (!replay && 'planId' in r) {
         check(entry && entry.owner === owner && entry.mode === grant.mode)
         check(entry.plan.expiresAt > Date.now(), 'stale')
-        if (entry.mode === 'repair') repairAllowed(entry.plan.diff.removed)
+        if (entry.mode === 'repair') repairAllowed(ctx, entry.plan.diff.removed)
         for (const proof of entry.plan.proofs) await verify(proof, stamp)
         if ('expectedEpoch' in r) {
           check(r.action === entry.mode || (r.action === 'apply' && entry.mode === 'repair'))
           check(r.expectedEpoch === stamp.epoch, 'stale')
         }
       }
-      const binding = hash([owner, r, requestId, entry?.plan.digest, grant.mode])
+      const planDigest = entry?.plan.digest ?? replay?.intent.parameterDigest
+      const binding = hash([owner, r, requestId, planDigest, grant.mode])
       live()
       policy.assertCurrent(ctx, stamp)
       let value: unknown
@@ -200,7 +265,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
         const lines = ['Distribution ' + action, 'Operation ' + grant.mode, 'Project ' + r.projectId,
           'Instance ' + project.projectInstance, 'Subject ' + principal.identityDomain + '/' + principal.subjectId,
           'Source ' + grant.sourceId, 'Publisher ' + grant.publisher, 'Epoch ' + stamp.epoch,
-          'Policy ' + stamp.policyDigest, 'Digest ' + (entry?.plan.digest ?? hash(r))]
+          'Policy ' + stamp.policyDigest, 'Digest ' + (planDigest ?? hash(r))]
         if ('opId' in r) lines.push('Operation ID ' + r.opId)
         const prompt = lines.join('\n')
         check(prompt.length <= 768 && lines.every(line => !/[\r\n\u202a-\u202e\u2066-\u2069]/u.test(line)))
@@ -209,8 +274,9 @@ export function createDistributionHost(s: DistributionServices, env: Environment
       } else {
         if (native) check(offered && offered.binding === binding && offered.expiresAt > Date.now())
         live()
-        policy.assertCurrent(ctx, stamp)
-        switch (r.action) {
+        policy.assertCurrent(replay ? replay.c : ctx, stamp)
+        if (replay) value = replay.intent.action === 'repair' ? { ...replay.receipt, retained: [] } : replay.receipt
+        else switch (r.action) {
           case 'preview':
           case 'repair': {
             const mode = grant.mode
@@ -292,7 +358,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
                 requestKey: plan.planId, parameterDigest: plan.digest, opId: r.opId }
               const guard = () => {
                 live()
-                if (mode === 'repair') repairAllowed(plan.diff.removed)
+                if (mode === 'repair') repairAllowed(ctx, plan.diff.removed)
                 check(same(s.checkGrant(principal, write, principal.authEpoch), grant) && confirmed.expiresAt > Date.now())
                 policy.assertCurrent(write, stamp)
               }
@@ -319,31 +385,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
               i.subjectId === principal.subjectId && i.projectInstance === project.projectInstance &&
               i.publisher === grant.publisher && i.sourceId === grant.sourceId)
             if (op.state === 'committed') {
-              check(op.receipt.opId === r.opId && op.receipt.epoch === i.expectedEpoch + 1 &&
-                op.receipt.epoch <= stamp.epoch && op.receipt.auditId)
-              const { bound, removed, retained } = op.receipt
-              if (i.action === 'repair') {
-                check(grant.mode === 'repair' && !bound.length && removed.length)
-                repairRemoved = [...removed]
-                repairAllowed(repairRemoved)
-              }
-              for (const key of new Set([...bound, ...removed, ...retained])) {
-                live()
-                if (op.receipt.epoch === stamp.epoch && !removed.includes(key)) {
-                  check(visible.some(p => p.sha256 === key))
-                }
-                const proof = s.historicalProof(ctx, op.receipt, key, stamp)
-                check(proof && owned(proof) && proof.sha256 === key && same(proof.target, i.target))
-                const decision = unwrap(await policy.checkRevocation(ctx, proof, stamp))
-                // A sealed isolation permits the owner to see the old transaction
-                // metadata only. It never makes the package visible or usable.
-                check(Date.now() < decision.nextBoundary)
-                if (decision.state !== 'allow') {
-                  check(decision.state === 'deny' && decision.rules.length && !visible.some(p => p.sha256 === key))
-                  if (i.action !== 'repair' || !removed.includes(key)) check(isolatedAtRead(op.receipt, proof))
-                }
-                live()
-              }
+              repairRemoved = await validateCommittedReceipt(ctx, i, op.receipt)
             }
             value = op.state === 'committed' && i.action === 'repair'
               ? { ...op, receipt: { ...op.receipt, retained: [] } } : op
@@ -396,12 +438,12 @@ export function createDistributionHost(s: DistributionServices, env: Environment
         if (entry.mode === 'repair') value = { ...receipt, retained: [] }
       } else {
         check(same(visible, after.visible) && same(snapshot.locks, after.snapshot.locks) && Date.now() < stamp.expiresAt)
-        if (r.action === 'repair') repairAllowed(r.unbind)
+        if (r.action === 'repair') repairAllowed(ctx, r.unbind)
         const pending = !prepare && (r.action === 'preview' || r.action === 'repair') ? value as Plan : entry?.plan
         if (pending) {
           check(pending.expiresAt > Date.now())
           for (const proof of pending.proofs) await verify(proof, after.stamp)
-          if (grant.mode === 'repair') repairAllowed(pending.diff.removed)
+          if (grant.mode === 'repair') repairAllowed(ctx, pending.diff.removed)
         }
       }
       check(value)
@@ -409,8 +451,9 @@ export function createDistributionHost(s: DistributionServices, env: Environment
       if (native && !prepare) check(offered && offered.expiresAt > Date.now())
       s.audit(requestId, action, 'allow')
       live()
-      policy.assertCurrent(ctx, after.stamp)
-      if (repairRemoved) repairAllowed(repairRemoved)
+      policy.assertCurrent(replay ? replay.c : ctx, after.stamp)
+      if (repairRemoved) repairAllowed(ctx, repairRemoved)
+      if (replay?.repairRemoved) repairAllowed(replay.c, replay.repairRemoved)
       publish()
       if (receipt) {
         reset()

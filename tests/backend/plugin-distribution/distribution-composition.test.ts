@@ -268,6 +268,10 @@ function fixture() {
       expect(challenge).toBeTruthy()
       return send(false, challenge)
     }
+    async function callAs(action: Intent['action'], request: object, native = true) {
+      mode = action
+      try { return await call(request, native) } finally { mode = 'apply' }
+    }
     const stamp = async () => ok(await policy.refreshPolicy(ctx, domain))
     const snapshot = async () => ok(await runtime.store.snapshot(ctx, await stamp()))
     const preview = (pkg = source.first) => ({ action: 'preview', sourceId, releaseDigest: pkg.releaseDigest })
@@ -283,13 +287,31 @@ function fixture() {
     const install = async (opId = 'install') => ok(await submit(opId)) as Receipt
     const status = (opId: string) => call({ action: 'status', opId })
     const list = async () => (ok(await call({ action: 'list' })) as { items: { kind: string; handle: string }[] }).items
-    return { call, ctx, preview, stamp, snapshot, submit, install, status, list }
+    return { call, callAs, ctx, preview, stamp, snapshot, submit, install, status, list }
   }
   return { a, b, client, publish, rollout, policy, local, restart, auth, stageConfig, consume, historicalProof,
     repairKeys, repairGrant, useRepairGrant() { mode = 'repair' }, aborts, audits, changed,
     get invalidations() { return invalidations },
     get db() { return db }, get store() { return runtime.store },
     get transitions() { return transitions } }
+}
+
+function controls(f: {
+  audits: unknown[]
+  changed: unknown[]
+  readonly invalidations: number
+  stageConfig: { mock: { calls: unknown[] } }
+  consume: { mock: { calls: unknown[] } }
+  auth: { mock: { calls: unknown[] } }
+}) {
+  return {
+    audits: f.audits.length,
+    changed: f.changed.length,
+    invalidations: f.invalidations,
+    stageConfig: f.stageConfig.mock.calls.length,
+    consume: f.consume.mock.calls.length,
+    auth: f.auth.mock.calls.length,
+  }
 }
 
 it('installs, opens and runs, promotes, rolls back with fresh authentication and unbinds without repair', async () => {
@@ -545,7 +567,7 @@ describe('retired receipt after publisher revocation', () => {
   })
 })
 
-it('rejects duplicate submissions from the same user through the real host and counts each failure without writes', async () => {
+it('replays duplicate submissions from the same user through the real host and rejects new plans reusing opId', async () => {
   const f = fixture()
   const c = f.client()
   const first = ok(await c.submit('install')) as Receipt
@@ -570,14 +592,17 @@ it('rejects duplicate submissions from the same user through the real host and c
   const replayState = dbState(f.db)
   const replayAudits = auditEvents(f.db, replayStart)
   const replayHost = f.audits.slice(replayControls.audits)
-  const replayFailed = replay.ok ? 0 : 1
-  if (replay.ok) throw Error('expected duplicate replay rejection')
-  expect(replay).toEqual({ ok: false, code: 'denied', requestId: expect.any(String) })
+  if (!replay.ok) throw Error('expected duplicate replay receipt reuse')
+  expect(replay.value).toEqual(committed)
   expect(replayState).toEqual(replayBefore)
-  expect(replayAudits).toHaveLength(1)
-  expect(replayAudits[0]).toMatchObject({ requestId: replay.requestId, action: 'snapshot', result: 'ok' })
-  expect(replayHost).toEqual([{ requestId: replay.requestId, action: 'apply', result: 'denied' }])
-  expect(controls()).toEqual({ ...replayControls, audits: replayControls.audits + 1 })
+  expect(replayAudits).toHaveLength(6)
+  expect(replayAudits.every(row => row.requestId === replayAudits[0]?.requestId && row.result === 'ok')).toBe(true)
+  expect(replayAudits.map(row => row.action))
+    .toEqual(['snapshot', 'status', 'snapshot', 'snapshot', 'status', 'snapshot'])
+  expect(replayHost).toHaveLength(2)
+  expect(replayHost.every(row => row.requestId === replayHost[0]?.requestId &&
+    row.action === 'apply' && row.result === 'allow')).toBe(true)
+  expect(controls()).toEqual({ ...replayControls, audits: replayControls.audits + 2 })
   expect(replayState.projects).toEqual([{ project: 'one', epoch: 2 }])
   expect(replayState.markers).toEqual(replayBefore.markers)
   expect(replayState.markers).toHaveLength(2)
@@ -613,15 +638,216 @@ it('rejects duplicate submissions from the same user through the real host and c
   expect(conflictState.ops.map(row => ({ opId: row.opId, state: row.state })))
     .toEqual([{ opId: 'install', state: 'committed' }, { opId: 'remove', state: 'committed' }])
 
-  // Counts are derived from the actual host results.
-  const failed = replayFailed + conflictFailed
-  expect(failed).toBe(2)
-  expect([replay.code, conflict.code]).toEqual(['denied', 'conflict'])
-  const allHost = [...replayHost, ...conflictHost]
-  expect(allHost.filter(row => row.result === 'denied')).toHaveLength(failed)
-  const conflicts = [replay.code, conflict.code].filter(code => code === 'conflict').length
-  expect(conflictAudits.filter(row => row.action === 'begin' && row.result === 'conflict')).toHaveLength(conflicts)
-  expect([...replayAudits, ...conflictAudits].filter(row => row.action !== 'snapshot')).toHaveLength(conflicts)
+  // The committed replay is a read; only the fresh opId collision is rejected.
+  expect(conflictFailed).toBe(1)
+  expect(conflict.code).toBe('conflict')
+  expect([...replayHost, ...conflictHost].filter(row => row.result === 'denied')).toHaveLength(1)
+  expect(conflictAudits.filter(row => row.action === 'begin' && row.result === 'conflict')).toHaveLength(1)
+  expect(replayAudits.filter(row => row.action === 'status' && row.result === 'ok')).toHaveLength(2)
+})
+
+it('replays a committed apply through prepare and token without business writes', async () => {
+  const f = fixture()
+  const c = f.client()
+  const receipt = await c.install('install')
+  const op = ok(await c.status('install')) as Op
+  const write = { action: 'apply', planId: op.intent.requestKey, expectedEpoch: op.intent.expectedEpoch, opId: 'install' }
+  const beforeSnapshot = await c.snapshot()
+  const beforeStamp = await c.stamp()
+  const mark = auditMark(f.db)
+  const beforeState = dbState(f.db)
+  const start = controls(f)
+  const replay = await c.call(write, true)
+  const afterState = dbState(f.db)
+  const audits = auditEvents(f.db, mark)
+  const hostAudits = f.audits.slice(start.audits)
+  if (!replay.ok) throw Error('expected apply replay')
+  expect(replay.value).toEqual(receipt)
+  expect(afterState).toEqual(beforeState)
+  expect(controls(f)).toEqual({ ...start, audits: start.audits + 2 })
+  expect(audits.filter(row => row.action === 'status' && row.result === 'ok')).toHaveLength(2)
+  expect(audits.some(row => row.action === 'commit' || row.action === 'begin')).toBe(false)
+  expect(hostAudits).toHaveLength(2)
+  expect(hostAudits.every(row => row.action === 'apply' && row.result === 'allow')).toBe(true)
+  expect(afterState.projects).toEqual([{ project: 'one', epoch: 1 }])
+  expect(afterState.markers).toEqual(beforeState.markers)
+  expect(afterState.ops).toEqual(beforeState.ops)
+  expect(afterState.history).toEqual(beforeState.history)
+  expect(await c.snapshot()).toEqual(beforeSnapshot)
+  expect(await c.stamp()).toEqual(beforeStamp)
+})
+
+it('replays a committed promote without stage config, confirmation consumption or epoch advance', async () => {
+  const f = fixture()
+  const c = f.client()
+  await c.install()
+  f.publish([f.rollout])
+  const promoted = ok(await c.submit('upgrade', c.preview(f.a.next), 'promote')) as Receipt
+  expect(promoted).toMatchObject({ epoch: 2, bound: [f.a.next.ref.sha256] })
+  const op = ok(await c.status('upgrade')) as Op
+  const write = { action: 'promote', planId: op.intent.requestKey, expectedEpoch: op.intent.expectedEpoch, opId: 'upgrade' }
+  const beforeSnapshot = await c.snapshot()
+  const beforeStamp = await c.stamp()
+  const mark = auditMark(f.db)
+  const before = dbState(f.db)
+  const start = controls(f)
+  const replay = await c.callAs('promote', write)
+  const afterState = dbState(f.db)
+  const audits = auditEvents(f.db, mark)
+  const hostAudits = f.audits.slice(start.audits)
+  if (!replay.ok) throw Error('expected promote replay')
+  expect(replay.value).toEqual(promoted)
+  expect(afterState).toEqual(before)
+  expect(controls(f)).toEqual({ ...start, audits: start.audits + 2 })
+  expect(audits.filter(row => row.action === 'status' && row.result === 'ok')).toHaveLength(2)
+  expect(audits.some(row => row.action === 'commit' || row.action === 'begin')).toBe(false)
+  expect(hostAudits).toHaveLength(2)
+  expect(hostAudits.every(row => row.action === 'promote' && row.result === 'allow')).toBe(true)
+  expect(afterState.projects).toEqual([{ project: 'one', epoch: 2 }])
+  expect(afterState.markers).toEqual(before.markers)
+  expect(afterState.markers.map(row => ({ opId: row.opId, epoch: row.epoch })))
+    .toEqual([{ opId: 'install', epoch: 1 }, { opId: 'upgrade', epoch: 2 }])
+  expect(afterState.ops).toEqual(before.ops)
+  expect(await c.snapshot()).toEqual(beforeSnapshot)
+  expect(await c.stamp()).toEqual(beforeStamp)
+})
+
+it('replays a committed rollback without reauthentication, stage config or epoch advance', async () => {
+  const f = fixture()
+  const c = f.client()
+  await c.install()
+  f.publish([f.rollout])
+  const promoted = ok(await c.submit('upgrade', c.preview(f.a.next), 'promote')) as Receipt
+  Object.assign(f.rollout, { revision: 2, expectedEpoch: 2 })
+  f.publish([f.rollout])
+  const restored = ok(await c.submit('restore', c.preview(), 'rollback')) as Receipt
+  expect(restored).toMatchObject({ epoch: 3, bound: [f.a.first.ref.sha256], removed: promoted.bound })
+  expect(f.auth).toHaveBeenCalledOnce()
+  expect(f.stageConfig).toHaveBeenCalledOnce()
+  const op = ok(await c.status('restore')) as Op
+  const write = { action: 'rollback', planId: op.intent.requestKey, expectedEpoch: op.intent.expectedEpoch, opId: 'restore' }
+  const beforeSnapshot = await c.snapshot()
+  const beforeStamp = await c.stamp()
+  const mark = auditMark(f.db)
+  const before = dbState(f.db)
+  const start = controls(f)
+  const replay = await c.callAs('rollback', write)
+  const afterState = dbState(f.db)
+  const audits = auditEvents(f.db, mark)
+  const hostAudits = f.audits.slice(start.audits)
+  if (!replay.ok) throw Error('expected rollback replay')
+  expect(replay.value).toEqual(restored)
+  expect(afterState).toEqual(before)
+  expect(controls(f)).toEqual({ ...start, audits: start.audits + 2 })
+  expect(f.auth).toHaveBeenCalledOnce()
+  expect(f.stageConfig).toHaveBeenCalledOnce()
+  expect(audits.filter(row => row.action === 'status' && row.result === 'ok')).toHaveLength(2)
+  expect(audits.some(row => row.action === 'commit' || row.action === 'begin')).toBe(false)
+  expect(hostAudits).toHaveLength(2)
+  expect(hostAudits.every(row => row.action === 'rollback' && row.result === 'allow')).toBe(true)
+  expect(afterState.projects).toEqual([{ project: 'one', epoch: 3 }])
+  expect(afterState.markers).toEqual(before.markers)
+  expect(afterState.markers).toHaveLength(3)
+  expect(afterState.ops).toEqual(before.ops)
+  expect(await c.snapshot()).toEqual(beforeSnapshot)
+  expect(await c.stamp()).toEqual(beforeStamp)
+})
+
+it('rejects mismatched, unknown and cross-scope replays without business writes', async () => {
+  const f = fixture()
+  const c = f.client()
+  const otherProject = f.client(f.a, 'two')
+  const otherSource = f.client(f.b)
+  await c.install('install')
+  const op = ok(await c.status('install')) as Op
+  const write = { action: 'apply', planId: op.intent.requestKey, expectedEpoch: op.intent.expectedEpoch, opId: 'install' }
+  const beforeSnapshot = await c.snapshot()
+  const beforeStamp = await c.stamp()
+  const mark = auditMark(f.db)
+  const before = dbState(f.db)
+  const start = controls(f)
+  const attempts = [
+    await c.call({ ...write, expectedEpoch: write.expectedEpoch + 1 }, true),
+    await c.call({ ...write, planId: 'altered-plan' }, true),
+    await c.callAs('promote', { ...write, action: 'promote' }),
+    await c.call({ ...write, opId: 'missing' }, true),
+    await otherSource.call(write, true),
+    await otherProject.call(write, true),
+  ]
+  const afterState = dbState(f.db)
+  const audits = auditEvents(f.db, mark)
+  const hostAudits = f.audits.slice(start.audits)
+  if (attempts.some(result => result.ok)) throw Error('expected all replay variants rejected')
+  expect(attempts.map(result => result.ok ? 'ok' : result.code)).toEqual(Array(6).fill('denied'))
+  expect(afterState).toEqual(before)
+  expect(controls(f)).toEqual({ ...start, audits: start.audits + 6 })
+  expect(audits.some(row => row.action === 'commit' || row.action === 'begin')).toBe(false)
+  expect(hostAudits).toHaveLength(6)
+  expect(hostAudits.every(row => row.result === 'denied')).toBe(true)
+  expect(await c.snapshot()).toEqual(beforeSnapshot)
+  expect(await c.stamp()).toEqual(beforeStamp)
+})
+
+it('rejects replay of a committed proof after revocation without business writes', async () => {
+  const f = fixture()
+  const c = f.client()
+  await c.install('install')
+  const op = ok(await c.status('install')) as Op
+  const write = { action: 'apply', planId: op.intent.requestKey, expectedEpoch: op.intent.expectedEpoch, opId: 'install' }
+  f.publish([], [upstream])
+  const mark = auditMark(f.db)
+  const before = dbState(f.db)
+  const start = controls(f)
+  const replay = await c.call(write, true)
+  const afterState = dbState(f.db)
+  const audits = auditEvents(f.db, mark)
+  if (replay.ok) throw Error('expected revoked replay rejection')
+  expect(replay).toMatchObject({ ok: false, code: 'denied' })
+  expect(afterState).toEqual(before)
+  expect(controls(f)).toEqual({ ...start, audits: start.audits + 1 })
+  expect(audits.some(row => row.action === 'commit' || row.action === 'begin')).toBe(false)
+})
+
+it('replays a committed repair only while the repair grant is live', async () => {
+  const f = fixture()
+  const c = f.client()
+  const first = await c.install()
+  const [original] = (await c.snapshot()).proofs
+  f.publish([], [upstream])
+  const stamp = await c.stamp()
+  ok(await f.store.isolate(domain, ok(await f.policy.checkRevocation(c.ctx, original, stamp)), stamp))
+  f.repairGrant.add(original.sha256)
+  const receipt = ok(await c.submit('fix', { action: 'repair', sourceId: f.a.sourceId, unbind: first.bound }, 'repair')) as Receipt
+  expect(receipt).toMatchObject({ epoch: 3, removed: first.bound, retained: [] })
+  const op = ok(await c.callAs('repair', { action: 'status', opId: 'fix' }, false)) as Op
+  const write = { action: 'apply', planId: op.intent.requestKey, expectedEpoch: op.intent.expectedEpoch, opId: 'fix' }
+  const beforeSnapshot = await c.snapshot()
+  const beforeStamp = await c.stamp()
+  const mark = auditMark(f.db)
+  const before = dbState(f.db)
+  const start = controls(f)
+  const replay = await c.callAs('repair', write)
+  const afterState = dbState(f.db)
+  const audits = auditEvents(f.db, mark)
+  const hostAudits = f.audits.slice(start.audits)
+  if (!replay.ok) throw Error('expected repair replay')
+  expect(replay.value).toEqual(receipt)
+  expect(afterState).toEqual(before)
+  expect(controls(f)).toEqual({ ...start, audits: start.audits + 2 })
+  expect(audits.filter(row => row.action === 'status' && row.result === 'ok')).toHaveLength(2)
+  expect(hostAudits).toHaveLength(2)
+  expect(hostAudits.every(row => row.action === 'apply' && row.result === 'allow')).toBe(true)
+  expect(await c.snapshot()).toEqual(beforeSnapshot)
+  expect(await c.stamp()).toEqual(beforeStamp)
+
+  f.repairGrant.clear()
+  const deniedBefore = dbState(f.db)
+  const deniedStart = controls(f)
+  const denied = await c.callAs('repair', write)
+  if (denied.ok) throw Error('expected replay without repair grant to fail')
+  expect(denied).toMatchObject({ ok: false, code: 'denied' })
+  expect(dbState(f.db)).toEqual(deniedBefore)
+  expect(controls(f)).toEqual({ ...deniedStart, audits: deniedStart.audits + 1 })
 })
 
 it('rejects expired rollback reauthentication inside the real host with zero writes', async () => {
