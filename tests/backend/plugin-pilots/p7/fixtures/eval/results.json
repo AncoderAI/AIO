@@ -1,0 +1,30 @@
+{
+  "baseline": {
+    "conditions": {
+      "model": "virtual-omp-v1",
+      "tools": ["virtual-tools-v1"],
+      "seed": 20270101,
+      "budget": 10
+    },
+    "results": [
+      { "caseId": "case-1", "output": "5", "cost": 1.25 },
+      { "caseId": "case-2", "output": "42", "cost": 1.25 },
+      { "caseId": "case-3", "output": "5", "cost": 1.25 },
+      { "caseId": "case-4", "output": "4", "cost": 1.25 }
+    ]
+  },
+  "candidate": {
+    "conditions": {
+      "model": "virtual-omp-v1",
+      "tools": ["virtual-tools-v1"],
+      "seed": 20270101,
+      "budget": 10
+    },
+    "results": [
+      { "caseId": "case-1", "output": "5", "cost": 1.25 },
+      { "caseId": "case-2", "output": "42", "cost": 1.25 },
+      { "caseId": "case-3", "output": "4", "cost": 1.25 },
+      { "caseId": "case-4", "status": "interrupted", "output": null, "cost": null, "reason": "stream_interrupted" }
+    ]
+  }
+}

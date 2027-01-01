@@ -1,0 +1,38 @@
+{
+  "publisher": "aio",
+  "id": "eval",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "compare",
+      "kind": "skill",
+      "entry": "冻结同条件基线，逐例核对结果与缺测。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "review",
+      "kind": "command",
+      "entry": "打开评测复核说明",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "scorecard",
+      "kind": "panel",
+      "entry": "只读核对表：完成、失败、未知、成本。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}
