@@ -117,7 +117,7 @@ const distributionProof = (overrides: Record<string, unknown> = {}) => ({
   },
   compatibility: {
     compatible: true, hostApi: 1, blocked: [], contributions: {
-      'dist-panel-id': { methods: {}, events: {}, blocked: [], degraded: [] },
+      'dist-panel-id': { methods: { openPanel: 2 }, events: { changed: 1 }, blocked: [], degraded: [] },
     },
   },
   ...overrides,
@@ -976,10 +976,10 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).toContain('grant-1')
   })
 
-  it('maps repair, promote, rollback, runCommand and readSkill without legacy static packages', async () => {
+  it('maps runCommand and readSkill without legacy static packages and keeps ordinary manage on apply', async () => {
     const events = eventBus()
     const distApi = vi.fn(async (input: Record<string, unknown>) => {
-      if (input.action === 'preview' || input.action === 'confirm' || input.action === 'repair') {
+      if (input.action === 'preview' || input.action === 'confirm') {
         return { ok: true, value: distributionPlan() }
       }
       if (input.action === 'apply' || input.action === 'promote' || input.action === 'rollback') {
@@ -1004,6 +1004,8 @@ describe('PluginProjectView project plugins', () => {
     const manageLabel = [...container.querySelectorAll('label')].find(label => label.textContent?.includes('manage'))
     expect(manageLabel?.textContent).toContain('Manage distribution')
     await authorize(['manage', 'discover', 'openPanel', 'runCommand', 'readSkill'])
+    expect(buttons().some(item => item.textContent?.includes('Repair'))).toBe(false)
+    expect([...container.querySelectorAll('label')].some(label => label.textContent?.includes('Repair unbind'))).toBe(false)
 
     await click(button('Refresh distribution'))
     expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'list' })
@@ -1018,6 +1020,40 @@ describe('PluginProjectView project plugins', () => {
 
     await change(control('Distribution source'), 'lab')
     await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    expect(container.textContent).toContain('dist-plan-1')
+    await click(button('Confirm plan'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'confirm', planId: 'dist-plan-1' })
+    expect(button('Apply distribution')).toBeInstanceOf(HTMLButtonElement)
+    expect(buttons().some(item => item.textContent?.includes('Promote'))).toBe(false)
+    expect(buttons().some(item => item.textContent?.includes('Rollback'))).toBe(false)
+    await click(button('Apply distribution'))
+    const applyCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'apply')![0] as Record<string, unknown>
+    expect(applyCall).toMatchObject({ ...SCOPE, action: 'apply', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(applyCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(container.textContent).toContain('audit-dist')
+    expect(distApi.mock.calls.some(([input]) => ['repair', 'promote', 'rollback'].includes((input as Record<string, unknown>).action as string))).toBe(false)
+  })
+
+  it('shows repair controls only for the host-trusted repair capability and commits only apply', async () => {
+    const events = eventBus()
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'repair' || input.action === 'confirm') return { ok: true, value: distributionPlan() }
+      if (input.action === 'apply' || input.action === 'promote' || input.action === 'rollback') {
+        return { ok: true, value: distributionReceipt(String(input.opId)) }
+      }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    Object.assign(distApi, { capabilities: { repair: true, mode: 'repair' } })
+    await renderProject({ projectGrants: grantMock(), distributionV1: distApi, ...events.handlers })
+    await authorize(['manage'])
+    expect(buttons().some(item => item.textContent?.includes('Repair distribution'))).toBe(true)
+    expect(buttons().some(item => item.textContent?.includes('Preview distribution'))).toBe(false)
+    expect(buttons().some(item => item.textContent?.includes('Preview unbind'))).toBe(false)
+    expect([...container.querySelectorAll('label')].some(label => label.textContent?.includes('Release digest'))).toBe(false)
+    expect([...container.querySelectorAll('label')].some(label => label.textContent?.includes('Unbind digests'))).toBe(false)
+
+    await change(control('Distribution source'), 'lab')
     await change(control('Repair unbind digests'), DIGEST)
     await click(button('Repair distribution'))
     expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'repair', sourceId: 'lab', unbind: [DIGEST] })
@@ -1025,20 +1061,60 @@ describe('PluginProjectView project plugins', () => {
 
     await click(button('Confirm plan'))
     expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'confirm', planId: 'dist-plan-1' })
-    await click(button('Promote'))
-    const promoteCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'promote')![0] as Record<string, unknown>
-    expect(promoteCall).toMatchObject({ ...SCOPE, action: 'promote', planId: 'dist-plan-1', expectedEpoch: 2 })
-    expect(promoteCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
-    expect(container.textContent).toContain('audit-dist')
+    expect(button('Apply distribution')).toBeInstanceOf(HTMLButtonElement)
+    expect(buttons().some(item => item.textContent?.includes('Promote'))).toBe(false)
+    expect(buttons().some(item => item.textContent?.includes('Rollback'))).toBe(false)
+    await click(button('Apply distribution'))
+    const applyCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'apply')![0] as Record<string, unknown>
+    expect(applyCall).toMatchObject({ ...SCOPE, action: 'apply', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(distApi.mock.calls.some(([input]) => ['preview', 'promote', 'rollback'].includes((input as Record<string, unknown>).action as string))).toBe(false)
+  })
 
+  it('renders only the commit action selected by the host plan mode for promote and rollback', async () => {
+    const events = eventBus()
+    const promoteApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview' || input.action === 'confirm') return { ok: true, value: distributionPlan() }
+      if (input.action === 'promote') return { ok: true, value: distributionReceipt(String(input.opId)) }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    Object.assign(promoteApi, { capabilities: { repair: false, mode: 'promote' } })
+    await renderProject({ projectGrants: grantMock(), distributionV1: promoteApi, ...events.handlers })
+    await authorize(['manage'])
+    expect(buttons().some(item => item.textContent?.includes('Repair'))).toBe(false)
+    expect(buttons().some(item => item.textContent?.includes('Preview unbind'))).toBe(false)
+    expect([...container.querySelectorAll('label')].some(label => label.textContent?.includes('Unbind digests'))).toBe(false)
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
     await click(button('Preview distribution'))
     await click(button('Confirm plan'))
+    expect(button('Promote')).toBeInstanceOf(HTMLButtonElement)
+    expect(buttons().some(item => item.textContent?.includes('Apply distribution'))).toBe(false)
+    expect(buttons().some(item => item.textContent?.includes('Rollback'))).toBe(false)
+    await click(button('Promote'))
+    const promoteCall = promoteApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'promote')![0] as Record<string, unknown>
+    expect(promoteCall).toMatchObject({ ...SCOPE, action: 'promote', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(promoteCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
+
+    await resetProject()
+    const rollbackApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview' || input.action === 'confirm') return { ok: true, value: distributionPlan() }
+      if (input.action === 'rollback') return { ok: true, value: distributionReceipt(String(input.opId)) }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    Object.assign(rollbackApi, { capabilities: { repair: false, mode: 'rollback' } })
+    await renderProject({ projectGrants: grantMock(), distributionV1: rollbackApi, ...events.handlers })
+    await authorize(['manage'])
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    await click(button('Confirm plan'))
+    expect(button('Rollback')).toBeInstanceOf(HTMLButtonElement)
+    expect(buttons().some(item => item.textContent?.includes('Apply distribution'))).toBe(false)
+    expect(buttons().some(item => item.textContent?.includes('Promote'))).toBe(false)
     await click(button('Rollback'))
-    const rollbackCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'rollback')![0] as Record<string, unknown>
+    const rollbackCall = rollbackApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'rollback')![0] as Record<string, unknown>
     expect(rollbackCall).toMatchObject({ ...SCOPE, action: 'rollback', planId: 'dist-plan-1', expectedEpoch: 2 })
     expect(rollbackCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
-    expect(rollbackCall.opId).not.toBe(promoteCall.opId)
-    expect(container.textContent).not.toContain('dist-plan-1')
   })
 
   it('drops late distribution results after invalidation or a matching change event', async () => {
@@ -1087,7 +1163,7 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).toContain('dist-plan-2')
   })
 
-  it('previews ordinary unbind separately from repair and reuses the existing confirmation channel', async () => {
+  it('previews ordinary unbind separately without exposing repair to ordinary manage', async () => {
     const events = eventBus()
     const unbindPlan = () => ({
       ...distributionPlan('unbind-plan'), diff: { bound: [], removed: [DIGEST], retained: [] },
@@ -1101,9 +1177,10 @@ describe('PluginProjectView project plugins', () => {
     })
     await renderProject({ projectGrants: grantMock(), distributionV1: distApi, ...events.handlers })
     await authorize(['manage'])
+    expect(buttons().some(item => item.textContent?.includes('Repair'))).toBe(false)
+    expect([...container.querySelectorAll('label')].some(label => label.textContent?.includes('Repair unbind'))).toBe(false)
     await change(control('Distribution source'), 'lab')
     await change(control('Release digest'), DIGEST)
-    await change(control('Repair unbind digests'), DIGEST)
     await change(control('Unbind digests'), DIGEST)
     await click(button('Preview unbind'))
     expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'preview', sourceId: 'lab', unbind: [DIGEST] })
@@ -1123,10 +1200,8 @@ describe('PluginProjectView project plugins', () => {
     expect(applyCall).toMatchObject({ ...SCOPE, action: 'apply', planId: 'unbind-plan', expectedEpoch: 2 })
     expect(applyCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
     expect(distApi.mock.calls.some(([input]) => (input as Record<string, unknown>).action === 'repair')).toBe(false)
-
-    await click(button('Repair distribution'))
-    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'repair', sourceId: 'lab', unbind: [DIGEST] })
-    expect(container.textContent).toContain('repair-plan')
+    expect(buttons().some(item => item.textContent?.includes('Repair'))).toBe(false)
+    expect(distApi.mock.calls.some(([input]) => (input as Record<string, unknown>).action === 'repair')).toBe(false)
   })
 
   it('rejects malformed distribution success responses in the UI without applying them', async () => {
@@ -1282,6 +1357,30 @@ describe('workbench renderer project capabilities', () => {
     expect(noBridge.prime.plugins.projectGrants).toBeUndefined()
     expect(noBridge.prime.plugins.projectArtifacts).toBeUndefined()
     expect(noBridge.prime.plugins.distributionV1).toBeUndefined()
+  })
+
+  it('negotiates host distribution capabilities and fails closed without them', async () => {
+    const defaults = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true } })
+    expect(defaults.prime.plugins.distributionV1?.capabilities).toEqual({ repair: false, mode: 'apply' })
+
+    const promote = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true, distributionMode: 'promote' } })
+    expect(promote.prime.plugins.distributionV1?.capabilities).toEqual({ repair: false, mode: 'promote' })
+
+    const rollback = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true, distributionMode: 'rollback' } })
+    expect(rollback.prime.plugins.distributionV1?.capabilities).toEqual({ repair: false, mode: 'rollback' })
+
+    const repair = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true, distributionRepair: true } })
+    expect(repair.prime.plugins.distributionV1?.capabilities).toEqual({ repair: true, mode: 'repair' })
+    expect(Object.isFrozen(repair.prime.plugins.distributionV1?.capabilities)).toBe(true)
+
+    const repairMode = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true, distributionMode: 'repair' } })
+    expect(repairMode.prime.plugins.distributionV1?.capabilities).toEqual({ repair: true, mode: 'repair' })
+
+    const invalid = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true, distributionMode: 'unexpected' } })
+    expect(invalid.prime.plugins.distributionV1?.capabilities).toEqual({ repair: false, mode: 'apply' })
+
+    const missingMethod = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionMode: 'repair' } })
+    expect(missingMethod.prime.plugins.distributionV1).toBeUndefined()
   })
 
   it('requires native confirmation before request/apply/export/append and preserves failure codes', async () => {
@@ -1506,6 +1605,13 @@ describe('workbench renderer project capabilities', () => {
     const runCommand = { ...scope, action: 'runCommand' as const, handle: 'dist-handle' }
     const readSkill = { ...scope, action: 'readSkill' as const, handle: 'dist-handle' }
     const pendingOp = { intent: distributionIntent('op-1'), state: 'pending' }
+    const proofWithCompatibility = (methods: unknown, events: unknown = {}) => ({
+      ...distributionProof(),
+      compatibility: {
+        compatible: true, hostApi: 1, blocked: [],
+        contributions: { 'dist-panel-id': { methods, events, blocked: [], degraded: [] } },
+      },
+    })
 
     const valid: Array<[Record<string, unknown>, unknown]> = [
       [preview, plan],
@@ -1536,6 +1642,14 @@ describe('workbench renderer project capabilities', () => {
       [preview, { ...plan, expiresAt: 'soon' }],
       [preview, { ...plan, proofs: [{ ...distributionProof(), keyId: 'short' }] }],
       [preview, { ...plan, proofs: [{ ...distributionProof(), unexpected: true }] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({ openPanel: [2] })] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({ openPanel: 0 })] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({ openPanel: 1.5 })] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({ openPanel: '2' })] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({}, { changed: [1] })] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({}, { changed: 0 })] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({}, [])] }],
+      [preview, { ...plan, proofs: [proofWithCompatibility({ 'bad name': 2 })] }],
       [preview, { ...plan, locks: [{ ...distributionLock(), consumer: 'bad' }] }],
       [preview, { ...plan, locks: [{ ...distributionLock(), optional: 'no' }] }],
       [preview, { ...plan, ['__proto__']: { forged: true } }],

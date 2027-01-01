@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +8,7 @@ import {
   type Ctx, type Intent, negotiate, type Plan, type Proof, type Result, type Stamp,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import {
-  type DistributionHost, migrateStaticCatalog, openDistributionStore, resolveDistribution,
+  type DistributionHost, migrateDistributionCatalog, migrateStaticCatalog, openDistributionStore, resolveDistribution,
 } from '../../../research/tauri-spike/platform/plugins/distribution-store'
 import { openStaticPackages, packageDigest } from '../../../research/tauri-spike/platform/plugins/packages'
 
@@ -50,7 +50,7 @@ function fixture(path = ':memory:') {
     checkpoint: () => head,
     prepare(sealed, pending) {
       expect(sealed).toEqual(head.sealed)
-      head = { sealed, pending }
+      head = JSON.parse(JSON.stringify({ sealed, pending }))
     },
     finish(sealed) {
       head = { sealed }
@@ -112,12 +112,51 @@ describe('distribution catalog', () => {
     delete f.host.fault
     const store = f.open()
     ok(await store.snapshot(f.ctx, f.stamp))
-    f.db.exec('UPDATE catalog SET min_writer=4')
+    f.db.exec('UPDATE catalog SET min_writer=5')
     expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
-    f.db.exec('UPDATE catalog SET min_writer=3')
+    f.db.exec('UPDATE catalog SET min_writer=4')
     f.host.checkpoint = () => ({ sealed: { seq: 2, digest: 'bad' } })
     expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
     expect(f.count()).toBe(1)
+  })
+
+  it('upgrades only a pristine v3 catalog atomically and fences incompatible writers', async () => {
+    const f = fixture()
+    const handle = f.open()
+    const catalog = () => f.db.prepare('SELECT * FROM catalog').get()
+    expect(catalog()).toEqual({ format: 4, min_writer: 4, committed: 1, domain: 'lab' })
+    f.db.exec('UPDATE catalog SET format=3,min_writer=3')
+    expect(f.open).toThrow('read_only')
+    expect(await handle.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
+    const migrate = () => migrateDistributionCatalog(f.db, f.host)
+    f.host.fault = () => { throw Error('power') }
+    expect(migrate).toThrow('power')
+    expect(catalog()).toMatchObject({ format: 3, min_writer: 3, committed: 1 })
+    delete f.host.fault
+    f.db.exec('UPDATE catalog SET committed=0')
+    expect(migrate).toThrow('read_only')
+    f.db.exec('UPDATE catalog SET committed=1')
+    migrate()
+    migrate()
+    expect(catalog()).toMatchObject({ format: 4, min_writer: 4, committed: 1 })
+    await f.apply()
+    f.db.exec('UPDATE catalog SET format=3,min_writer=3')
+    expect(migrate).toThrow('read_only')
+    expect(f.open).toThrow('read_only')
+    expect(f.count()).toBe(2)
+  })
+
+  it('preserves trusted service codes after authorization only', async () => {
+    const f = fixture()
+    await f.apply()
+    f.stamp.epoch = 1
+    const read = () => f.open().snapshot(f.ctx, f.stamp)
+    f.host.verify = () => { throw { code: 'integrity' } }
+    expect(await read()).toMatchObject({ code: 'integrity' })
+    f.host.assertCurrent = () => { throw Object.assign(Error('hidden'), { code: 'stale' }) }
+    expect(await read()).toMatchObject({ code: 'stale' })
+    f.host.authorize = () => { throw { code: 'integrity' } }
+    expect(await read()).toMatchObject({ code: 'denied' })
   })
 
   it('reuses same parameters, conflicts on changes and conceals owner and receipt', async () => {
@@ -139,6 +178,36 @@ describe('distribution catalog', () => {
   })
 
   for (const point of ['beforeCommit', 'afterCommit'] as const) {
+    it.each(['beforePrepare', 'afterPrepare', 'beforeFinish', 'afterFinish'])(
+      `survives a second outage at %s recovering ${point}`, async boundary => {
+        const f = fixture()
+        const store = f.open()
+        const op = ok(await store.beginIntent(f.ctx, f.intent))
+        f.host.fault = p => { if (p === point) throw Error('power') }
+        expect(await store.commit(f.ctx, op, f.plan(), f.stamp, f.confirm())).toMatchObject({ code: 'unavailable' })
+        const { prepare, finish } = f.host
+        f.host.prepare = (sealed, pending) => {
+          if (boundary === 'beforePrepare') throw Error('power')
+          prepare(sealed, pending)
+          if (boundary === 'afterPrepare') throw Error('power')
+        }
+        f.host.finish = sealed => {
+          expect(f.db.isTransaction).toBe(false)
+          if (boundary === 'beforeFinish') throw Error('power')
+          finish(sealed)
+          if (boundary === 'afterFinish') throw Error('power')
+        }
+        const reconcile = () => f.open().status({ ...f.ctx, action: 'reconcile' }, 'op1')
+        expect(await reconcile()).toMatchObject({ code: 'unavailable' })
+        Object.assign(f.host, { prepare, finish })
+        const state = point === 'beforeCommit' ? 'aborted' : 'committed'
+        expect(ok(await reconcile()).state).toBe(state)
+        expect(f.host.checkpoint().pending).toBeUndefined()
+        const events = f.db.prepare('SELECT payload FROM distribution_security_audit').all()
+        expect(events.flatMap(row => JSON.parse(String(row.payload)).recovery ?? []))
+          .toEqual([{ opId: 'op1', result: state, basis: point === 'beforeCommit' ? 'sealed_tail_no_marker' : 'prepared_tail' }])
+      })
+
     it(`retains the ${point} recovery proof across an audit outage`, async () => {
       const f = fixture()
       const s = f.open()
@@ -179,15 +248,31 @@ describe('distribution catalog', () => {
     })
   }
 
-  it.each(['UPDATE distribution_ops SET receipt=NULL', "UPDATE distribution_markers SET digest='invalid'"])(
+  it.each(['UPDATE distribution_ops SET receipt=NULL', "UPDATE distribution_markers SET digest='invalid'",
+    "UPDATE distribution_ops SET receipt=json_set(receipt,'$.bound',json('[]'))",
+    "UPDATE distribution_markers SET snapshot='invalid'", "UPDATE distribution_ops SET receipt='broken'"])(
     'blocks replays with a different key when evidence conflicts (%s)', async corruption => {
     const f = fixture()
     await f.apply()
     f.db.exec(corruption)
     const s = f.open()
-    expect(ok(await s.status({ ...f.ctx, action: 'reconcile' }, 'op1')).state).toBe('unknown')
-    expect(await s.beginIntent(f.ctx, { ...f.intent, requestKey: 'new', opId: 'new', expectedEpoch: 1 }))
+    expect(await s.beginIntent(f.ctx, { ...f.intent, binding: 'other', requestKey: 'new', opId: 'new', expectedEpoch: 1 }))
       .toMatchObject({ code: 'busy' })
+    expect(f.db.prepare('SELECT state FROM distribution_ops').all()).toEqual([{ state: 'unknown' }])
+    expect(f.db.prepare('SELECT opId FROM distribution_uncertain').all()).toEqual([{ opId: 'op1' }])
+    expect(ok(await s.status({ ...f.ctx, action: 'reconcile' }, 'op1')).state).toBe('unknown')
+  })
+
+  it('rejects a rewritten receipt even with a matching recomputed marker', async () => {
+    const f = fixture()
+    const receipt = { ...await f.apply(), bound: [] }
+    const marker = f.db.prepare('SELECT snapshot,nonce FROM distribution_markers').get()!
+    const digest = createHash('sha256').update(JSON.stringify([f.intent, receipt, marker.snapshot, marker.nonce])).digest('hex')
+    f.db.prepare('UPDATE distribution_ops SET receipt=?').run(JSON.stringify(receipt))
+    f.db.prepare('UPDATE distribution_markers SET digest=?').run(digest)
+    expect(await f.open().beginIntent(f.ctx, { ...f.intent, requestKey: 'new', binding: 'other',
+      opId: 'new', expectedEpoch: 1 })).toMatchObject({ code: 'busy' })
+    expect(f.db.prepare('SELECT state FROM distribution_ops').all()).toEqual([{ state: 'unknown' }])
   })
 
   it('cannot replay an abandoned intent after restart without commit evidence', async () => {

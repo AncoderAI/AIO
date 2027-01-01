@@ -301,6 +301,7 @@ it('checks signed rollout revisions across delegations and binds the lease to th
   const latest: Policy = JSON.parse(Buffer.from(f.input.head.raw).toString())
   const r = latest.rollouts[0]
   assertSignedRollout(stamp, r)
+  expect(() => assertSignedRollout({ ...stamp }, r)).toThrow('denied')
   expect(() => assertSignedRollout(stamp, { ...r, revision: 1 })).toThrow('stale')
   expect(() => assertSignedRollout(stamp, { ...r, approval: 'other' })).toThrow('integrity')
   expect((await custom('unchanged', [2, 2]).stamp()).sequence).toBe(2)

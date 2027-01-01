@@ -2,9 +2,10 @@ import { FileText, Layers, Package, ShieldCheck } from 'lucide-react'
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
 import {
-  isValidDistributionResult, type DistributionList, type DistributionOp, type DistributionPlan,
-  type DistributionReceipt, type DistributionRequest, type DistributionResults,
-  type PluginProjectInvalidation, type PrimeWorkApi, type ProjectGrantResults, type StaticPackageResults,
+  isValidDistributionResult, normalizeDistributionCapabilities, type DistributionList, type DistributionMode,
+  type DistributionOp, type DistributionPlan, type DistributionReceipt, type DistributionRequest,
+  type DistributionResults, type PluginProjectInvalidation, type PrimeWorkApi, type ProjectGrantResults,
+  type StaticPackageResults,
 } from '@/types/api'
 import type { ArtifactExportFormat } from '../../research/tauri-spike/contracts/plugins/platform-workflows'
 import {
@@ -451,6 +452,7 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   const [unbind, setUnbind] = useState('')
   const [uninstall, setUninstall] = useState('')
   const [plan, setPlan] = useState<DistributionPlan>()
+  const [planMode, setPlanMode] = useState<DistributionMode>()
   const [confirmed, setConfirmed] = useState('')
   const [page, setPage] = useState<DistributionList>()
   const [output, setOutput] = useState<DistributionOutput>()
@@ -458,14 +460,23 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   const [status, setStatus] = useState<DistributionOp>()
   const [receipt, setReceipt] = useState<DistributionReceipt>()
   const discover = grant.operations.includes('discover')
+  const capabilities = normalizeDistributionCapabilities(api.capabilities)
+  const repairMode = capabilities.repair && capabilities.mode === 'repair'
+  const canPreviewUnbind = capabilities.mode === 'apply'
+  const commitAction: 'apply' | 'promote' | 'rollback' =
+    planMode === 'promote' || planMode === 'rollback' ? planMode : 'apply'
+  const clearPlan = useCallback(() => {
+    setPlan(undefined)
+    setPlanMode(undefined)
+    setConfirmed('')
+  }, [])
   const reset = useCallback(() => {
     discardPending()
-    setPlan(undefined)
-    setConfirmed('')
+    clearPlan()
     setPage(undefined)
     setOutput(undefined)
     setReceipt(undefined)
-  }, [discardPending])
+  }, [clearPlan, discardPending])
   useLayoutEffect(() => {
     changed.current = kind => {
       reset()
@@ -491,9 +502,8 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   }
 
   function preview() {
-    if (!live() || request.busy) return
-    setPlan(undefined)
-    setConfirmed('')
+    if (!live() || request.busy || repairMode) return
+    clearPlan()
     const id = sourceId.trim()
     const digest = releaseDigest.trim()
     if (!distributionId.test(id) || !distributionDigest.test(digest)) return request.setError('invalid')
@@ -509,35 +519,47 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
       }
     }
     send({ ...scope, action: 'preview', sourceId: id, releaseDigest: digest,
-      ...(choices ? { select: choices } : {}) }, 'preview', value => setPlan(value))
+      ...(choices ? { select: choices } : {}) }, 'preview', value => {
+      setPlan(value)
+      setPlanMode(capabilities.mode)
+    })
   }
 
   function previewUnbind() {
-    if (!live() || request.busy) return
-    setPlan(undefined)
-    setConfirmed('')
+    if (!live() || request.busy || !canPreviewUnbind) return
+    clearPlan()
     const id = sourceId.trim()
     const keys = uninstall.trim().split(/[\s,]+/).filter(Boolean)
     if (!distributionId.test(id) || !keys.length || keys.length > 256
       || !keys.every(key => distributionDigest.test(key))
       || new Set(keys).size !== keys.length) return request.setError('invalid')
-    send({ ...scope, action: 'preview', sourceId: id, unbind: keys }, 'preview', value => setPlan(value))
+    send({ ...scope, action: 'preview', sourceId: id, unbind: keys }, 'preview', value => {
+      setPlan(value)
+      setPlanMode('apply')
+    })
   }
 
   function repair() {
-    if (!live() || request.busy) return
-    setPlan(undefined)
-    setConfirmed('')
+    if (!live() || request.busy || !repairMode) return
+    clearPlan()
     const id = sourceId.trim()
     const keys = unbind.trim().split(/[\s,]+/).filter(Boolean)
     if (!distributionId.test(id) || !keys.length || keys.length > 256
       || !keys.every(key => distributionDigest.test(key))
       || new Set(keys).size !== keys.length) return request.setError('invalid')
-    send({ ...scope, action: 'repair', sourceId: id, unbind: keys }, 'repair', value => setPlan(value))
+    send({ ...scope, action: 'repair', sourceId: id, unbind: keys }, 'repair', value => {
+      setPlan(value)
+      setPlanMode('repair')
+    })
+  }
+
+  function planAllowsConfirm() {
+    if (!plan || !planMode) return false
+    return planMode === 'repair' ? repairMode : planMode === capabilities.mode
   }
 
   function confirm() {
-    if (!plan || !live() || request.busy) return
+    if (!plan || !live() || request.busy || !planAllowsConfirm()) return
     const planId = plan.planId
     setConfirmed('')
     send({ ...scope, action: 'confirm', planId }, 'confirm', value => {
@@ -548,7 +570,8 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   }
 
   function commit(action: 'apply' | 'promote' | 'rollback') {
-    if (!plan || confirmed !== plan.planId || !live() || request.busy) return
+    if (!plan || !planMode || confirmed !== plan.planId || !live() || request.busy) return
+    if (action !== commitAction || !planAllowsConfirm()) return
     const id = crypto.randomUUID()
     setOpId(id)
     setStatus(undefined)
@@ -591,35 +614,41 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
     <fieldset disabled={!!request.busy}>
       {grant.operations.includes('manage') && <>
         <label>{zh ? '分发来源 ID' : 'Distribution source'}
-          <input type="text" value={sourceId} onChange={event => { setSourceId(event.target.value); setPlan(undefined); setConfirmed('') }}/>
+          <input type="text" value={sourceId} onChange={event => { setSourceId(event.target.value); clearPlan() }}/>
         </label>
-        <label>{zh ? '发布摘要（64 位十六进制）' : 'Release digest (64 hex)'}
-          <input type="text" value={releaseDigest} onChange={event => { setReleaseDigest(event.target.value); setPlan(undefined); setConfirmed('') }}/>
-        </label>
-        <label>{zh ? '依赖选择（可选 JSON 映射）' : 'Selections (optional JSON map)'}
-          <input type="text" value={select} onChange={event => { setSelect(event.target.value); setPlan(undefined); setConfirmed('') }}/>
-        </label>
-        <label>{zh ? '解绑摘要（可选，逗号分隔）' : 'Unbind digests (optional, comma separated)'}
-          <input type="text" value={uninstall} onChange={event => { setUninstall(event.target.value); setPlan(undefined); setConfirmed('') }}/>
-        </label>
-        <label>{zh ? '修复解绑摘要（可选，逗号分隔）' : 'Repair unbind digests (optional, comma separated)'}
-          <input type="text" value={unbind} onChange={event => { setUnbind(event.target.value); setPlan(undefined); setConfirmed('') }}/>
-        </label>
-        <div className="plugin-project__actions">
-          <button type="button" className="button" onClick={preview}>{zh ? '预览分发' : 'Preview distribution'}</button>
-          <button type="button" className="button" onClick={previewUnbind}>{zh ? '预览解绑' : 'Preview unbind'}</button>
-          <button type="button" className="button" onClick={repair}>{zh ? '修复隔离' : 'Repair distribution'}</button>
-        </div>
+        {repairMode ? <>
+          <label>{zh ? '修复解绑摘要（可选，逗号分隔）' : 'Repair unbind digests (optional, comma separated)'}
+            <input type="text" value={unbind} onChange={event => { setUnbind(event.target.value); clearPlan() }}/>
+          </label>
+          <div className="plugin-project__actions">
+            <button type="button" className="button" onClick={repair}>{zh ? '修复隔离' : 'Repair distribution'}</button>
+          </div>
+        </> : <>
+          <label>{zh ? '发布摘要（64 位十六进制）' : 'Release digest (64 hex)'}
+            <input type="text" value={releaseDigest} onChange={event => { setReleaseDigest(event.target.value); clearPlan() }}/>
+          </label>
+          <label>{zh ? '依赖选择（可选 JSON 映射）' : 'Selections (optional JSON map)'}
+            <input type="text" value={select} onChange={event => { setSelect(event.target.value); clearPlan() }}/>
+          </label>
+          {canPreviewUnbind && <label>{zh ? '解绑摘要（可选，逗号分隔）' : 'Unbind digests (optional, comma separated)'}
+            <input type="text" value={uninstall} onChange={event => { setUninstall(event.target.value); clearPlan() }}/>
+          </label>}
+          <div className="plugin-project__actions">
+            <button type="button" className="button" onClick={preview}>{zh ? '预览分发' : 'Preview distribution'}</button>
+            {canPreviewUnbind && <button type="button" className="button" onClick={previewUnbind}>{zh ? '预览解绑' : 'Preview unbind'}</button>}
+          </div>
+        </>}
         {plan && <>
           <p>{zh ? '影响差异' : 'Impact'} · {zh ? '绑定' : 'bound'} {plan.diff.bound.length} · {zh ? '移除' : 'removed'} {plan.diff.removed.length} · {zh ? '保留' : 'retained'} {plan.diff.retained.length}</p>
           <Snapshot value={plan}/>
           <div className="plugin-project__actions">
             <button type="button" className="button" onClick={confirm}>{zh ? '确认计划' : 'Confirm plan'}</button>
-            {confirmed === plan.planId && <>
-              <button type="button" className="button" onClick={() => commit('apply')}>{zh ? '应用分发' : 'Apply distribution'}</button>
-              <button type="button" className="button" onClick={() => commit('promote')}>{zh ? '晋级' : 'Promote'}</button>
-              <button type="button" className="button" onClick={() => commit('rollback')}>{zh ? '回退' : 'Rollback'}</button>
-            </>}
+            {confirmed === plan.planId && planMode &&
+              <button type="button" className="button" onClick={() => commit(commitAction)}>
+                {commitAction === 'promote' ? zh ? '晋级' : 'Promote'
+                  : commitAction === 'rollback' ? zh ? '回退' : 'Rollback'
+                    : zh ? '应用分发' : 'Apply distribution'}
+              </button>}
           </div>
         </>}
         {opId && <>

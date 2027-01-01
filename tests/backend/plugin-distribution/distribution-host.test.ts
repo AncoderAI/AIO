@@ -141,6 +141,38 @@ describe('distribution v1 host', () => {
     expect(write).not.toHaveBeenCalled()
   })
 
+  it.each(['removed', 'retained'] as const)('requires historical evidence for %s even without bound keys', async field => {
+    const { services, intent, proof, stamp, call } = fixture()
+    stamp.epoch = 3
+    const receipt = { opId: intent.opId, epoch: 2, auditId: 'audit', bound: [], removed: [], retained: [],
+      [field]: [proof.sha256] }
+    const op: Op = { state: 'committed', intent, receipt }
+    services.store.status = async () => ok(op)
+    const query = () => call({ action: 'status', opId: intent.opId })
+    services.historicalProof = () => undefined
+    expect(await query()).toMatchObject(denied)
+    services.historicalProof = () => proof
+    expect(await query()).toMatchObject(ok(op))
+  })
+
+  it('limits a repair receipt to authorized removal keys and suppresses retained keys', async () => {
+    const { services, intent, proof, stamp, call } = fixture('repair')
+    stamp.epoch = 2
+    const retired = { ...proof, sha256: 'd'.repeat(64) }
+    const receipt = { opId: intent.opId, epoch: 2, auditId: 'audit', bound: [], removed: [retired.sha256],
+      retained: [proof.sha256] }
+    services.store.status = async () => ok({ state: 'committed' as const, intent, receipt })
+    services.historicalProof = (_, __, digest) => digest === retired.sha256 ? retired : proof
+    services.policy.checkRevocation = async (_, p) => ok(p === retired
+      ? { state: 'deny' as const, nextBoundary: Infinity, rules: [{ ruleId: 'stop', scope: { sha256: p.sha256 },
+        reasonCode: 'revoked', effectiveAt: 1 }] }
+      : { state: 'allow' as const, nextBoundary: Infinity, rules: [] })
+    const query = () => call({ action: 'status', opId: intent.opId })
+    expect(await query()).toMatchObject(denied)
+    services.repairKeys = () => [retired.sha256]
+    expect(await query()).toMatchObject(ok({ state: 'committed', intent, receipt: { ...receipt, retained: [] } }))
+  })
+
   it.each(['status', 'reconcile'])('checks historical evidence after upgrade and uninstall on %s', async action => {
     const { services, intent, proof, stamp, call } = fixture()
     const previous = { ...proof, sha256: 'c'.repeat(64), version: '0.9.0' }

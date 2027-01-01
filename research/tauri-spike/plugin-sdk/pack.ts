@@ -1,5 +1,8 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  type BigIntStats, closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readdirSync,
+  readSync, realpathSync,
+} from 'node:fs'
+import { basename, dirname, join, parse, relative, resolve, sep } from 'node:path'
 import { parseRelease, parseReleaseSignature } from '../contracts/plugins/distribution'
 import { buildSha256Sums, isSafeFileName, writeDeterministicFiles } from './checksums'
 import { createSdkDescriptor, sdkFilename, sdkPrefix } from './descriptor'
@@ -62,65 +65,131 @@ function jsonBytes(value: unknown): SdkResult<Buffer> {
   }
 }
 
-function readManifest(inputDirectory: string, manifestFile: string): SdkResult<Uint8Array> {
-  let directory
+class UnsafePath extends Error {}
+
+function checkWindowsEntry(parent: string, name: string, directory: boolean) {
+  // Node 24 libuv win/fs.c maps FILE_ATTRIBUTE_REPARSE_POINT to UV__DT_LINK
+  // during directory enumeration, even for tags that lstat treats as ordinary.
+  const dir = opendirSync(parent)
+  const folded = name.toUpperCase()
+  let found = false
   try {
-    directory = lstatSync(inputDirectory)
-  } catch {
-    return fail('unavailable', 'Input directory is not accessible')
-  }
-  if (!directory.isDirectory() || directory.isSymbolicLink()) return fail('invalid', 'Input must be a regular directory')
-  let entries: string[]
-  try {
-    entries = readdirSync(inputDirectory).sort()
-  } catch {
-    return fail('unavailable', 'Cannot list input directory')
-  }
-  if (entries.length !== 1 || entries[0] !== manifestFile) {
-    return fail('invalid', 'Input directory must contain only the manifest file')
-  }
-  const path = join(inputDirectory, manifestFile)
-  let link
-  try {
-    link = lstatSync(path)
-  } catch {
-    return fail('unavailable', 'Cannot read manifest')
-  }
-  if (!link.isFile() || link.isSymbolicLink()) return fail('invalid', 'Manifest must be a regular file')
-  let fd: number | undefined
-  try {
-    const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0
-    fd = openSync(path, constants.O_RDONLY | noFollow)
-    const info = fstatSync(fd)
-    if (!info.isFile() || info.isSymbolicLink() || info.dev !== link.dev || info.ino !== link.ino) {
-      return fail('invalid', 'Manifest must be a regular file')
+    for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+      if (entry.name.toUpperCase() !== folded) continue
+      if (found || entry.isSymbolicLink() || !(directory ? entry.isDirectory() : entry.isFile())) {
+        throw new UnsafePath()
+      }
+      found = true
     }
-    if (info.size > MAX_JSON_BYTES) return fail('too_large', 'Manifest is too large')
-    const bytes = Buffer.allocUnsafe(info.size)
-    let offset = 0
-    while (offset < bytes.byteLength) {
-      const count = readSync(fd, bytes, offset, bytes.byteLength - offset, null)
-      if (count <= 0) return fail('unavailable', 'Cannot read manifest')
-      offset += count
-    }
-    const extra = Buffer.allocUnsafe(1)
-    if (readSync(fd, extra, 0, 1, null) > 0) return fail('too_large', 'Manifest is too large')
-    return ok(bytes)
-  } catch (error) {
-    if (typeof error === 'object' && error !== null && 'code' in error &&
-      (error.code === 'ELOOP' || error.code === 'EMLINK')) {
-      return fail('invalid', 'Manifest must be a regular file')
-    }
-    return fail('unavailable', 'Cannot read manifest')
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {
-        // Ignore close failures after read completes.
+    dir.closeSync()
+  }
+  if (!found) throw new UnsafePath()
+}
+
+function sameIdentity(before: BigIntStats, after: BigIntStats) {
+  return before.dev === after.dev && before.ino === after.ino && before.birthtimeNs === after.birthtimeNs
+}
+
+function checkComponent(path: string, directory: boolean) {
+  const info = lstatSync(path, { bigint: true })
+  if (info.isSymbolicLink() || !(directory ? info.isDirectory() : info.isFile())) throw new UnsafePath()
+  if (process.platform === 'win32') {
+    if (!info.ino) throw new UnsafePath()
+    if (dirname(path) !== path) checkWindowsEntry(dirname(path), basename(path), directory)
+    if (relative(path, realpathSync.native(path)) !== '') throw new UnsafePath()
+  }
+  return info
+}
+
+function ioFailure(error: unknown, path: string): SdkResult<never> {
+  if (error instanceof UnsafePath || (error instanceof Error && 'code' in error &&
+    (error.code === 'ELOOP' || error.code === 'EMLINK' || error.code === 'ENOTDIR'))) {
+    return fail('invalid', `Not a regular file: ${path}`)
+  }
+  return fail('unavailable', `Cannot read ${path}`)
+}
+
+type Reader = (name: string, max: number) => SdkResult<Buffer>
+
+// Internal default export stays outside index.ts's named SDK exports. Pin one
+// directory chain across the manifest listing or the entire SDK file group.
+export default function inputReader(directory: string, onlyFile?: string): SdkResult<Reader> {
+  const root = resolve(directory)
+  const volume = parse(root).root
+  const ancestors = new Map<string, BigIntStats>()
+  try {
+    if (!directory || (process.platform === 'win32' && !/^[a-z]:\\$/i.test(volume))) throw new UnsafePath()
+    let current = volume
+    ancestors.set(current, checkComponent(current, true))
+    for (const part of root.slice(volume.length).split(sep).filter(Boolean)) {
+      current = join(current, part)
+      ancestors.set(current, checkComponent(current, true))
+    }
+    if (onlyFile !== undefined) {
+      const entries = readdirSync(root)
+      if (entries.length !== 1 || entries[0] !== onlyFile) {
+        return fail('invalid', 'Input directory must contain only the manifest file')
       }
     }
+  } catch (error) {
+    return ioFailure(error, directory)
   }
+
+  const checkRoot = () => {
+    for (const [path, before] of ancestors) {
+      if (!sameIdentity(before, checkComponent(path, true))) throw new UnsafePath()
+    }
+  }
+  const read: Reader = (name, max) => {
+    const path = join(root, name)
+    try {
+      if (!name || basename(name) !== name || dirname(path) !== root || name === '.' || name === '..' ||
+        (process.platform === 'win32' && name.includes(':'))) throw new UnsafePath()
+      checkRoot()
+      const before = checkComponent(path, false)
+      let flags = constants.O_RDONLY
+      if (process.platform !== 'win32') {
+        if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK) throw new UnsafePath()
+        flags |= constants.O_NOFOLLOW | constants.O_NONBLOCK
+      }
+      const fd = openSync(path, flags)
+      try {
+        const checkHandle = (): SdkResult<number> => {
+          const info = fstatSync(fd, { bigint: true })
+          if (!info.isFile() || !sameIdentity(before, info)) throw new UnsafePath()
+          if (info.size > BigInt(max)) return fail('too_large', `File is too large: ${path}`)
+          checkRoot()
+          const after = checkComponent(path, false)
+          if (!sameIdentity(info, after) || before.size !== info.size || after.size !== info.size ||
+            before.ctimeNs !== info.ctimeNs || after.ctimeNs !== info.ctimeNs) throw new UnsafePath()
+          return ok(Number(info.size))
+        }
+        const size = checkHandle()
+        if (!size.ok) return size
+        const bytes = Buffer.allocUnsafe(size.value)
+        let offset = 0
+        while (offset < bytes.length) {
+          const count = readSync(fd, bytes, offset, bytes.length - offset, null)
+          if (!count) return fail('unavailable', `Cannot read ${path}`)
+          offset += count
+        }
+        if (readSync(fd, Buffer.allocUnsafe(1), 0, 1, null)) return fail('too_large', `File is too large: ${path}`)
+        const final = checkHandle()
+        return final.ok ? ok(bytes) : final
+      } finally {
+        closeSync(fd)
+      }
+    } catch (error) {
+      return ioFailure(error, path)
+    }
+  }
+  return ok(read)
+}
+
+function readManifest(inputDirectory: string, manifestFile: string): SdkResult<Uint8Array> {
+  const reader = inputReader(inputDirectory, manifestFile)
+  return reader.ok ? reader.value(manifestFile, MAX_JSON_BYTES) : reader
 }
 
 // Offline pack: input directory with one manifest.json -> .manifest/.release/.sig + SHA256SUMS.

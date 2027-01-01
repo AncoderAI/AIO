@@ -1,13 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import {
+  constants, Dir, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync,
+  rmSync, symlinkSync, truncateSync, writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import {
   MAX_JSON_BYTES, MAX_JSON_CHARS, MAX_KEY_FILE_BYTES, packRelease, parseTestSigningKey,
   readSdkFiles, runCli,
   type PackReleaseOptions, type SdkResult, type TestSigningKey,
 } from '../../../research/tauri-spike/plugin-sdk/index'
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, openSync: vi.fn(fs.openSync), readSync: vi.fn(fs.readSync) }
+})
 
 const sdkDir = fileURLToPath(new URL('../../../research/tauri-spike/plugin-sdk/', import.meta.url))
 const NOW = 1800000000000
@@ -38,19 +46,15 @@ function failed<T>(result: SdkResult<T>) {
   return result
 }
 
-function isUnsupportedLink(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error &&
-    (error.code === 'EPERM' || error.code === 'EACCES' || error.code === 'ENOSYS' || error.code === 'EINVAL')
-}
-
-function trySymlink(target: string, path: string, type: 'file' | 'dir' | 'junction'): boolean {
+function finalLink(target: string, path: string) {
   try {
-    symlinkSync(target, path, type)
-    return true
+    symlinkSync(target, path, 'file')
   } catch (error) {
-    if (isUnsupportedLink(error)) return false
-    throw error
+    if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error
+    // Unprivileged Windows hosts still exercise a real final reparse point.
+    symlinkSync(tempDir(), path, 'junction')
   }
+  expect(lstatSync(path).isSymbolicLink()).toBe(true)
 }
 
 const releaseKey: TestSigningKey = value(parseTestSigningKey(
@@ -90,7 +94,9 @@ describe('plugin SDK bounded file IO', () => {
     const manifestPath = join(input, 'manifest.json')
     writeFileSync(manifestPath, MANIFEST)
     truncateSync(manifestPath, MAX_JSON_BYTES + 1)
+    vi.mocked(readSync).mockClear()
     const packed = failed(packRelease(packOptions(input, output)))
+    expect(readSync).not.toHaveBeenCalled()
     expect(packed.code).toBe('too_large')
     expect(existsSync(output)).toBe(false)
 
@@ -100,7 +106,9 @@ describe('plugin SDK bounded file IO', () => {
     const descriptorPath = join(sdk, `${PREFIX}.sdk.json`)
     writeFileSync(descriptorPath, '{}')
     truncateSync(descriptorPath, MAX_JSON_BYTES + 1)
+    vi.mocked(readSync).mockClear()
     const files = failed(readSdkFiles(sdk, PREFIX))
+    expect(readSync).toHaveBeenCalledTimes(2) // ZIP and EOF only
     expect(files.code).toBe('too_large')
 
     const keyPath = join(root, 'key.txt')
@@ -109,9 +117,11 @@ describe('plugin SDK bounded file IO', () => {
     writeFileSync(policyPath, '{}')
     truncateSync(policyPath, MAX_JSON_BYTES + 1)
     const logs: string[] = []
+    vi.mocked(readSync).mockClear()
     const code = runCli([
       'validate', 'policy', policyPath, policyPath, '--key', keyPath, '--now', String(NOW),
     ], { stdout: text => logs.push(text), stderr: text => logs.push(text) })
+    expect(readSync).toHaveBeenCalledTimes(2) // Key and EOF only
     expect(code).toBe(1)
     const reply = cliJson(logs)
     expect(reply.code).toBe('invalid')
@@ -129,18 +139,16 @@ describe('plugin SDK bounded file IO', () => {
     writeFileSync(target, MANIFEST)
     const linkInput = join(root, 'link-input')
     mkdirSync(linkInput)
-    if (trySymlink(target, join(linkInput, 'manifest.json'), 'file')) {
-      expect(failed(packRelease(packOptions(linkInput, join(root, 'output-link')))).code).toBe('invalid')
-    }
+    finalLink(target, join(linkInput, 'manifest.json'))
+    expect(failed(packRelease(packOptions(linkInput, join(root, 'output-link')))).code).toBe('invalid')
 
     const realInput = join(root, 'real-input')
     mkdirSync(realInput)
     writeFileSync(join(realInput, 'manifest.json'), MANIFEST)
     const directoryLink = join(root, 'input-link')
     const linkType = process.platform === 'win32' ? 'junction' : 'dir'
-    if (trySymlink(realInput, directoryLink, linkType)) {
-      expect(failed(packRelease(packOptions(directoryLink, join(root, 'output-dir-link')))).code).toBe('invalid')
-    }
+    symlinkSync(realInput, directoryLink, linkType)
+    expect(failed(packRelease(packOptions(directoryLink, join(root, 'output-dir-link')))).code).toBe('invalid')
 
     const sdk = join(root, 'sdk')
     mkdirSync(sdk)
@@ -149,14 +157,12 @@ describe('plugin SDK bounded file IO', () => {
 
     const fileSdk = join(root, 'file-sdk')
     mkdirSync(fileSdk)
-    if (trySymlink(target, join(fileSdk, `${PREFIX}.zip`), 'file')) {
-      expect(failed(readSdkFiles(fileSdk, PREFIX)).code).toBe('invalid')
-    }
+    finalLink(target, join(fileSdk, `${PREFIX}.zip`))
+    expect(failed(readSdkFiles(fileSdk, PREFIX)).code).toBe('invalid')
 
     const sdkLink = join(root, 'sdk-link')
-    if (trySymlink(sdk, sdkLink, linkType)) {
-      expect(failed(readSdkFiles(sdkLink, PREFIX)).code).toBe('invalid')
-    }
+    symlinkSync(sdk, sdkLink, linkType)
+    expect(failed(readSdkFiles(sdkLink, PREFIX)).code).toBe('invalid')
 
     const keyPath = join(root, 'key.txt')
     writeFileSync(keyPath, 'x')
@@ -168,6 +174,108 @@ describe('plugin SDK bounded file IO', () => {
     const reply = cliJson(logs)
     expect(reply.code).toBe('invalid')
     expect(String(reply.message)).toContain('Not a regular file')
+  })
+
+  it('rejects an ancestor junction at all three entry points before reading', () => {
+    const root = tempDir()
+    const real = join(root, 'real')
+    const alias = join(root, 'alias')
+    mkdirSync(join(real, 'nested'), { recursive: true })
+    writeFileSync(join(real, 'nested', 'manifest.json'), MANIFEST)
+    symlinkSync(real, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    expect(lstatSync(alias).isSymbolicLink()).toBe(true)
+    const nested = join(alias, 'nested')
+    vi.mocked(readSync).mockClear()
+    expect(failed(packRelease(packOptions(nested, join(root, 'out')))).code).toBe('invalid')
+    expect(failed(readSdkFiles(nested, PREFIX)).code).toBe('invalid')
+    expect(failed(readSdkFiles(join(real, 'nested', 'manifest.json', 'child'), PREFIX)).code).toBe('invalid')
+    const logs: string[] = []
+    expect(runCli(['verify', 'sums', join(nested, 'manifest.json')], {
+      stderr: text => logs.push(text),
+    })).toBe(1)
+    expect(cliJson(logs).message).toContain('Not a regular file')
+    expect(readSync).not.toHaveBeenCalled()
+  })
+
+  it('honors the Windows directory reparse flag independently of lstat', () => {
+    if (process.platform !== 'win32') {
+      expect(constants.O_NOFOLLOW).toBeGreaterThan(0)
+      return
+    }
+    const root = tempDir()
+    const name = `${PREFIX}.zip`
+    writeFileSync(join(root, name), 'zip')
+    expect(lstatSync(join(root, name)).isFile()).toBe(true)
+    const next = Dir.prototype.readSync
+    const enumeration = vi.spyOn(Dir.prototype, 'readSync').mockImplementation(function (this: Dir) {
+      const entry = next.call(this)
+      if (entry?.name === name) entry.isSymbolicLink = () => true
+      return entry
+    })
+    try {
+      vi.mocked(openSync).mockClear()
+      expect(failed(readSdkFiles(root, PREFIX)).code).toBe('invalid')
+      expect(openSync).not.toHaveBeenCalled()
+    } finally {
+      enumeration.mockRestore()
+    }
+  })
+
+  it('rejects non-regular devices without opening them', () => {
+    const logs: string[] = []
+    vi.mocked(openSync).mockClear()
+    const device = process.platform === 'win32' ? join(tempDir(), 'NUL') : '/dev/null'
+    expect(runCli(['verify', 'sums', device], { stderr: text => logs.push(text) })).toBe(1)
+    expect(cliJson(logs).code).toBe('invalid')
+    expect(openSync).not.toHaveBeenCalled()
+  })
+
+  it('rejects a same-size replacement before reading the opened file', async () => {
+    const original = await vi.importActual<typeof import('node:fs')>('node:fs')
+    const root = tempDir()
+    const path = join(root, `${PREFIX}.zip`)
+    writeFileSync(path, 'abc')
+    vi.mocked(readSync).mockClear()
+    vi.mocked(openSync).mockImplementationOnce((file, flags) => {
+      renameSync(path, join(root, 'old'))
+      writeFileSync(path, 'def')
+      return original.openSync(file, flags)
+    })
+    expect(failed(readSdkFiles(root, PREFIX)).code).toBe('invalid')
+    expect(readSync).not.toHaveBeenCalled()
+  })
+
+  it('rejects an ancestor replaced with a junction to the same file at open', async () => {
+    const original = await vi.importActual<typeof import('node:fs')>('node:fs')
+    const root = tempDir()
+    const input = join(root, 'input')
+    const moved = join(root, 'moved')
+    mkdirSync(input)
+    writeFileSync(join(input, 'manifest.json'), MANIFEST)
+    vi.mocked(openSync).mockImplementationOnce((file, flags) => {
+      renameSync(input, moved)
+      symlinkSync(moved, input, process.platform === 'win32' ? 'junction' : 'dir')
+      return original.openSync(file, flags)
+    })
+    vi.mocked(readSync).mockClear()
+    expect(failed(packRelease(packOptions(input, join(root, 'out')))).code).toBe('invalid')
+    expect(lstatSync(input).isSymbolicLink()).toBe(true)
+    expect(readSync).not.toHaveBeenCalled()
+  })
+
+  it('discards data if the path changes during a read', async () => {
+    const original = await vi.importActual<typeof import('node:fs')>('node:fs')
+    const root = tempDir()
+    const path = join(root, `${PREFIX}.zip`)
+    writeFileSync(path, 'abc')
+    vi.mocked(readSync).mockImplementationOnce((...args: Parameters<typeof readSync>) => {
+      const count = original.readSync(...args)
+      renameSync(path, join(root, 'old'))
+      writeFileSync(path, 'def')
+      return count
+    })
+    expect(failed(readSdkFiles(root, PREFIX)).code).toBe('invalid')
+    expect(existsSync(join(root, 'old'))).toBe(true)
   })
 
   it('walks the same handle for type, size and bounded reads and accepts exact legal boundaries', () => {

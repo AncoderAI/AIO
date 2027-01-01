@@ -2,7 +2,8 @@ import { runHeadlessTask } from '../../src/lib/headless-task'
 import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import {
-  isValidDistributionResult, type BotRecoveryResult, type HeadlessJob, type HeadlessStartOptions, type PrimeWorkApi,
+  isValidDistributionResult, normalizeDistributionCapabilities, type BotRecoveryResult, type DistributionCapabilities,
+  type HeadlessJob, type HeadlessStartOptions, type PrimeWorkApi,
   type TerminalCreatedEvent, type TerminalDataEvent, type TerminalExitEvent,
 } from '../../src/types/api'
 import { parseDistributionRequest, type DistributionRequest } from './contracts/plugins/distribution'
@@ -102,6 +103,7 @@ const projectMethods = new Map([
   ['distributionV1', distributionChannel],
 ])
 const available = new Set<string>()
+let distributionCapabilities: DistributionCapabilities = { repair: false, mode: 'apply' }
 
 // The general proxy synthesizes functions for unknown names. Only expose
 // project methods after both the native bridge and sidecar advertise v1.
@@ -117,6 +119,10 @@ async function negotiateProjectMethods() {
     for (const name of projectMethods.keys()) {
       if (caps[name] === true) available.add(name)
     }
+    distributionCapabilities = normalizeDistributionCapabilities({
+      ...(caps.distributionMode !== undefined ? { mode: caps.distributionMode } : {}),
+      ...(caps.distributionRepair === true ? { repair: true } : {}),
+    })
   } catch {
     // Legacy or disconnected hosts have no project capabilities.
   } finally {
@@ -346,7 +352,14 @@ function domainApi(domain: DesktopDomain): object {
       if (typeof property !== 'string') return undefined
       if (domain === 'plugins') {
         const channel = projectMethods.get(property)
-        if (channel) return available.has(property) ? (...args: unknown[]) => projectCall(channel, args) : undefined
+        if (channel) {
+          if (!available.has(property)) return undefined
+          const method = (...args: unknown[]) => projectCall(channel, args)
+          if (property === 'distributionV1') {
+            return Object.assign(method, { capabilities: Object.freeze({ ...distributionCapabilities }) })
+          }
+          return method
+        }
       }
       if (domain === 'headless' && property === 'decideProjectApproval') {
         return (...args: unknown[]) => request('headless:decide-project-approval', args).catch(error => {

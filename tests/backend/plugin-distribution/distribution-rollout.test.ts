@@ -2,16 +2,17 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  type AuthProof, type Confirmation, type Ctx, type DistributionPolicy, type Intent,
-  negotiate, type Plan, type Proof, type Result, type Stamp,
+  type AuthProof, type Confirmation, type Ctx, type Intent,
+  type Plan, type Result,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import {
   createDistributionRollout, type RolloutHost,
 } from '../../../research/tauri-spike/platform/plugins/distribution-rollout'
 import { type DistributionHost, openDistributionStore } from '../../../research/tauri-spike/platform/plugins/distribution-store'
 
+import { cleanupTemps, packManifest, packedFiles, proofFromPacked, signedRolloutPolicy, stampFor } from './distribution-compat-harness'
+
 const vectors = JSON.parse(readFileSync(new URL('./vectors/v1.json', import.meta.url), 'utf8'))
-const release = JSON.parse(vectors.release.raw)
 const now = vectors.initial.lastSync
 const expiresAt = now + 60000
 const alice = { projectInstance: 'one', subjectId: 'alice' }
@@ -19,6 +20,7 @@ const bob = { projectInstance: 'two', subjectId: 'bob' }
 const databases: DatabaseSync[] = []
 afterEach(() => {
   vi.useRealTimers()
+  cleanupTemps()
   for (const db of databases.splice(0)) db.close()
 })
 
@@ -30,14 +32,11 @@ function ok<T>(r: Result<T>) {
 async function fixture(rollback = false) {
   const db = new DatabaseSync(':memory:')
   databases.push(db)
-  const old: Proof = {
-    domain: 'lab', sourceId: release.sourceId, publisher: release.publisher, id: release.id,
-    target: release.target, sha256: release.sha256, version: release.version, keyId: release.keyId,
-    releaseDigest: 'a'.repeat(64), sequence: 1, policyDigest: 'b'.repeat(64),
-    originalRef: 'protected', manifest: JSON.parse(vectors.manifest), compatibility: ok(negotiate(release, vectors.host)),
-  }
-  const next = { ...old, version: '2.1.0', sha256: 'c'.repeat(64), releaseDigest: 'd'.repeat(64),
-    manifest: { ...old.manifest, version: '2.1.0' } }
+  const first = packManifest(vectors.manifest)
+  const second = packManifest(JSON.stringify({ ...JSON.parse(vectors.manifest), version: '2.1.0' }))
+  const old = proofFromPacked(first)
+  const next = proofFromPacked(second)
+  const files = packedFiles(rollback ? first : second)
   const candidate = rollback ? old : next
   const current = rollback ? next : old
   const change = { sourceId: old.sourceId, releaseDigest: candidate.releaseDigest }
@@ -46,8 +45,6 @@ async function fixture(rollback = false) {
       authEpoch: 1, expiresAt },
     projectInstance: 'one', root: '/one', action: 'preview', grantId: 'grant', requestId: 'q', deadline: expiresAt,
   }
-  const stamp: Stamp = { domain: 'lab', rootRevision: 1, sequence: 1, policyDigest: old.policyDigest,
-    denyGeneration: 0, authEpoch: 1, epoch: 1, expiresAt }
   let head: ReturnType<DistributionHost['checkpoint']> = { sealed: { seq: 0, digest: '0'.repeat(64) } }
   const store = openDistributionStore(db, {
     domain: 'lab', now: () => now, assertCurrent() {}, assertIsolation() {}, authorize() {},
@@ -61,7 +58,7 @@ async function fixture(rollback = false) {
     const intent: Intent = { ...member, v: 1, action: 'apply', binding: old.id,
       identityDomain: 'corp', sourceId: old.sourceId, publisher: old.publisher, expectedEpoch: 0,
       opId: 'seed', requestKey: 'seed', parameterDigest: 'seed', target: old.target }
-    const plan: Plan = { stamp: { ...stamp, epoch: 0 }, epoch: 0, locks: [], proofs: [current],
+    const plan: Plan = { stamp: stampFor(0, current), epoch: 0, locks: [], proofs: [current],
       planId: 'seed', digest: 'seed', expiresAt, diff: { bound: [current.sha256], removed: [], retained: [] } }
     ok(await store.commit(seed, ok(await store.beginIntent(seed, intent)), plan, plan.stamp, {
       ...member, principal: seed.principal, root: seed.root, action: 'apply', planDigest: 'seed',
@@ -79,16 +76,10 @@ async function fixture(rollback = false) {
       observed: { x: 2, y: 3, z: 2, added: 1, custom: 4 }, manual: ['z'] },
   }
   const host: RolloutHost = {
-    domain: 'lab', now: () => now, files: async () => ({ manifest: Buffer.alloc(0), release: Buffer.alloc(0),
-      signature: Buffer.alloc(0) }), read: () => evidence, authorize: vi.fn(), consume: vi.fn(),
+    domain: 'lab', now: () => now, files: async () => files, read: () => evidence, authorize: vi.fn(), consume: vi.fn(),
     freeze: vi.fn(), stageConfig: vi.fn(),
   }
-  const policy: DistributionPolicy = {
-    async refreshPolicy() { return { ok: true, value: { ...stamp } } },
-    async verifyRelease() { return { ok: true, value: structuredClone(candidate) } },
-    async checkRevocation() { return { ok: true, value: { state: 'allow', rules: [], nextBoundary: expiresAt } } },
-    assertCurrent: vi.fn(),
-  }
+  const { policy, publish, local } = signedRolloutPolicy(evidence.rollout, [first, second])
   const real = store.commit
   const commit = vi.spyOn(store, 'commit')
   const api = createDistributionRollout(policy, store, host)
@@ -100,7 +91,7 @@ async function fixture(rollback = false) {
   const promote = (p: Plan, op = 'op') => api.promote({ ...ctx, action: 'promote' }, p.planId, op, confirm(p))
   const revert = (p: Plan, a: AuthProof) => api.rollback({ ...ctx, action: 'rollback' }, p.planId, 'op', a, confirm(p))
   const reconcile = () => api.reconcile({ ...ctx, action: 'reconcile' }, 'op')
-  return { real, db, api, ctx, host, evidence, policy, stamp, candidate, store, commit, preview, plan, promote, revert, auth, reconcile }
+  return { real, db, api, ctx, host, evidence, policy, publish, local, files, candidate, store, commit, preview, plan, promote, revert, auth, reconcile }
 }
 
 describe('distribution rollout', () => {
@@ -122,6 +113,7 @@ describe('distribution rollout', () => {
     f.ctx.principal.subjectId = 'bob'
     Object.assign(f.evidence, { stage: 'group', previous: 'pilot', members: [alice, bob], affectedSubjects: ['bob'] })
     f.evidence.rollout.revision++
+    f.publish()
     const second = await f.plan()
     expect(second.digest).not.toBe(p.digest)
     expect(f.commit).toHaveBeenCalledTimes(1)
@@ -186,7 +178,9 @@ describe('distribution rollout', () => {
       const f = await fixture(true)
       const p = await f.plan()
       if (reason === 'digest') f.evidence.rollout.rollback.sha256 = '0'.repeat(64)
-      if (reason === 'publisher') f.candidate.publisher = 'other'
+      if (reason === 'publisher') {
+        f.files.release = Buffer.from(JSON.stringify({ ...JSON.parse(f.files.release.toString()), publisher: 'other' }))
+      }
       if (reason === 'unapproved') f.policy.verifyRelease = async () => ({ ok: false, code: 'denied', requestId: 'q' })
       if (reason === 'revoked publisher' || reason === 'unknown') f.policy.checkRevocation = async () => ({
         ok: true, value: { state: reason === 'unknown' ? 'unknown' : 'deny', nextBoundary: expiresAt,
@@ -234,7 +228,12 @@ describe('distribution rollout', () => {
   it.each(['rootRevision', 'denyGeneration'] as const)('rejects changed %s before consumption', async field => {
     const f = await fixture()
     const p = await f.plan()
-    f.stamp[field]++
+    if (field === 'rootRevision') f.publish()
+    else f.local.push({ generation: 1, receivedAt: now, rules: [
+      { ruleId: 'other', scope: { publisher: 'other' }, effectiveAt: now, reasonCode: 'revoked' },
+    ] })
+    const refreshed = ok(await f.policy.refreshPolicy(f.ctx, 'lab'))
+    expect(refreshed[field]).toBe(p.stamp[field] + 1)
     expect(await f.promote(p)).toMatchObject({ code: 'stale' })
     expect(f.host.consume).not.toHaveBeenCalled()
     expect(f.commit).not.toHaveBeenCalled()

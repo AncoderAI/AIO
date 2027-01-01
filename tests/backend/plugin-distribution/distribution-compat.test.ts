@@ -1,8 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  type AuthProof, type Confirmation, type Ctx, type DistributionPolicy, negotiate, parseRelease,
-  type Stamp,
+  type AuthProof, type Confirmation, negotiate, parseRelease,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import { parsePackage } from '../../../research/tauri-spike/contracts/plugins/packages'
 import { SDK_VERSION } from '../../../research/tauri-spike/plugin-sdk/index'
@@ -14,7 +13,7 @@ import {
   ANY_TARGET, HOST, INSTALL_UNINSTALL_ORDERS, MIN_HOST, NOW, P7_PACKAGES, UNINSTALL_ORDERS,
   cleanupTemps, commitProofs, ctxFor, databases, digestOf, g1SharedPackages, g1Validate,
   isolatedReceiptHost, ok, openLabStore, packManifest, proofFromPacked, readP3Packages,
-  sdkOk, stampFor, thirdPartyShared, verifyPacked,
+  packedFiles, sdkOk, signedRolloutPolicy, stampFor, thirdPartyShared, verifyPacked,
 } from './distribution-compat-harness'
 
 afterEach(() => {
@@ -474,36 +473,31 @@ describe('P8 G compatibility matrix fixtures', () => {
 describe('P8 G rollout host isolation for version switch receipts', () => {
   it('promotes through the real rollout API without granting static-package external writes', async () => {
     const raw = thirdPartyShared()
-    const view2 = proofFromPacked(packManifest(thirdPartyShared('2.0.0').view))
-    const current = {
-      provider: proofFromPacked(packManifest(raw.provider)),
-      tools: proofFromPacked(packManifest(raw.tools)),
-      view: proofFromPacked(packManifest(raw.view)),
-    }
+    const provider = packManifest(raw.provider)
+    const tools = packManifest(raw.tools)
+    const view = packManifest(raw.view)
+    const next = packManifest(thirdPartyShared('2.0.0').view)
+    const view2 = proofFromPacked(next)
+    const current = { provider: proofFromPacked(provider), tools: proofFromPacked(tools), view: proofFromPacked(view) }
     const lab = openLabStore()
     const store = lab.open()
     await commitProofs(store, 'one', [current.provider, current.tools, current.view], 0, 'seed')
     const receipts = isolatedReceiptHost()
-    const stamp: Stamp = stampFor(1, current.view)
-    const ctx: Ctx = { ...ctxFor('one', 'preview'), projectInstance: 'one', root: '/one' }
-    const policy: DistributionPolicy = {
-      async refreshPolicy() { return { ok: true, value: { ...stamp } } },
-      async verifyRelease() { return { ok: true, value: structuredClone(view2) } },
-      async checkRevocation() { return { ok: true, value: { state: 'allow', rules: [], nextBoundary: NOW + 60_000 } } },
-      assertCurrent() {},
+    const ctx = ctxFor('one', 'preview')
+    const rollout: ReturnType<RolloutHost['read']>['rollout'] = {
+      rolloutId: 'r', revision: 1, sourceId: 'lab', publisher: 'acme', id: 'view', target: ANY_TARGET,
+      channel: 'trial', allowed: [{ projectInstance: 'one', subjectId: 'alice' }], approval: 'approved',
+      startsAt: NOW, expiresAt: NOW + 60_000, expectedEpoch: 1,
+      from: { version: '1.0.0', sha256: current.view.sha256 },
+      to: { version: '2.0.0', sha256: view2.sha256 },
+      rollback: { version: '1.0.0', sha256: current.view.sha256 },
     }
+    const { policy } = signedRolloutPolicy(rollout, [provider, tools, view, next])
     const host: RolloutHost = {
       domain: 'lab', now: () => NOW,
-      files: async () => ({ manifest: Buffer.alloc(0), release: Buffer.alloc(0), signature: Buffer.alloc(0) }),
+      files: async () => packedFiles(next),
       read: () => ({
-        rollout: {
-          rolloutId: 'r', revision: 1, sourceId: 'lab', publisher: 'acme', id: 'view', target: ANY_TARGET,
-          channel: 'trial', allowed: [{ projectInstance: 'one', subjectId: 'alice' }], approval: 'approved',
-          startsAt: NOW, expiresAt: NOW + 60_000, expectedEpoch: 1,
-          from: { version: '1.0.0', sha256: current.view.sha256 },
-          to: { version: '2.0.0', sha256: view2.sha256 },
-          rollback: { version: '1.0.0', sha256: current.view.sha256 },
-        },
+        rollout,
         stage: 'pilot', previous: 'rehearsal', members: [{ projectInstance: 'one', subjectId: 'alice' }],
         affectedSubjects: ['alice'], channel: 'trial', observed: true, pinned: false, healthy: true,
         dataCompatible: true, recoveryRef: 'hold',

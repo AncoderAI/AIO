@@ -5,7 +5,7 @@ import {
   type DistributionError, type DistributionRequest, type DistributionRollout, type DistributionStore, type Intent, type Plan,
   type Principal, type Proof, type Receipt, type ReleaseFile, type Result, type Stamp,
 } from '../../contracts/plugins/distribution'
-import { resolveDistribution } from './distribution-store'
+import { isolatedAtRead, resolveDistribution } from './distribution-store'
 import type { DesktopCaller } from './project-grants'
 
 export const distributionChannel = 'plugins:distribution-v1'
@@ -27,7 +27,7 @@ export interface DistributionServices {
   onRevoked(listener: (scope: string, newAuthEpoch: number) => void): () => void
   reauthenticate(principal: Principal, instance: string, action: 'rollback', digest: string, nonce: string): Promise<AuthProof | undefined>
   files(ctx: Ctx, releaseDigest: string): Promise<ReleaseFile>
-  // Protected commit evidence, including retired bindings. Reject isolated or foreign records.
+  // Protected commit evidence for metadata only, including retired bindings. Reject foreign records.
   historicalProof(ctx: Ctx, receipt: Receipt, digest: string, stamp: Stamp): Proof | undefined
   // Protected lookup includes isolated tombstones, never their content.
   repairKeys(ctx: Ctx, grant: Grant): readonly string[]
@@ -320,14 +320,24 @@ export function createDistributionHost(s: DistributionServices, env: Environment
             if (op.state === 'committed') {
               check(op.receipt.opId === r.opId && op.receipt.epoch === i.expectedEpoch + 1 &&
                 op.receipt.epoch <= stamp.epoch && op.receipt.auditId)
-              // D verified the commit marker and audit. A later epoch can legitimately retire a binding.
-              for (const key of op.receipt.bound) {
-                if (visible.some(p => p.sha256 === key)) continue
-                check(op.receipt.epoch < stamp.epoch)
+              const { bound, removed, retained } = op.receipt
+              if (i.action === 'repair') check(grant.mode === 'repair' && !bound.length)
+              for (const key of new Set([...bound, ...removed, ...retained])) {
+                live()
+                if (op.receipt.epoch === stamp.epoch && !removed.includes(key)) {
+                  check(visible.some(p => p.sha256 === key))
+                }
                 const proof = s.historicalProof(ctx, op.receipt, key, stamp)
                 check(proof && owned(proof) && proof.sha256 === key && same(proof.target, i.target))
                 const decision = unwrap(await policy.checkRevocation(ctx, proof, stamp))
-                check(decision.state === 'allow' && Date.now() < decision.nextBoundary)
+                // A sealed isolation permits the owner to see the old transaction
+                // metadata only. It never makes the package visible or usable.
+                check(Date.now() < decision.nextBoundary)
+                if (decision.state !== 'allow') {
+                  check(decision.state === 'deny' && decision.rules.length && !visible.some(p => p.sha256 === key))
+                  if (i.action === 'repair' && removed.includes(key)) repairAllowed([key])
+                  else check(isolatedAtRead(op.receipt, proof))
+                }
                 live()
               }
             }

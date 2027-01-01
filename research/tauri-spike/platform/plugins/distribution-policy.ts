@@ -17,8 +17,7 @@ const signedRollouts = new WeakMap<Stamp, Policy['rollouts']>()
 
 export function assertSignedRollout(stamp: Stamp, rollout: Policy['rollouts'][number]) {
   const page = signedRollouts.get(stamp)
-  // Alternate policy implementations own their own leases.
-  if (!page) return
+  ensure(page, 'denied')
   const signed = page.find(r => r.rolloutId === rollout.rolloutId)
   ensure(signed, 'denied')
   ensure(signed.revision === rollout.revision, 'stale')
@@ -249,6 +248,7 @@ function replay(options: DistributionPolicyOptions, input: ProtectedDistribution
   const revoked = new Set<string>()
   const publishers = new Set<string>()
   const digests = [zero]
+  const historical = new Map<number, Policy>()
   let rootDigest = zero
   let received = 0
   let current: Policy | undefined
@@ -297,6 +297,7 @@ function replay(options: DistributionPolicyOptions, input: ProtectedDistribution
       for (const publisher of p.publishers) publishers.add(publisher.keyId)
       // Compromised pages can tighten the baseline but cannot lift a denial.
       const discarded = next?.recovery && n >= next.recovery.invalidFrom
+      if (!discarded) historical.set(n, p)
       for (const rollout of discarded ? [] : p.rollouts) {
         const old = revisions.get(rollout.rolloutId)
         const digest = hash(JSON.stringify(rollout))
@@ -328,7 +329,7 @@ function replay(options: DistributionPolicyOptions, input: ProtectedDistribution
     if (!rule.liftApproval && rule.effectiveAt > now) expires = Math.min(expires, rule.effectiveAt)
   }
   transitions.sort((a, b) => a.at - b.at)
-  return { current, rootDigest, denyDigest, upstream, overrides, transitions,
+  return { current, rootDigest, denyDigest, upstream, overrides, transitions, historical, digests,
     expires: Math.min(expires, current.expiresAt), policyDigest: digests[current.sequence] }
 }
 
@@ -347,7 +348,7 @@ function decision(input: ProtectedDistribution, chain: ReturnType<typeof replay>
   return { state: rules.length ? 'deny' : 'allow', rules, nextBoundary: boundary }
 }
 
-function approval(input: ProtectedDistribution, policy: Policy, a: Artifact, now: number) {
+function approval(input: ProtectedDistribution, policy: Policy, a: Artifact, now?: number) {
   const key = policy.publishers.find(k => k.sourceId === a.sourceId && k.publisher === a.publisher &&
     k.channel === input.channel && k.keyId === a.keyId)
   const row = policy.approvals.find(r => r.sourceId === a.sourceId && r.publisher === a.publisher &&
@@ -356,7 +357,7 @@ function approval(input: ProtectedDistribution, policy: Policy, a: Artifact, now
   ensure(key && row, 'denied')
   ensure(row.sha256 === a.sha256 && row.releaseDigest === a.releaseDigest)
   const expires = Math.min(row.expiresAt, key.expiresAt)
-  ensure(now >= Math.max(row.validFrom, key.validFrom) && now < expires, 'stale')
+  if (now !== undefined) ensure(now >= Math.max(row.validFrom, key.validFrom) && now < expires, 'stale')
   return { key, expires }
 }
 
@@ -516,7 +517,13 @@ export function createDistributionPolicy(options: DistributionPolicyOptions): Di
         const { input, now, chain, lease } = current(ctx, stamp)
         ensure(proof.domain === stamp.domain, 'denied')
         const value = decision(input, chain, proof, now, lease.stamp.expiresAt)
-        if (value.state === 'allow') {
+        if (ctx.action === 'status' || ctx.action === 'reconcile') {
+          // D attests the original commit. Recheck its signed page, excluding
+          // compromised intervals. Only activation requires approval valid today.
+          const page = chain.historical.get(proof.sequence)
+          ensure(page && chain.digests[proof.sequence] === proof.policyDigest)
+          approval(input, page, proof)
+        } else if (value.state === 'allow') {
           const { expires } = approval(input, chain.current, proof, now)
           value.nextBoundary = Math.min(value.nextBoundary, expires)
         }

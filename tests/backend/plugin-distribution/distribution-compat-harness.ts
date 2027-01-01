@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,13 +9,17 @@ import {
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import { parsePackage } from '../../../research/tauri-spike/contracts/plugins/packages'
 import {
-  packRelease, parseTestSigningKey, sha256Hex, validateReleaseGroup,
+  packRelease, parseTestSigningKey, sha256Hex, signDetached, validateReleaseGroup,
   type Interfaces, type PackReleaseOptions, type Policy, type Release, type ReleasePackResult,
-  type SdkResult, type TestSigningKey,
+  type SignatureDomain, type SdkResult, type TestSigningKey,
 } from '../../../research/tauri-spike/plugin-sdk/index'
 import {
   type DistributionHost, openDistributionStore, resolveDistribution,
 } from '../../../research/tauri-spike/platform/plugins/distribution-store'
+import {
+  createDistributionPolicy, type PolicyWatermark, type ProtectedDistribution, verifyEd25519,
+} from '../../../research/tauri-spike/platform/plugins/distribution-policy'
+import vectors from './vectors/v1.json'
 import { packageDigest } from '../../../research/tauri-spike/platform/plugins/packages'
 
 export const NOW = 1_800_000_000_000
@@ -229,12 +234,67 @@ export function policyFor(packed: ReleasePackResult, extraApprovals: Policy['app
   }
 }
 
-export function verifyPacked(packed: ReleasePackResult, policy = policyFor(packed)) {
-  return validateReleaseGroup({
+export function packedFiles(packed: ReleasePackResult) {
+  return {
     manifest: fileBytes(packed, '.manifest.json'),
     release: fileBytes(packed, '.release.json'),
     signature: fileBytes(packed, '.sig.json'),
-  }, { now: NOW, policy, expected: { sourceId: 'lab', channel: 'trial', target: packed.release.target } })
+  }
+}
+
+function signer() {
+  const pair = generateKeyPairSync('ed25519')
+  const der = pair.publicKey.export({ format: 'der', type: 'spki' })
+  const key = { keyId: sha256Hex(der), publicKey: der.toString('base64') }
+  function sign(domain: SignatureDomain, body: object) {
+    const raw = Buffer.from(JSON.stringify(body))
+    const signature = sdkOk(signDetached(domain, raw, { ...key, alg: 'Ed25519', testOnly: true,
+      privateKey: pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64') }))
+    return { raw, sig: Buffer.from(JSON.stringify(signature)) }
+  }
+  return { key, sign }
+}
+
+export function signedRolloutPolicy(rollout: Policy['rollouts'][number], packs: ReleasePackResult[]) {
+  const root = signer()
+  const zero = '0'.repeat(64)
+  const history: ProtectedDistribution['history'] = []
+  const delegations: ProtectedDistribution['delegations'] = []
+  const local: ProtectedDistribution['local'] = []
+  const base = policyFor(packs[0], packs.slice(1).flatMap(pack => policyFor(pack).approvals))
+  // Each delegation covers one page. Only explicit publication signs a changed rollout.
+  function publish() {
+    const authority = signer()
+    const sequence = history.length + 1
+    const previousDigest = history.length ? sha256Hex(history[history.length - 1].raw) : zero
+    const delegation = root.sign('delegation', {
+      ...JSON.parse(vectors.delegations[0].raw), ...authority.key, rootRevision: sequence,
+      minSequence: sequence, maxSequence: sequence, checkpoint: previousDigest,
+      previousDigest: delegations.length ? sha256Hex(delegations[delegations.length - 1].raw) : zero,
+    })
+    delegations.push(delegation)
+    const page = authority.sign('policy', { ...base, keyId: authority.key.keyId,
+      delegationDigest: sha256Hex(delegation.raw), sequence, rootRevision: sequence, previousDigest, rollouts: [rollout] })
+    history.push({ ...page, receivedAt: NOW })
+  }
+  publish()
+  let saved: PolicyWatermark = { device: 'pc', domain: 'lab', rootId: root.key.keyId, rootRevision: 0,
+    rootDigest: zero, sequence: 0, policyDigest: zero, denyGeneration: 0, denyDigest: zero,
+    lowerBound: NOW, lastSync: NOW, catalogGeneration: 0, auditTail: zero }
+  const policy = createDistributionPolicy({
+    now: () => NOW, verify: verifyEd25519, audit() {},
+    read: () => ({
+      domain: 'lab', device: 'pc', sourceId: 'lab', channel: 'trial', root: root.key,
+      host: HOST, sdkKeyIds: [], epoch: rollout.expectedEpoch, delegations, history, head: history[history.length - 1],
+      local, pending: false, catalogGeneration: 0, auditTail: zero, reapproved: () => false,
+    }),
+    store: { read: () => saved, publish(_previous, next) { saved = next }, close() {} },
+  })
+  return { policy, publish, local }
+}
+
+export function verifyPacked(packed: ReleasePackResult, policy = policyFor(packed)) {
+  return validateReleaseGroup(packedFiles(packed), { now: NOW, policy, expected: { sourceId: 'lab', channel: 'trial', target: packed.release.target } })
 }
 
 export function proofFromPacked(packed: ReleasePackResult, host = HOST): Proof {
