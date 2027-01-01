@@ -124,6 +124,64 @@ it('blocks candidate paths outside the allowed scope without touching original d
   expectBlocked(headerInput, 'outside_allowed_paths')
 })
 
+it('requires a recognizable unified diff and rejects out-of-scope rename, copy or metadata paths', () => {
+  const unknown = makeInput()
+  unknown.candidates[1].diffText = 'rename from src/synthetic/example.ts\nrename to src/synthetic/example.ts\n'
+  expectBlocked(unknown, 'invalid_candidate')
+
+  const metadataOnly = makeInput()
+  metadataOnly.candidates[1].diffText = ['diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts', 'old mode 100644', 'new mode 100755', ''].join('\n')
+  expectBlocked(metadataOnly, 'invalid_candidate')
+
+  const malformedHunk = makeInput()
+  malformedHunk.candidates[1].diffText = '--- a/src/synthetic/example.ts\n+++ b/src/synthetic/example.ts\n@@ -1 +1 @@\n-export const answer = 1\n'
+  expectBlocked(malformedHunk, 'invalid_candidate')
+
+  const renameOutside = makeInput()
+  renameOutside.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/other.ts',
+    'similarity index 90%',
+    'rename from src/synthetic/example.ts',
+    'rename to src/synthetic/other.ts',
+    '--- a/src/synthetic/example.ts',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -1 +1 @@',
+    '-export const answer = 1',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(renameOutside, 'outside_allowed_paths')
+
+  const copyOutside = makeInput()
+  copyOutside.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/copied.ts',
+    'similarity index 90%',
+    'copy from src/synthetic/example.ts',
+    'copy to src/synthetic/copied.ts',
+    '--- a/src/synthetic/example.ts',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -1 +1 @@',
+    '-export const answer = 1',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(copyOutside, 'outside_allowed_paths')
+})
+
+it('binds verification records to the candidate patch SHA-256 and rejects replaced patch text', () => {
+  const replaced = makeInput()
+  replaced.candidates[1].diffText = replaced.candidates[1].diffText.replace('answer = 3', 'answer = 4')
+  expectBlocked(replaced, 'verification_failed')
+
+  const missingDigest = makeInput()
+  delete missingDigest.verification[1].patchDigest
+  expectBlocked(missingDigest, 'verification_failed')
+
+  const wrongDigest = makeInput()
+  wrongDigest.verification[1].patchDigest = verification[0].patchDigest
+  expectBlocked(wrongDigest, 'verification_failed')
+})
+
 it('blocks commit, diff digest or generation drift from the frozen baseline', () => {
   for (const field of ['commit', 'diffDigest', 'generation'] as const) {
     const input = makeInput()
@@ -228,39 +286,95 @@ it('marks missing or weak verification, missing models and offline runs as unver
 })
 
 it('reopens persisted records without applying patches or generating new proposals (M4)', () => {
-  const proposal = evaluateAutoFix(makeInput()).proposal
+  const input = makeInput()
+  const proposal = evaluateAutoFix(input).proposal
   if (!proposal) throw Error('expected proposal')
   const persisted = JSON.parse(JSON.stringify(proposal)) as typeof proposal
+  const fixtureBefore = readFileSync(new URL('./fixtures/auto-fix/finding.json', import.meta.url), 'utf8')
 
   withTempDatabase((path) => {
     const initial = new DatabaseSync(path)
     try {
       const store = openPackages(initial, new Set([autoFixDigest]))
+      const pilot = createAutoFixPilot(store, initial)
       store.apply('synthetic-auto-fix-alpha', { bind: [manifest] })
+      expect(pilot.propose('synthetic-auto-fix-alpha', input).proposal).toEqual(persisted)
+      expect(pilot.ledger('synthetic-auto-fix-alpha').proposals).toEqual([persisted])
+      expect(pilot.ledger('synthetic-auto-fix-alpha').attempts).toEqual([
+        {
+          findingId: 'finding-synthetic-001',
+          used: 2,
+          maxAttempts: 2,
+          lastAttempt: 2,
+          candidateVersion: 'v2',
+        },
+      ])
+      expect(pilot.ledger('synthetic-auto-fix-alpha').verifications).toHaveLength(2)
     } finally {
       initial.close()
     }
 
     const reopened = new DatabaseSync(path)
     try {
+      const tables = reopened
+        .prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'auto_fix_%' ORDER BY name")
+        .all()
+        .map((row) => String(row.name))
+      expect(tables).toEqual(['auto_fix_attempts', 'auto_fix_proposals', 'auto_fix_verifications'])
+      const countOf = (table: string) => Number(reopened.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count)
+      expect(countOf('auto_fix_proposals')).toBe(1)
+      expect(countOf('auto_fix_attempts')).toBe(1)
+      expect(countOf('auto_fix_verifications')).toBe(2)
+
       const store = openPackages(reopened, new Set([autoFixDigest]))
-      const pilot = createAutoFixPilot(store)
-      const resumed = pilot.resume('synthetic-auto-fix-alpha', [persisted])
+      const pilot = createAutoFixPilot(store, reopened)
+      const tampered = [{ ...persisted, patchDigest: 'tampered', patchText: 'tampered' }]
+      const resumed = pilot.resume('synthetic-auto-fix-alpha', tampered)
       expect(resumed.applied).toBe(false)
       expect(resumed.writebackAllowed).toBe(false)
       expect(resumed.records).toEqual([persisted])
       expect(resumed.records[0].patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+      expect(resumed.records[0].originalFiles).toEqual(input.originalFiles)
+      expect(resumed.records[0].originalFiles[0].digest).toBe('d9dfed328faeca74cd103681474e7eda812102ee7164841cb93e599a2df1725c')
+      expect(() => pilot.resume('synthetic-auto-fix-unbound')).toThrow(/not bound/i)
       expect(() => pilot.resume('synthetic-auto-fix-unbound', [persisted])).toThrow(/not bound/i)
-      expect(pilot.inspect('synthetic-auto-fix-alpha', [persisted])).toEqual([persisted])
+      expect(() => pilot.ledger('synthetic-auto-fix-unbound')).toThrow(/not bound/i)
+      expect(pilot.inspect('synthetic-auto-fix-alpha')).toEqual([persisted])
+      expect(pilot.inspect('synthetic-auto-fix-alpha', tampered)).toEqual([persisted])
+
+      const ledger = pilot.ledger('synthetic-auto-fix-alpha')
+      expect(ledger.proposals).toEqual([persisted])
+      expect(ledger.attempts).toEqual([
+        {
+          findingId: 'finding-synthetic-001',
+          used: 2,
+          maxAttempts: 2,
+          lastAttempt: 2,
+          candidateVersion: 'v2',
+        },
+      ])
+      expect(ledger.verifications).toHaveLength(2)
+      expect(ledger.verifications.find((item) => item.candidateVersion === 'v2')).toMatchObject({
+        ref: 'verify-002',
+        recordPatchDigest: EXPECTED_PATCH_DIGEST,
+        candidatePatchDigest: EXPECTED_PATCH_DIGEST,
+        status: 'passed',
+        improved: true,
+        logDigest: '40a7ca1fb83dcb2d9dea60e0da549a4a8dc80125f5f352e8a1149b1dc513cf28',
+      })
       expect(pilot.patchPreview('synthetic-auto-fix-alpha', evaluateAutoFix(makeInput()))).toMatchObject({
         findingId: 'finding-synthetic-001',
         patchDigest: EXPECTED_PATCH_DIGEST,
         stopReason: null,
         writebackAllowed: false,
       })
+      expect(pilot.ledger('synthetic-auto-fix-alpha').attempts).toEqual(ledger.attempts)
+      expect(countOf('auto_fix_verifications')).toBe(2)
     } finally {
       reopened.close()
     }
+
+    expect(readFileSync(new URL('./fixtures/auto-fix/finding.json', import.meta.url), 'utf8')).toBe(fixtureBefore)
   })
 })
 

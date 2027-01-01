@@ -2,6 +2,7 @@
   {
     "ref": "verify-001",
     "candidate": "v1",
+    "patchDigest": "cd2a4e9ac5e126799681bf8ce93511fcc5ac5bf85f52d7312e8209a6dfc5ac6a",
     "status": "failed",
     "improved": true,
     "errorSignature": "ERR_SYNTHETIC_1",
@@ -11,6 +12,7 @@
   {
     "ref": "verify-002",
     "candidate": "v2",
+    "patchDigest": "32a3bb6882c858f8cb63b2217c225435a5a76ded4425c2c281cbd3790d42593e",
     "status": "passed",
     "improved": true,
     "errorSignature": null,
