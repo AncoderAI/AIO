@@ -24,6 +24,7 @@ const CAPABILITIES: &str = "plugins:project-capabilities";
 const CONFIRM: &str = "plugins:project-confirm";
 const GRANTS: &str = "plugins:project-grants";
 const STATIC: &str = "plugins:static-packages";
+const DISTRIBUTION: &str = "plugins:distribution-v1";
 const ARTIFACTS: &str = "plugins:project-artifacts";
 
 // Project notifications are invalidation hints only. Strip even service-only
@@ -31,9 +32,12 @@ const ARTIFACTS: &str = "plugins:project-artifacts";
 fn desktop_event(event: &str, message: &Value) -> Option<Value> {
     let data = &message["payload"];
     match event {
-        "plugins:static-packages-invalidated" => Some(json!({"event": event, "payload": {}})),
+        "plugins:static-packages-invalidated" | "plugins:distribution-invalidated" => {
+            Some(json!({"event": event, "payload": {}}))
+        }
         "plugins:project-grants-invalidated"
         | "plugins:static-packages-changed"
+        | "plugins:distribution-changed"
         | "plugins:project-artifacts-changed"
         | "plugins:project-artifacts-invalidated" => {
             let id = data["projectId"].as_str()?;
@@ -41,7 +45,10 @@ fn desktop_event(event: &str, message: &Value) -> Option<Value> {
                 return None;
             }
             let mut payload = json!({"projectId": id});
-            if event == "plugins:static-packages-changed" {
+            if matches!(
+                event,
+                "plugins:static-packages-changed" | "plugins:distribution-changed"
+            ) {
                 let epoch = data["epoch"].as_u64()?;
                 if epoch > 9_007_199_254_740_991 {
                     return None;
@@ -186,6 +193,7 @@ impl Transport {
                 } else if let Some(event) = message["event"].as_str() {
                     if event.starts_with("plugins:project-grants-")
                         || event.starts_with("plugins:static-packages-")
+                        || event.starts_with("plugins:distribution-")
                         || event.starts_with("plugins:project-artifacts-")
                     {
                         if let Some(hint) = desktop_event(event, &message) {
@@ -296,6 +304,13 @@ fn project_action(channel: &str, request: &Value) -> Result<bool, String> {
     let fields: &[&str] = match (channel, action) {
         (GRANTS, "request") => &["operations", "artifactScope"],
         (GRANTS, "revoke") => &[],
+        (DISTRIBUTION, "preview") => &["sourceId", "releaseDigest", "unbind", "select"],
+        (DISTRIBUTION, "repair") => &["sourceId", "unbind"],
+        (DISTRIBUTION, "confirm") => &["planId"],
+        (DISTRIBUTION, "apply" | "promote" | "rollback") => &["planId", "expectedEpoch", "opId"],
+        (DISTRIBUTION, "status" | "reconcile") => &["opId"],
+        (DISTRIBUTION, "list") => &["cursor"],
+        (DISTRIBUTION, "openPanel" | "runCommand" | "readSkill") => &["handle"],
         (STATIC, "preview") => &["sourceId", "rawJson", "unbind", "select"],
         (STATIC, "apply") => &["planId", "expectedEpoch", "opId"],
         (STATIC, "status") | (ARTIFACTS, "appendStatus") => &["opId"],
@@ -323,7 +338,59 @@ fn project_action(channel: &str, request: &Value) -> Result<bool, String> {
     {
         return Err("invalid".into());
     }
-    Ok(matches!(action, "request" | "apply" | "export" | "append"))
+    Ok(matches!(
+        action,
+        "request" | "apply" | "export" | "append" | "confirm" | "promote" | "rollback" | "repair"
+    ))
+}
+
+// Registered only by an independent identity provider shared with the sidecar.
+// A webview label authenticates the transport, never a distribution principal.
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Principal {
+    identity_domain: String,
+    subject_id: String,
+    session: String,
+    window: String,
+    strength: String,
+    expires_at: u64,
+    auth_epoch: u64,
+}
+
+trait DistributionIdentity: Send + Sync {
+    fn resolve_principal(&self, caller: &tauri::Webview) -> Option<Principal>;
+    fn check_grant(&self, principal: &Principal, scope: &Value, auth_epoch: u64) -> bool;
+    // Bind the independent authentication to the sidecar's one-use plan challenge.
+    fn reauthenticate(&self, principal: &Principal, scope: &Value, challenge: &str) -> bool;
+    fn on_revoked(&self, callback: fn(&str, u64)) -> bool;
+}
+
+type IdentityProvider = Arc<dyn DistributionIdentity>;
+
+fn distribution_principal(
+    app: &tauri::AppHandle,
+    view: &tauri::Webview,
+    scope: &Value,
+) -> Result<Principal, String> {
+    let generation = PROJECT_GENERATION.load(Ordering::SeqCst);
+    if generation == 0 || DISTRIBUTION_GENERATION.load(Ordering::SeqCst) != generation {
+        return Err("denied".into());
+    }
+    let provider = app.try_state::<IdentityProvider>().ok_or("denied")?;
+    let p = provider.resolve_principal(view).ok_or("denied")?;
+    if p.window != project_window(view)?
+        || p.identity_domain.is_empty()
+        || p.subject_id.is_empty()
+        || p.subject_id == "tauri:main"
+        || p.session.is_empty()
+        || p.strength.is_empty()
+        || p.expires_at <= unix_ms()?
+        || !provider.check_grant(&p, scope, p.auth_epoch)
+    {
+        return Err("denied".into());
+    }
+    Ok(p)
 }
 
 fn unix_ms() -> Result<u64, String> {
@@ -350,6 +417,7 @@ fn project_window(view: &tauri::Webview) -> Result<String, String> {
 }
 
 struct Approval {
+    principal: Option<Principal>,
     generation: u64,
     window: String,
     channel: String,
@@ -365,6 +433,8 @@ struct Approval {
 // in consumeConfirmation after revalidation. Missing/stale records deny.
 static APPROVAL: Mutex<Option<Approval>> = Mutex::new(None);
 static PROJECT_GENERATION: AtomicU64 = AtomicU64::new(0);
+// Direct IPC must not bypass the negotiated revocation subscription.
+static DISTRIBUTION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // A native prompt can hold the slot across navigation or disconnect.
 // Invalidate its proof even when the event thread cannot take the lock.
@@ -516,20 +586,59 @@ fn project_request(
                     .map_err(|_| "denied")?;
                 *slot = None;
             }
-            let caps = project_rpc(app, channel, vec![caller], end, next)?;
+            let identity = app.try_state::<IdentityProvider>().and_then(|provider| {
+                if !provider.on_revoked(|_, _| {
+                    invalidate_project_window();
+                }) {
+                    return None;
+                }
+                provider.resolve_principal(&view).filter(|p| {
+                    p.window == window
+                        && !p.subject_id.trim().is_empty()
+                        && p.subject_id != "tauri:main"
+                        && !p.session.trim().is_empty()
+                        && !p.identity_domain.trim().is_empty()
+                        && !p.strength.trim().is_empty()
+                        && p.expires_at > deadline
+                })
+            });
+            if let Some(p) = &identity {
+                caller["nativePrincipal"] = json!(p);
+            }
+            let caps = project_rpc(app.clone(), channel, vec![caller], end, next)?;
+            let identity_ready = identity.is_some()
+                && next == PROJECT_GENERATION.load(Ordering::SeqCst)
+                && app
+                    .try_state::<IdentityProvider>()
+                    .and_then(|provider| provider.resolve_principal(&view))
+                    == identity;
             if caps["v"] != 1 || caps["projectGrants"] != true || caps["nativeConfirmation"] != true
             {
                 return Err("unavailable".into());
             }
+            let distribution = identity_ready && caps["distributionV1"] == true;
+            if distribution {
+                DISTRIBUTION_GENERATION.store(next, Ordering::SeqCst);
+            }
             Ok(json!({"v": 1, "nativeBridge": true, "projectGrants": true,
+                "distributionV1": distribution,
                 "staticPackages": caps["staticPackages"] == true,
                 "projectArtifacts": caps["projectArtifacts"] == true}))
         }
         (CONFIRM, [target, request, trailing @ ..]) => {
             attach_project_request_id(&mut caller, trailing)?;
             let target = target.as_str().ok_or("invalid")?;
+            if target == DISTRIBUTION && caller["requestId"].is_null() {
+                return Err("denied".into());
+            }
             if !project_action(target, request)? {
                 return Err("invalid".into());
+            }
+            let principal = (target == DISTRIBUTION)
+                .then(|| distribution_principal(&app, &view, request))
+                .transpose()?;
+            if let Some(p) = &principal {
+                caller["nativePrincipal"] = json!(p);
             }
             let mut slot = APPROVAL.try_lock().map_err(|_| "busy")?;
             if generation != PROJECT_GENERATION.load(Ordering::SeqCst) {
@@ -539,7 +648,7 @@ fn project_request(
             // Preparation is a bounded, non-mutating RPC. Only the service
             // supplies the complete, escaped disclosure. Never truncate it.
             let prepared = project_rpc(
-                app,
+                app.clone(),
                 channel,
                 vec![request.clone(), caller, json!(target)],
                 end,
@@ -567,7 +676,21 @@ fn project_request(
             {
                 return Err("denied".into());
             }
+            if let Some(p) = &principal {
+                if (request["action"] == "rollback"
+                    && !app
+                        .try_state::<IdentityProvider>()
+                        .ok_or("denied")?
+                        .reauthenticate(p, request, challenge))
+                    || distribution_principal(&app, &view, request)? != *p
+                    || generation != PROJECT_GENERATION.load(Ordering::SeqCst)
+                    || expires <= unix_ms()?
+                {
+                    return Err("denied".into());
+                }
+            }
             *slot = Some(Approval {
+                principal,
                 generation,
                 window,
                 channel: target.into(),
@@ -577,15 +700,26 @@ fn project_request(
             });
             Ok(Value::Null)
         }
-        (GRANTS | STATIC | ARTIFACTS, [request, trailing @ ..]) => {
+        (GRANTS | STATIC | ARTIFACTS | DISTRIBUTION, [request, trailing @ ..]) => {
             attach_project_request_id(&mut caller, trailing)?;
-            if project_action(&channel, request)? {
+            let confirm = project_action(&channel, request)?;
+            if channel == DISTRIBUTION && caller["requestId"].is_null() {
+                return Err("denied".into());
+            }
+            let principal = (channel == DISTRIBUTION)
+                .then(|| distribution_principal(&app, &view, request))
+                .transpose()?;
+            if let Some(p) = &principal {
+                caller["nativePrincipal"] = json!(p);
+            }
+            if confirm {
                 let mut slot = APPROVAL.try_lock().map_err(|_| "busy")?;
                 if generation != PROJECT_GENERATION.load(Ordering::SeqCst) {
                     return Err("denied".into());
                 }
                 let proof = slot.take().ok_or("denied")?;
                 if proof.generation != generation
+                    || proof.principal != principal
                     || proof.window != window
                     || proof.channel != channel
                     || proof.request != *request
@@ -596,7 +730,21 @@ fn project_request(
                 caller["confirmation"] = json!(proof.challenge);
             }
             // Sidecar wire args: [strictRequest, desktopCaller]. Never merge.
-            project_rpc(app, channel, vec![request.clone(), caller], end, generation)
+            let result = project_rpc(
+                app.clone(),
+                channel,
+                vec![request.clone(), caller],
+                end,
+                generation,
+            )?;
+            if let Some(p) = principal {
+                if distribution_principal(&app, &view, request)? != p
+                    || generation != PROJECT_GENERATION.load(Ordering::SeqCst)
+                {
+                    return Err("denied".into());
+                }
+            }
+            Ok(result)
         }
         _ => Err("invalid".into()),
     }
@@ -660,7 +808,7 @@ pub async fn desktop_request(
 ) -> Reply {
     if matches!(
         channel.as_str(),
-        GRANTS | STATIC | ARTIFACTS | CAPABILITIES | CONFIRM
+        GRANTS | STATIC | ARTIFACTS | DISTRIBUTION | CAPABILITIES | CONFIRM
     ) {
         let generation = PROJECT_GENERATION.load(Ordering::SeqCst);
         let end = Instant::now() + PROJECT_WAIT;

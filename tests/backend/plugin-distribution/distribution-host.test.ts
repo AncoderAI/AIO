@@ -1,0 +1,210 @@
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { describe, expect, it, vi } from 'vitest'
+import type {
+  Intent, Op, Plan, Proof, Stamp,
+} from '../../../research/tauri-spike/contracts/plugins/distribution'
+import {
+  createDistributionHost, distributionChannel, type DistributionServices,
+} from '../../../research/tauri-spike/platform/plugins/distribution-host'
+import { RootBudget } from '../../../research/tauri-spike/headless/root-budget'
+import { createWorkbenchPluginHosts, projectChannels } from '../../../research/tauri-spike/platform/plugins/workbench-production'
+
+const vectors = JSON.parse(readFileSync(new URL('./vectors/v1.json', import.meta.url), 'utf8'))
+const release = JSON.parse(vectors.release.raw)
+const scope = { v: 1, projectId: 'one', projectPath: '/one', grantId: 'ticket' }
+const denied = { ok: false, code: 'denied' }
+const ok = <T>(value: T) => ({ ok: true as const, value })
+
+function fixture(mode: Intent['action'] = 'apply') {
+  const expiresAt = Date.now() + 120_000
+  const principal = { identityDomain: 'corp', subjectId: 'alice', session: 's', window: 'main',
+    strength: 'mfa', authEpoch: 1, expiresAt }
+  const caller = { windowId: 'main', subject: 'tauri:main', requestId: randomUUID(), deadline: Date.now() + 5000 }
+  const project = { projectInstance: 'one', root: '/one' }
+  const stamp: Stamp = { domain: 'lab', rootRevision: 1, sequence: 1, policyDigest: 'b'.repeat(64),
+    denyGeneration: 0, authEpoch: 1, epoch: 1, expiresAt }
+  const proof: Proof = { domain: 'lab', sourceId: release.sourceId, publisher: release.publisher,
+    id: release.id, version: release.version, target: release.target, keyId: release.keyId, sha256: release.sha256,
+    releaseDigest: 'a'.repeat(64), policyDigest: stamp.policyDigest, sequence: 1, originalRef: 'protected',
+    manifest: JSON.parse(vectors.manifest), compatibility: { compatible: true, hostApi: 1, blocked: [], contributions: {} } }
+  const grant = { domain: stamp.domain, sourceId: proof.sourceId, publisher: proof.publisher, mode, expiresAt }
+  const plan: Plan = { planId: 'plan', stamp, epoch: 1, proofs: [proof], locks: [], digest: 'e'.repeat(64),
+    diff: { bound: [proof.sha256], removed: [], retained: [] }, expiresAt }
+  const intent: Intent = { v: 1, projectInstance: 'one', subjectId: 'alice', identityDomain: 'corp',
+    action: mode, sourceId: proof.sourceId, publisher: proof.publisher, target: proof.target, expectedEpoch: 1,
+    opId: 'op', binding: 'binding', requestKey: 'plan', parameterDigest: plan.digest }
+  const unknown: Op = { intent, state: 'unknown' }
+  const write = vi.fn(async (): Promise<never> => { throw Error('unexpected write') })
+  const invalidate = vi.fn()
+  let revoke: () => void = () => {}
+  const services: DistributionServices = {
+    resolvePrincipal: () => principal,
+    checkGrant: (_, ctx) => ctx.grantId === 'ticket' ? grant : undefined,
+    onRevoked(listener) {
+      revoke = () => listener('one', 2)
+      return () => {}
+    },
+    reauthenticate: async () => undefined,
+    files: async () => ({ manifest: new Uint8Array(), release: new Uint8Array(), signature: new Uint8Array() }),
+    repairKeys: () => [proof.sha256],
+    audit: vi.fn(),
+    policy: {
+      refreshPolicy: async () => ok({ ...stamp }),
+      assertCurrent() {},
+      verifyRelease: async () => ok(proof),
+      checkRevocation: async () => ok({ state: 'allow' as const, rules: [], nextBoundary: expiresAt }),
+    },
+    store: {
+      snapshot: async () => ok({ epoch: stamp.epoch, proofs: [proof], locks: [] }),
+      beginIntent: write, commit: write, isolate: write, status: async () => ok(unknown),
+    },
+    rollout: { plan: async () => ok(plan), promote: write, rollback: write, reconcile: async () => ok(unknown) },
+  }
+  const host = createDistributionHost(services, { current: () => project, invalidate, changed: vi.fn() })
+  const call = (request: object, prepare = false, token?: string) =>
+    host.handle(distributionChannel, { ...scope, ...request }, caller, prepare, token)
+  async function prepare(request: object) {
+    const result = await call(request, true)
+    if (!result.ok) throw Error('preparation denied')
+    return (result.value as { challenge: string }).challenge
+  }
+  async function rollback() {
+    const preview = await call({ action: 'preview', sourceId: proof.sourceId, releaseDigest: proof.releaseDigest })
+    expect(preview.ok).toBe(true)
+    const confirm = { action: 'confirm', planId: plan.planId }
+    expect((await call(confirm, false, await prepare(confirm))).ok).toBe(true)
+    const request = { action: 'rollback', planId: plan.planId, opId: 'op', expectedEpoch: 1 }
+    return call(request, false, await prepare(request))
+  }
+  return { services, principal, caller, proof, host, call, prepare, rollback, write, invalidate, revoke: () => revoke() }
+}
+
+describe('distribution v1 host', () => {
+  it('negotiates only matching native identity and never forwards static calls to the distribution store', async () => {
+    const { services, principal } = fixture()
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'aio-distribution-')))
+    const db = new DatabaseSync(':memory:')
+    const start = vi.fn(async (): Promise<never> => { throw Error('unexpected dispatch') })
+    const hosts = createWorkbenchPluginHosts({
+      root, session: randomUUID(), distribution: services, budget: new RootBudget(db),
+      current: (id, path) => id === scope.projectId && path === root,
+      canonicalRoot: () => root, projectRoots: () => [root], authorize: async () => {},
+      headless: { start, get: () => { throw Error('unexpected dispatch') } },
+      diagnostic: vi.fn(), emit: vi.fn(),
+    })
+    try {
+      const bridge = hosts.projectHost
+      if (!bridge) throw Error('project bridge unavailable')
+      const caller = { windowId: 'main', subject: 'tauri:main', source: 'tauri-workbench', deadline: Date.now() + 4000 }
+      const trusted = { ...caller, nativePrincipal: principal, requestId: randomUUID() }
+      const request = { ...scope, projectPath: root, action: 'list' }
+      const snapshot = vi.spyOn(services.store, 'snapshot')
+      expect(await bridge.handle('plugins:project-capabilities', [caller])).not.toHaveProperty('distributionV1')
+      expect(await bridge.handle('plugins:project-capabilities', [trusted])).toMatchObject({ distributionV1: true })
+      expect(await bridge.handle('plugins:static-packages', [request, caller])).toMatchObject({ ok: false })
+      expect(await bridge.handle(distributionChannel, [request, caller])).toMatchObject(denied)
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(await bridge.handle(distributionChannel, [request, trusted])).toMatchObject({ ok: true })
+      expect(snapshot).toHaveBeenCalledTimes(2)
+      expect(start).not.toHaveBeenCalled()
+    } finally {
+      hosts.projectHost?.close()
+      hosts.platformHost.close()
+      db.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('requires independent identity and rejects forged callers and legacy channel access before lookup', async () => {
+    const { services, host, caller, call, principal } = fixture()
+    const snapshot = vi.spyOn(services.store, 'snapshot')
+    const request = { ...scope, action: 'list' }
+    expect(projectChannels.has(distributionChannel)).toBe(true)
+    expect(projectChannels.has('plugins:distribution-v2')).toBe(false)
+    expect(host.available(caller)).toBe(true)
+    expect(await host.handle('plugins:static-packages', request, caller)).toMatchObject(denied)
+    expect(await host.handle(distributionChannel, request, { ...caller, subject: 'alice' })).toMatchObject(denied)
+    expect(await host.handle(distributionChannel, request, { ...caller, nativePrincipal: { ...principal, session: 'x' } }))
+      .toMatchObject(denied)
+    expect(await call({ ...request, principal })).toMatchObject(denied)
+    expect(await call({ ...request, grantId: 'other' })).toMatchObject(denied)
+    principal.subjectId = 'tauri:main'
+    expect(host.available(caller)).toBe(false)
+    services.resolvePrincipal = () => undefined
+    expect(await call(request)).toMatchObject(denied)
+    expect(snapshot).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'expired', 'changed epoch'])('rejects rollback with %s authentication', async failure => {
+    const { services, write, rollback, principal } = fixture('rollback')
+    const auth = vi.spyOn(services, 'reauthenticate').mockImplementation(async (p, projectInstance, action, planDigest, nonce) => {
+      if (failure === 'missing') return
+      if (failure === 'changed epoch') principal.authEpoch++
+      return { principal: p, projectInstance, root: '/one', action, planDigest, nonce,
+        reauthenticatedAt: Date.now(), expiresAt: Date.now() + (failure === 'expired' ? -1 : 1000) }
+    })
+    expect(await rollback()).toMatchObject(denied)
+    expect(auth).toHaveBeenCalledOnce()
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('burns a native challenge once, including a mismatched attempt', async () => {
+    const { call, prepare, proof } = fixture('repair')
+    const repair = { action: 'repair', sourceId: proof.sourceId, unbind: [proof.sha256] }
+    const first = await prepare(repair)
+    expect(await call({ ...repair, grantId: 'other' }, false, first)).toMatchObject(denied)
+    expect(await call(repair, false, first)).toMatchObject(denied)
+    const second = await prepare(repair)
+    expect(await call(repair, false, second)).toMatchObject({ ok: true, value: { proofs: [], locks: [] } })
+    expect(await call(repair, false, second)).toMatchObject(denied)
+  })
+
+  it('drops late results even if a revocation races the last snapshot', async () => {
+    const { services, revoke, invalidate, call } = fixture()
+    const snapshot = services.store.snapshot
+    let reads = 0
+    services.store.snapshot = async (...args) => {
+      const result = await snapshot(...args)
+      if (++reads === 2) revoke()
+      return result
+    }
+    expect(await call({ action: 'list' })).toMatchObject(denied)
+    expect(invalidate).toHaveBeenCalledOnce()
+  })
+
+  it('keeps handles session-bound and rejects high-risk contributions and dispatch channels', async () => {
+    const { call, principal, proof, write } = fixture()
+    const result = await call({ action: 'list' })
+    if (!result.ok) throw Error('list denied')
+    const [item] = (result.value as { items: { kind: string; handle: string }[] }).items
+    const action = item.kind === 'panel' ? 'openPanel' : item.kind === 'command' ? 'runCommand' : 'readSkill'
+    expect((await call({ action, handle: item.handle })).ok).toBe(true)
+    principal.session = 'other'
+    expect(await call({ action, handle: item.handle })).toMatchObject(denied)
+    Object.assign(proof.manifest.contributions[0], { permissions: ['shell'] })
+    expect(await call({ action: 'list' })).toMatchObject(denied)
+    for (const action of ['execute', 'workflow', 'connector', 'query']) expect(await call({ action })).toMatchObject(denied)
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('only queries unknown operations and suppresses foreign receipts and newly denied content', async () => {
+    const { services, call, write } = fixture()
+    for (const action of ['status', 'reconcile']) {
+      expect(await call({ action, opId: 'op' })).toMatchObject({ ok: true, value: { state: 'unknown' } })
+    }
+    const status = services.store.status
+    services.store.status = async (...args) => {
+      const result = await status(...args)
+      if (result.ok) result.value.intent.subjectId = 'other'
+      return result
+    }
+    expect(await call({ action: 'status', opId: 'op' })).toMatchObject(denied)
+    services.policy.checkRevocation = async () => ok({ state: 'deny' as const, rules: [], nextBoundary: Infinity })
+    expect(await call({ action: 'list' })).toMatchObject(denied)
+    expect(write).not.toHaveBeenCalled()
+  })
+})

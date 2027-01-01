@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import type { CapabilityLock, ResourcePackage } from './packages'
 import type { GrantedScope, ProjectReply } from './static-packages'
 
@@ -488,6 +487,15 @@ function rollout(item: unknown) {
   return token(row.rolloutId)
 }
 
+// Resolve lazily so browser bundles can import the request parser without a node:crypto import.
+function nodeCrypto(): typeof import('node:crypto') {
+  const crypto = (globalThis as typeof globalThis & {
+    process?: { getBuiltinModule?: (id: string) => unknown }
+  }).process?.getBuiltinModule?.('node:crypto')
+  check(crypto && typeof crypto === 'object', 'unavailable')
+  return crypto as typeof import('node:crypto')
+}
+
 export function parsePolicy(bytes: Uint8Array): Result<Policy> {
   return result('policy', () => {
     const value = json(bytes)
@@ -507,7 +515,7 @@ export function parsePolicy(bytes: Uint8Array): Result<Policy> {
       const der = Buffer.from(encoded, 'base64')
       check(der.length === 44 && der.toString('base64') === encoded &&
         der.subarray(0, 12).toString('hex') === '302a300506032b6570032100')
-      check(createHash('sha256').update(der).digest('hex') === key.keyId, 'integrity')
+      check(nodeCrypto().createHash('sha256').update(der).digest('hex') === key.keyId, 'integrity')
       return [key.sourceId, key.publisher, key.channel, key.keyId].join(':')
     }))
     unique(list(row.approvals, 256).map(entry => {

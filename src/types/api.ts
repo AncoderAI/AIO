@@ -7,6 +7,7 @@ import type { Capability, CapabilityLock } from '../../research/tauri-spike/cont
 import type { ProjectArtifactRequest, ProjectArtifactResponse } from '../../research/tauri-spike/contracts/plugins/project-artifacts'
 import type { HeadlessProvider, TerminalAgent } from '../../research/tauri-spike/contracts/plugins/providers'
 import type { ProjectGrantRequest, ProjectReply, StaticPackageRequest } from '../../research/tauri-spike/contracts/plugins/static-packages'
+import type { GrantedScope, ProjectGrantRequest, ProjectReply, StaticPackageRequest } from '../../research/tauri-spike/contracts/plugins/static-packages'
 import type { CodingActivity, CodingMessage } from './coding'
 import type { ScheduledTaskRecord } from './scheduled-tasks'
 import type { UsageQuery, UsageResult } from './usage'
@@ -46,6 +47,76 @@ export interface StaticPackageResults {
 
 export type PluginProjectInvalidation = { projectId: string }
 export type StaticPackagesChanged = PluginProjectInvalidation & { epoch: number }
+
+export type DistributionAction = 'preview' | 'confirm' | 'apply' | 'status' | 'list' | 'openPanel'
+  | 'runCommand' | 'readSkill' | 'repair' | 'promote' | 'rollback' | 'reconcile'
+// Mirrors contracts/plugins/distribution.ts without node-only imports. Renderer
+// types expose requests and results only; native confirmation stays in the host.
+export type DistributionRequest = GrantedScope & (
+  | { action: 'preview'; sourceId: string; releaseDigest: string; select?: Record<string, string> }
+  | { action: 'preview' | 'repair'; sourceId: string; unbind: string[] }
+  | { action: 'confirm'; planId: string }
+  | { action: 'apply' | 'promote' | 'rollback'; planId: string; opId: string; expectedEpoch: number }
+  | { action: 'status' | 'reconcile'; opId: string }
+  | { action: 'list'; cursor?: string }
+  | { action: 'openPanel' | 'runCommand' | 'readSkill'; handle: string }
+)
+export type DistributionError = 'invalid' | 'too_large' | 'denied' | 'integrity' | 'incompatible'
+  | 'stale' | 'conflict' | 'busy' | 'read_only' | 'unavailable' | 'timeout'
+export type DistributionReply<T> = { ok: true; value: T } | { ok: false; code: DistributionError; requestId: string }
+
+export interface DistributionPlan {
+  planId: string
+  epoch: number
+  diff: { bound: string[]; removed: string[]; retained: string[] }
+  stamp: {
+    domain: string; rootRevision: number; sequence: number; policyDigest: string
+    denyGeneration: number; authEpoch: number; epoch: number; expiresAt: number
+  }
+  digest: string
+  expiresAt: number
+  proofs: unknown[]
+  locks: unknown[]
+}
+export interface DistributionReceipt {
+  opId: string; epoch: number; auditId: string
+  bound: string[]; removed: string[]; retained: string[]
+}
+export interface DistributionOp {
+  intent: unknown
+  state: 'planned' | 'confirmed' | 'pending' | 'committed' | 'unknown' | 'aborted'
+  receipt?: DistributionReceipt
+}
+type DistributionIdentity = {
+  sourceId: string; publisher: string; id: string; version: string; digest: string
+}
+export type DistributionDegraded = Array<Capability & { consumer: string }>
+type DistributionText<K extends 'panel' | 'command' | 'skill'> = {
+  kind: K; key: string; digest: string; text: string; epoch: number
+}
+export interface DistributionList {
+  epoch: number
+  items: Array<DistributionIdentity & {
+    handle: string; key: string; kind: 'panel' | 'command' | 'skill'; contributionId: string
+    degraded: DistributionDegraded
+  }>
+  next?: string
+}
+export interface DistributionResults {
+  preview: DistributionPlan
+  confirm: DistributionPlan
+  apply: DistributionReceipt
+  promote: DistributionReceipt
+  rollback: DistributionReceipt
+  repair: DistributionPlan
+  status: DistributionOp
+  reconcile: DistributionOp
+  list: DistributionList
+  openPanel: DistributionText<'panel'>
+  runCommand: DistributionText<'command'> & { auditId: string }
+  readSkill: DistributionText<'skill'>
+}
+export type DistributionChanged = PluginProjectInvalidation & { epoch: number }
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type WorkspaceView = 'memory' | 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
@@ -1731,6 +1802,9 @@ export interface PrimeWorkApi {
     projectGrants?<R extends ProjectGrantRequest>(input: R): Promise<ProjectReply<ProjectGrantResults[R['action']]>>
     staticPackages?<R extends StaticPackageRequest>(input: R): Promise<ProjectReply<StaticPackageResults[R['action']]>>
     projectArtifacts?<R extends ProjectArtifactRequest>(input: R): Promise<ProjectArtifactResponse<R['action']>>
+    distributionV1?<R extends DistributionRequest>(input: R): Promise<DistributionReply<DistributionResults[R['action']]>>
+    onDistributionChanged?(callback: (event: DistributionChanged) => void): () => void
+    onDistributionInvalidated?(callback: () => void): () => void
     onProjectGrantsInvalidated?(callback: (event: PluginProjectInvalidation) => void): () => void
     onStaticPackagesChanged?(callback: (event: StaticPackagesChanged) => void): () => void
     onStaticPackagesInvalidated?(callback: () => void): () => void

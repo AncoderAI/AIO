@@ -2,6 +2,7 @@ import { runHeadlessTask } from '../../src/lib/headless-task'
 import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import { parseDistributionRequest } from './contracts/plugins/distribution'
 import { parseProjectArtifactRequest } from './contracts/plugins/project-artifacts'
 import { parseProjectGrantRequest, parseStaticPackageRequest } from './contracts/plugins/static-packages'
 
@@ -57,6 +58,8 @@ const domainNames: Record<DesktopDomain, string> = {
 }
 
 const eventMethods = new Map<string, string>([
+  ['plugins.onDistributionChanged', 'plugins:distribution-changed'],
+  ['plugins.onDistributionInvalidated', 'plugins:distribution-invalidated'],
   ['plugins.onProjectGrantsInvalidated', 'plugins:project-grants-invalidated'],
   ['plugins.onStaticPackagesChanged', 'plugins:static-packages-changed'],
   ['plugins.onStaticPackagesInvalidated', 'plugins:static-packages-invalidated'],
@@ -88,10 +91,12 @@ function request<T>(channel: string, args: unknown[]): Promise<T> {
   return tauri.core.invoke<T>('desktop_request', { channel, args })
 }
 
+const distributionChannel = 'plugins:distribution-v1'
 const projectMethods = new Map([
   ['projectGrants', 'plugins:project-grants'],
   ['staticPackages', 'plugins:static-packages'],
   ['projectArtifacts', 'plugins:project-artifacts'],
+  ['distributionV1', distributionChannel],
 ])
 const available = new Set<string>()
 
@@ -116,20 +121,36 @@ async function negotiateProjectMethods() {
   }
 }
 
+const distributionCodes = new Set([
+  'invalid', 'too_large', 'denied', 'integrity', 'incompatible', 'stale',
+  'conflict', 'busy', 'read_only', 'unavailable', 'timeout',
+])
+const distributionConfirmActions = ['confirm', 'apply', 'promote', 'rollback', 'repair']
+
 async function projectCall(channel: string, args: unknown[]) {
   const requestId = crypto.randomUUID()
   const failure = (code: string) => ({ ok: false, code, requestId })
   if (args.length !== 1) return failure('invalid')
   let input
-  try {
-    input = channel === 'plugins:project-grants' ? parseProjectGrantRequest(args[0])
-      : channel === 'plugins:static-packages' ? parseStaticPackageRequest(args[0])
-      : parseProjectArtifactRequest(args[0])
-  } catch (error) {
-    return failure(error instanceof Error && error.message === 'too_large' ? 'too_large' : 'invalid')
+  if (channel === distributionChannel) {
+    const parsed = parseDistributionRequest(args[0])
+    // Extra fields such as a renderer-supplied confirmation are rejected here.
+    if (!parsed.ok) return failure(parsed.code)
+    input = parsed.value
+  } else {
+    try {
+      input = channel === 'plugins:project-grants' ? parseProjectGrantRequest(args[0])
+        : channel === 'plugins:static-packages' ? parseStaticPackageRequest(args[0])
+        : parseProjectArtifactRequest(args[0])
+    } catch (error) {
+      return failure(error instanceof Error && error.message === 'too_large' ? 'too_large' : 'invalid')
+    }
   }
   try {
-    if (['request', 'apply', 'export', 'append'].includes(input.action)) {
+    const needsConfirm = channel === distributionChannel
+      ? distributionConfirmActions.includes(input.action)
+      : ['request', 'apply', 'export', 'append'].includes(input.action)
+    if (needsConfirm) {
       // No token crosses this boundary. Only the native host can attach proof.
       const result = await request<unknown>('plugins:project-confirm', [channel, input, requestId])
       if (result !== null) return failure('denied')
@@ -138,25 +159,29 @@ async function projectCall(channel: string, args: unknown[]) {
     if (!reply || typeof reply !== 'object' || !('ok' in reply)) return failure('unavailable')
     if (reply.ok === false && 'code' in reply && typeof reply.code === 'string'
       && 'requestId' in reply && typeof reply.requestId === 'string') {
+      if (channel === distributionChannel && !distributionCodes.has(reply.code)) return failure('unavailable')
       return { ok: false, code: reply.code, requestId: reply.requestId }
     }
     if (reply.ok !== true || !('value' in reply) || !reply.value || typeof reply.value !== 'object') {
       return failure('unavailable')
     }
     const { value } = reply
-    if (input.action === 'request' && (!('grantId' in value) || typeof value.grantId !== 'string'
-      || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.grantId) || !('expiresAt' in value)
-      || typeof value.expiresAt !== 'number' || !Number.isSafeInteger(value.expiresAt)
-      || value.expiresAt <= Date.now())) return failure('denied')
-    if (input.action === 'revoke' && (!('revoked' in value) || value.revoked !== true)) return failure('denied')
+    if (channel === 'plugins:project-grants' && input.action === 'request'
+      && (!('grantId' in value) || typeof value.grantId !== 'string'
+        || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.grantId) || !('expiresAt' in value)
+        || typeof value.expiresAt !== 'number' || !Number.isSafeInteger(value.expiresAt)
+        || value.expiresAt <= Date.now())) return failure('denied')
+    if (channel === 'plugins:project-grants' && input.action === 'revoke'
+      && (!('revoked' in value) || value.revoked !== true)) return failure('denied')
     return { ok: true, value }
   } catch (error) {
-    const code = String(error)
+    const raw = String(error)
     const allowed = [
       'invalid', 'busy', 'denied', 'timeout', 'too_large', 'stale',
-      'conflict', 'integrity', 'read_only', 'unavailable', 'isolated',
+      'conflict', 'integrity', 'read_only', 'unavailable', 'isolated', 'incompatible',
     ]
-    return failure(allowed.includes(code) ? code : 'unavailable')
+    const code = allowed.includes(raw) ? raw : 'unavailable'
+    return failure(channel === distributionChannel && !distributionCodes.has(code) ? 'unavailable' : code)
   }
 }
 
@@ -414,12 +439,13 @@ function domainApi(domain: DesktopDomain): object {
       const eventName = eventMethods.get(domain + '.' + property)
       if (eventName) {
         return (callback: (payload: unknown) => void) => subscribe(eventName, (payload) => {
-          if (eventName === 'plugins:static-packages-invalidated') callback(undefined)
+          if (eventName === 'plugins:static-packages-invalidated'
+            || eventName === 'plugins:distribution-invalidated') callback(undefined)
           else if (eventName.startsWith('plugins:')) {
             if (!payload || typeof payload !== 'object' || !('projectId' in payload)
               || typeof payload.projectId !== 'string' || !payload.projectId.trim()) return
             const { projectId } = payload
-            if (eventName === 'plugins:static-packages-changed') {
+            if (eventName === 'plugins:static-packages-changed' || eventName === 'plugins:distribution-changed') {
               if ('epoch' in payload && typeof payload.epoch === 'number' && Number.isSafeInteger(payload.epoch)
                 && payload.epoch >= 0) callback({ projectId, epoch: payload.epoch })
             } else callback({ projectId })

@@ -180,6 +180,8 @@ describe('PluginProjectView project plugins', () => {
         onStaticPackagesInvalidated: subscribe('staticInvalidated'),
         onProjectArtifactsChanged: subscribe('artifactChanged'),
         onProjectArtifactsInvalidated: subscribe('artifactInvalidated'),
+        onDistributionChanged: subscribe('distributionChanged'),
+        onDistributionInvalidated: subscribe('distributionInvalidated'),
       },
     }
   }
@@ -776,6 +778,274 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).toContain('panel-mark')
   })
 
+  const distributionItem = {
+    sourceId: 'lab', publisher: 'pub', id: 'pack', version: '1.0.0', digest: 'f'.repeat(64),
+    handle: 'dist-handle', key: 'dist-panel', kind: 'panel' as const,
+    contributionId: 'dist-panel-id', degraded: [],
+  }
+  const distributionPlan = () => ({
+    planId: 'dist-plan-1', epoch: 2, diff: { bound: ['lab'], removed: [], retained: [] },
+    stamp: {
+      domain: 'main', rootRevision: 1, sequence: 1, policyDigest: DIGEST,
+      denyGeneration: 0, authEpoch: 0, epoch: 2, expiresAt: Date.now() + 60_000,
+    },
+    digest: DIGEST, expiresAt: Date.now() + 60_000, proofs: [], locks: [],
+  })
+  const distributionReceipt = (opId: string) => ({
+    opId, epoch: 3, auditId: 'audit-dist', bound: ['lab'], removed: [], retained: [],
+  })
+
+  it('does not fall back to the old static package channel when distributionV1 is missing', async () => {
+    const staticApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'list') return { ok: true, value: { epoch: 1, items: [staticItem('panel', 'static-only')] } }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({ projectGrants: grantMock(), staticPackages: staticApi, ...eventBus().handlers })
+    await authorize(['manage', 'discover'])
+    const distribution = [...container.querySelectorAll('section')]
+      .find(section => section.querySelector('h3')?.textContent?.trim() === 'Distribution')
+    expect(distribution?.textContent).toContain('Unavailable or unsupported by this desktop version')
+    expect(distribution?.querySelector('button')).toBeNull()
+    expect(staticApi).not.toHaveBeenCalled()
+
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview') return { ok: true, value: distributionPlan() }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await resetProject()
+    await renderProject({ projectGrants: grantMock(), staticPackages: staticApi, distributionV1: distApi, ...eventBus().handlers })
+    await authorize(['manage'])
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'preview', sourceId: 'lab', releaseDigest: DIGEST })
+    expect(staticApi).not.toHaveBeenCalled()
+  })
+
+  it('runs distribution actions on the new channel and clears each panel domain independently', async () => {
+    const events = eventBus()
+    const staticApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'list') return { ok: true, value: { epoch: 2, items: [staticItem('panel', 'panel-mark')] } }
+      if (input.action === 'openPanel') return { ok: true, value: { kind: 'panel', key: 'panel-mark', digest: 'c'.repeat(64), text: 'PANEL-OUTPUT', epoch: 2 } }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    const artifactApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'list') return { ok: true, value: { items: [artifactItem] } }
+      if (input.action === 'get') return { ok: true, value: artifactDetail }
+      if (input.action === 'verify') return { ok: true, value: verification }
+      if (input.action === 'export') return { ok: true, value: { projectId: 'p1', ...VERSION, format: 'json', mediaType: 'application/json', content: 'EXPORTED-BODY' } }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview' || input.action === 'confirm' || input.action === 'repair') {
+        return { ok: true, value: distributionPlan() }
+      }
+      if (input.action === 'apply' || input.action === 'promote' || input.action === 'rollback') {
+        return { ok: true, value: distributionReceipt(String(input.opId)) }
+      }
+      if (input.action === 'status' || input.action === 'reconcile') {
+        return { ok: true, value: { intent: {}, state: 'committed', receipt: distributionReceipt(String(input.opId)) } }
+      }
+      if (input.action === 'list') {
+        if (input.cursor === 'dist-next') return { ok: true, value: { epoch: 2, items: [{ ...distributionItem, handle: 'dist-handle-2', key: 'dist-skill', kind: 'skill' }] } }
+        return { ok: true, value: { epoch: 2, items: [distributionItem], next: 'dist-next' } }
+      }
+      if (input.action === 'openPanel') return { ok: true, value: { kind: 'panel', key: 'dist-panel', digest: 'e'.repeat(64), text: 'DIST-OUTPUT', epoch: 2 } }
+      if (input.action === 'runCommand') return { ok: true, value: { kind: 'command', key: 'dist-panel', digest: 'e'.repeat(64), text: 'DIST-MANUAL', epoch: 2, auditId: 'audit-88' } }
+      if (input.action === 'readSkill') return { ok: true, value: { kind: 'skill', key: 'dist-skill', digest: 'e'.repeat(64), text: 'DIST-SKILL', epoch: 2 } }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({
+      projectGrants: grantMock(), staticPackages: staticApi, projectArtifacts: artifactApi,
+      distributionV1: distApi, ...events.handlers,
+    })
+    await authorize(['manage', 'discover', 'openPanel', 'artifact.read', 'artifact.export'], {
+      objects: JSON.stringify([VERSION]), format: 'json',
+    })
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'preview', sourceId: 'lab', releaseDigest: DIGEST })
+    expect(container.textContent).toContain('dist-plan-1')
+    await click(button('Confirm plan'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'confirm', planId: 'dist-plan-1' })
+    await click(button('Apply distribution'))
+    const applyCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'apply')![0] as Record<string, unknown>
+    expect(applyCall).toMatchObject({ ...SCOPE, action: 'apply', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(applyCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(container.textContent).toContain('audit-dist')
+    await click(button('Check distribution status'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'status', opId: applyCall.opId })
+    expect(container.textContent).toContain('committed')
+    await click(button('Reconcile'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'reconcile', opId: applyCall.opId })
+
+    await click(button('Refresh distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'list' })
+    expect(container.textContent).toContain('dist-handle')
+    await click(button('Load more distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'list', cursor: 'dist-next' })
+    expect(container.textContent).toContain('dist-handle-2')
+    await click(button('Open distribution panel'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'openPanel', handle: 'dist-handle' })
+    expect(container.textContent).toContain('DIST-OUTPUT')
+
+    await click(button('Refresh packages'))
+    await click(button('Open panel'))
+    await click(button('Refresh artifacts'))
+    await click(button('Read details'))
+    await click(button('Verify integrity'))
+    await click(button('Confirm read-only export'))
+    expect(container.textContent).toContain('PANEL-OUTPUT')
+    expect(container.textContent).toContain('EXPORTED-BODY')
+
+    await events.fire('distributionChanged', { projectId: 'other', epoch: 9 })
+    expect(container.textContent).toContain('DIST-OUTPUT')
+    expect(container.textContent).toContain('EXPORTED-BODY')
+    await events.fire('distributionChanged', { projectId: 'p1', epoch: 9 })
+    expect(container.textContent).not.toContain('DIST-OUTPUT')
+    expect(container.textContent).not.toContain('dist-handle')
+    expect(container.textContent).toContain('PANEL-OUTPUT')
+    expect(container.textContent).toContain('EXPORTED-BODY')
+
+    await click(button('Refresh distribution'))
+    await click(button('Open distribution panel'))
+    expect(container.textContent).toContain('DIST-OUTPUT')
+    await events.fire('distributionInvalidated')
+    expect(container.textContent).not.toContain('DIST-OUTPUT')
+    expect(container.textContent).not.toContain('dist-handle')
+    expect(container.textContent).not.toContain('dist-plan-1')
+    expect(container.textContent).toContain('PANEL-OUTPUT')
+    expect(container.textContent).toContain('EXPORTED-BODY')
+    expect(container.textContent).toContain('grant-1')
+
+    await click(button('Refresh distribution'))
+    await click(button('Open distribution panel'))
+    await events.fire('staticInvalidated')
+    expect(container.textContent).not.toContain('PANEL-OUTPUT')
+    expect(container.textContent).not.toContain('panel-mark')
+    expect(container.textContent).toContain('DIST-OUTPUT')
+    expect(container.textContent).toContain('EXPORTED-BODY')
+    expect(container.textContent).toContain('grant-1')
+
+    await events.fire('artifactInvalidated', { projectId: 'p1' })
+    expect(container.textContent).not.toContain('EXPORTED-BODY')
+    expect(container.textContent).not.toContain('{"summary":"Reviewed"}')
+    expect(container.textContent).toContain('DIST-OUTPUT')
+    expect(container.textContent).toContain('grant-1')
+  })
+
+  it('maps repair, promote, rollback, runCommand and readSkill without legacy static packages', async () => {
+    const events = eventBus()
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview' || input.action === 'confirm' || input.action === 'repair') {
+        return { ok: true, value: distributionPlan() }
+      }
+      if (input.action === 'apply' || input.action === 'promote' || input.action === 'rollback') {
+        return { ok: true, value: distributionReceipt(String(input.opId)) }
+      }
+      if (input.action === 'list') {
+        return { ok: true, value: { epoch: 2, items: [
+          { ...distributionItem, handle: 'cmd-handle', key: 'dist-command', kind: 'command', contributionId: 'cmd-id' },
+          { ...distributionItem, handle: 'skill-handle', key: 'dist-skill', kind: 'skill', contributionId: 'skill-id' },
+        ] } }
+      }
+      if (input.action === 'runCommand') {
+        return { ok: true, value: { kind: 'command', key: 'dist-command', digest: 'e'.repeat(64), text: 'DIST-MANUAL', epoch: 2, auditId: 'audit-77' } }
+      }
+      if (input.action === 'readSkill') {
+        return { ok: true, value: { kind: 'skill', key: 'dist-skill', digest: 'e'.repeat(64), text: 'DIST-SKILL', epoch: 2 } }
+      }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({ projectGrants: grantMock(), distributionV1: distApi, ...events.handlers })
+    expect(container.textContent).toContain('Unavailable or unsupported by this desktop version')
+    const manageLabel = [...container.querySelectorAll('label')].find(label => label.textContent?.includes('manage'))
+    expect(manageLabel?.textContent).toContain('Manage distribution')
+    await authorize(['manage', 'discover', 'openPanel', 'runCommand', 'readSkill'])
+
+    await click(button('Refresh distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'list' })
+    await click(button('View distribution instructions'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'runCommand', handle: 'cmd-handle' })
+    expect(container.textContent).toContain('DIST-MANUAL')
+    expect(container.textContent).toContain('audit-77')
+    await click(button('Read distribution skill'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'readSkill', handle: 'skill-handle' })
+    expect(container.textContent).toContain('DIST-SKILL')
+    expect(container.textContent).not.toContain('DIST-MANUAL')
+
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await change(control('Repair unbind digests'), DIGEST)
+    await click(button('Repair distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'repair', sourceId: 'lab', unbind: [DIGEST] })
+    expect(container.textContent).toContain('dist-plan-1')
+
+    await click(button('Confirm plan'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'confirm', planId: 'dist-plan-1' })
+    await click(button('Promote'))
+    const promoteCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'promote')![0] as Record<string, unknown>
+    expect(promoteCall).toMatchObject({ ...SCOPE, action: 'promote', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(promoteCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(container.textContent).toContain('audit-dist')
+
+    await click(button('Preview distribution'))
+    await click(button('Confirm plan'))
+    await click(button('Rollback'))
+    const rollbackCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'rollback')![0] as Record<string, unknown>
+    expect(rollbackCall).toMatchObject({ ...SCOPE, action: 'rollback', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(rollbackCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(rollbackCall.opId).not.toBe(promoteCall.opId)
+    expect(container.textContent).not.toContain('dist-plan-1')
+  })
+
+  it('drops late distribution results after invalidation or a matching change event', async () => {
+    const events = eventBus()
+    const latePanel = deferred<{ ok: true; value: { kind: 'panel'; key: string; digest: string; text: string; epoch: number } }>()
+    const latePreview = deferred<{ ok: true; value: ReturnType<typeof distributionPlan> }>()
+    let previewCount = 0
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'list') return { ok: true, value: { epoch: 2, items: [distributionItem] } }
+      if (input.action === 'openPanel') return latePanel.promise
+      if (input.action === 'preview') {
+        previewCount += 1
+        return previewCount === 1 ? latePreview.promise : { ok: true, value: { ...distributionPlan(), planId: 'dist-plan-2' } }
+      }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({ projectGrants: grantMock(), staticPackages: vi.fn(), distributionV1: distApi, ...events.handlers })
+    await authorize(['manage', 'discover', 'openPanel'])
+    await click(button('Refresh distribution'))
+    await click(button('Open distribution panel'))
+    expect(container.textContent).toContain('Waiting for the host')
+    await events.fire('distributionInvalidated')
+    expect(container.textContent).not.toContain('Waiting for the host')
+    expect(container.textContent).not.toContain('dist-handle')
+    await act(async () => {
+      latePanel.resolve({ ok: true, value: { kind: 'panel', key: 'dist-panel', digest: 'e'.repeat(64), text: 'LATE-DIST-OUTPUT', epoch: 2 } })
+      await latePanel.promise
+      await Promise.resolve()
+    })
+    expect(container.textContent).not.toContain('LATE-DIST-OUTPUT')
+    expect(container.textContent).toContain('grant-1')
+
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    expect(container.textContent).toContain('Waiting for the host')
+    await events.fire('distributionChanged', { projectId: 'p1', epoch: 3 })
+    expect(container.textContent).not.toContain('Waiting for the host')
+    await act(async () => {
+      latePreview.resolve({ ok: true, value: { ...distributionPlan(), planId: 'late-plan' } })
+      await latePreview.promise
+      await Promise.resolve()
+    })
+    expect(container.textContent).not.toContain('late-plan')
+    await click(button('Preview distribution'))
+    expect(container.textContent).toContain('dist-plan-2')
+  })
+
   it('clears static panel state and pending work on invalidation without touching grant or artifact panel', async () => {
     const events = eventBus()
     const grants = grantMock()
@@ -876,16 +1146,23 @@ describe('workbench renderer project capabilities', () => {
     expect(typeof full.prime.plugins.projectGrants).toBe('function')
     expect(typeof full.prime.plugins.staticPackages).toBe('function')
     expect(full.prime.plugins.projectArtifacts).toBeUndefined()
+    expect(full.prime.plugins.distributionV1).toBeUndefined()
     expect(full.listen).not.toHaveBeenCalled()
+
+    const distribution = await loadRenderer({ caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true } })
+    expect(typeof distribution.prime.plugins.distributionV1).toBe('function')
+    expect(distribution.prime.plugins.staticPackages).toBeUndefined()
 
     const legacy = await loadRenderer({ caps: {} })
     expect(legacy.prime.plugins.projectGrants).toBeUndefined()
     expect(legacy.prime.plugins.staticPackages).toBeUndefined()
     expect(legacy.prime.plugins.projectArtifacts).toBeUndefined()
+    expect(legacy.prime.plugins.distributionV1).toBeUndefined()
 
-    const noBridge = await loadRenderer({ caps: { v: 1, nativeBridge: false, projectGrants: true, staticPackages: true, projectArtifacts: true } })
+    const noBridge = await loadRenderer({ caps: { v: 1, nativeBridge: false, projectGrants: true, staticPackages: true, projectArtifacts: true, distributionV1: true } })
     expect(noBridge.prime.plugins.projectGrants).toBeUndefined()
     expect(noBridge.prime.plugins.projectArtifacts).toBeUndefined()
+    expect(noBridge.prime.plugins.distributionV1).toBeUndefined()
   })
 
   it('requires native confirmation before request/apply/export/append and preserves failure codes', async () => {
@@ -973,7 +1250,7 @@ describe('workbench renderer project capabilities', () => {
 
   it('subscribes to the exact desktop event names and validates payloads', async () => {
     const renderer = await loadRenderer({
-      caps: { v: 1, nativeBridge: true, projectGrants: true, staticPackages: true, projectArtifacts: true },
+      caps: { v: 1, nativeBridge: true, projectGrants: true, staticPackages: true, projectArtifacts: true, distributionV1: true },
     })
     const cases: Array<[keyof PrimeWorkApi['plugins'], string, unknown, unknown]> = [
       ['onProjectGrantsInvalidated', 'plugins:project-grants-invalidated', { projectId: 'p1' }, { projectId: 'p1' }],
@@ -981,6 +1258,8 @@ describe('workbench renderer project capabilities', () => {
       ['onStaticPackagesInvalidated', 'plugins:static-packages-invalidated', {}, undefined],
       ['onProjectArtifactsChanged', 'plugins:project-artifacts-changed', { projectId: 'p1' }, { projectId: 'p1' }],
       ['onProjectArtifactsInvalidated', 'plugins:project-artifacts-invalidated', { projectId: 'p1' }, { projectId: 'p1' }],
+      ['onDistributionChanged', 'plugins:distribution-changed', { projectId: 'p1', epoch: 3 }, { projectId: 'p1', epoch: 3 }],
+      ['onDistributionInvalidated', 'plugins:distribution-invalidated', {}, undefined],
     ]
     for (const [method, eventName, payload, expected] of cases) {
       const callback = vi.fn()
@@ -996,5 +1275,75 @@ describe('workbench renderer project capabilities', () => {
       else expect(callback).toHaveBeenCalledWith(expected)
       unsubscribe()
     }
+
+    const invalid = vi.fn()
+    const unsubscribe = renderer.prime.plugins.onDistributionChanged!(invalid)
+    await Promise.resolve()
+    const listener = renderer.listeners.at(-1)!
+    listener({ payload: { event: 'plugins:distribution-changed', payload: { projectId: 'p1' } } })
+    listener({ payload: { event: 'plugins:distribution-changed', payload: { projectId: ' ', epoch: 1 } } })
+    listener({ payload: { event: 'plugins:distribution-changed', payload: { projectId: 'p1', epoch: -1 } } })
+    expect(invalid).not.toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  it('strictly parses distribution v1 requests, gates native confirmation, and keeps host-only credentials', async () => {
+    const value = { planId: 'plan-1', epoch: 1 }
+    const renderer = await loadRenderer({
+      caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true },
+      channel: () => ({ ok: true, value }),
+    })
+    const distribution = renderer.prime.plugins.distributionV1!
+    const scope = { v: 1 as const, projectId: 'p1', projectPath: '/repo', grantId: 'g1' }
+    renderer.invoke.mockClear()
+    const preview = { ...scope, action: 'preview' as const, sourceId: 'lab', releaseDigest: DIGEST }
+    await expect(distribution(preview)).resolves.toEqual({ ok: true, value })
+    expect(renderer.invoke.mock.calls.map((item) => (item[1] as RendererInvokeArgs).channel))
+      .toEqual(['plugins:distribution-v1'])
+
+    const gated = [
+      { ...scope, action: 'confirm' as const, planId: 'plan-1' },
+      { ...scope, action: 'apply' as const, planId: 'plan-1', opId: 'op-1', expectedEpoch: 1 },
+      { ...scope, action: 'promote' as const, planId: 'plan-1', opId: 'op-2', expectedEpoch: 1 },
+      { ...scope, action: 'rollback' as const, planId: 'plan-1', opId: 'op-3', expectedEpoch: 1 },
+      { ...scope, action: 'repair' as const, sourceId: 'lab', unbind: [DIGEST] },
+    ]
+    for (const input of gated) {
+      renderer.invoke.mockClear()
+      await expect(distribution(input)).resolves.toEqual({ ok: true, value })
+      const calls = renderer.invoke.mock.calls.map((item) => item[1] as RendererInvokeArgs)
+      expect(calls.map((item) => item.channel)).toEqual(['plugins:project-confirm', 'plugins:distribution-v1'])
+      expect(calls[0].args[0]).toBe('plugins:distribution-v1')
+      expect(calls[0].args[1]).toEqual(input)
+      expect(calls[1].args).toEqual([input, calls[0].args[2]])
+    }
+
+    renderer.invoke.mockClear()
+    const forged = (await distribution({
+      ...scope, action: 'apply', planId: 'plan-1', opId: 'op-1', expectedEpoch: 1,
+      confirmation: { nonce: 'forged' },
+    } as never)) as { ok: false; code: string; requestId: string }
+    expect(forged).toMatchObject({ ok: false, code: 'invalid', requestId: expect.any(String) })
+    expect(renderer.invoke).not.toHaveBeenCalled()
+
+    renderer.setConfirm(() => ({ approved: false }))
+    renderer.invoke.mockClear()
+    const denied = (await distribution({ ...scope, action: 'confirm', planId: 'plan-1' })) as { ok: false; code: string }
+    expect(denied).toMatchObject({ ok: false, code: 'denied' })
+    expect(renderer.invoke.mock.calls.map((item) => (item[1] as RendererInvokeArgs).channel))
+      .toEqual(['plugins:project-confirm'])
+    renderer.setConfirm(() => null)
+
+    let failedRequestId = ''
+    renderer.setChannel((_channel, _input, requestId) => {
+      failedRequestId = requestId
+      return { ok: false, code: 'incompatible', requestId }
+    })
+    await expect(distribution({ ...scope, action: 'status', opId: 'op-1' }))
+      .resolves.toEqual({ ok: false, code: 'incompatible', requestId: failedRequestId })
+    expect(failedRequestId).toMatch(REQUEST_ID)
+    renderer.setChannel((_channel, _input, requestId) => ({ ok: false, code: 'unexpected', requestId }))
+    await expect(distribution({ ...scope, action: 'list' }))
+      .resolves.toMatchObject({ ok: false, code: 'unavailable' })
   })
 })

@@ -504,6 +504,37 @@ describe('PluginsPage bundled capability controls', () => {
     expect(container.querySelector('[role="img"][aria-label="Externally managed oversized definition"]')).not.toBeNull()
   })
 
+  it('passes distributionV1 to the project plugin view without falling back to static packages', async () => {
+    const grants = vi.fn(async (input: { action: string }) => input.action === 'request'
+      ? { ok: true, value: { grantId: 'grant-1', expiresAt: Date.now() + 60_000 } }
+      : { ok: true, value: { revoked: true } }) as unknown as NonNullable<PrimeWorkApi['plugins']['projectGrants']>
+    const staticPackages = vi.fn() as unknown as NonNullable<PrimeWorkApi['plugins']['staticPackages']>
+    const distributionV1 = vi.fn() as unknown as NonNullable<PrimeWorkApi['plugins']['distributionV1']>
+    const render = async (distribution?: typeof distributionV1) => act(async () => {
+      root.render(<I18nProvider preference="en">
+        <PluginsPage harness="omp" skills={[]} warnings={[]} loading={false} projectId="a" activeProjectPath="/repo"
+          projectGrants={grants} staticPackages={staticPackages} distributionV1={distribution}
+          askUserEnabled browserEnabled onSetAskUserEnabled={vi.fn()} onSetBrowserEnabled={vi.fn()}
+          onOpenExternal={vi.fn()} onRefresh={vi.fn()} onInstall={vi.fn()} onInstallExtension={vi.fn()}
+          onConnectMcp={vi.fn()} onSetMcpEnabled={vi.fn()}/>
+      </I18nProvider>)
+    })
+    const distributionSection = () => [...container.querySelectorAll('section')]
+      .find(item => item.querySelector('h3')?.textContent?.trim() === 'Distribution')
+    const manageLabel = () => [...container.querySelectorAll('label')]
+      .find(label => label.textContent?.includes('manage'))
+
+    await render()
+    expect(distributionSection()?.textContent).toContain('Unavailable or unsupported by this desktop version')
+    expect(distributionSection()?.querySelector('button,input')).toBeNull()
+
+    await render(distributionV1)
+    expect(distributionSection()?.textContent).toContain('Request distribution access first.')
+    expect(manageLabel()?.textContent).toContain('Manage packages and distribution')
+    expect(staticPackages).not.toHaveBeenCalled()
+    expect(distributionV1).not.toHaveBeenCalled()
+  })
+
   it('only submits local stdio servers for OMP', async () => {
     const connect = vi.fn(async () => ({ ok: true, output: 'saved server' }))
     await act(async () => {

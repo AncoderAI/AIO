@@ -1,7 +1,10 @@
-import { FileText, Package, ShieldCheck } from 'lucide-react'
+import { FileText, Layers, Package, ShieldCheck } from 'lucide-react'
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
-import type { PluginProjectInvalidation, PrimeWorkApi, ProjectGrantResults, StaticPackageResults } from '@/types/api'
+import type {
+  DistributionList, DistributionOp, DistributionPlan, DistributionReceipt, DistributionRequest,
+  DistributionResults, PluginProjectInvalidation, PrimeWorkApi, ProjectGrantResults, StaticPackageResults,
+} from '@/types/api'
 import type { ArtifactExportFormat } from '../../research/tauri-spike/contracts/plugins/platform-workflows'
 import {
   parseProjectArtifactDraft, ProjectArtifactError, type ProjectArtifactResults,
@@ -13,9 +16,9 @@ import {
 import './PluginProjectView.css'
 
 export type ProjectPluginApi = Pick<PrimeWorkApi['plugins'],
-  'projectGrants' | 'staticPackages' | 'projectArtifacts' | 'onProjectGrantsInvalidated' |
+  'projectGrants' | 'staticPackages' | 'projectArtifacts' | 'distributionV1' | 'onProjectGrantsInvalidated' |
   'onStaticPackagesChanged' | 'onStaticPackagesInvalidated' | 'onProjectArtifactsChanged' |
-  'onProjectArtifactsInvalidated'>
+  'onProjectArtifactsInvalidated' | 'onDistributionChanged' | 'onDistributionInvalidated'>
 
 type Grant = ProjectGrantResults['request'] & { operations: ProjectOperation[]; artifactScope?: ArtifactScope }
 type SessionProps = ProjectPluginApi & ProjectScope & { zh: boolean }
@@ -32,6 +35,7 @@ function failure(code: string, zh: boolean) {
     case 'stale': return zh ? '请求已失效，请重新预览或刷新。' : 'Request expired. Preview again or refresh.'
     case 'conflict': return zh ? '版本冲突，请刷新后核对。' : 'Version conflict. Refresh and review.'
     case 'integrity': return zh ? '完整性校验失败。' : 'Integrity check failed.'
+    case 'incompatible': return zh ? '宿主与包接口不兼容。' : 'Incompatible host interfaces.'
     case 'read_only': return zh ? '当前存储只读。' : 'Storage is read-only.'
     case 'busy': return zh ? '宿主繁忙，请稍后操作。' : 'Host busy. Try again later.'
     case 'timeout': return zh ? '宿主请求超时（5 秒），请核对操作状态。' : 'Host request timed out (5 seconds). Check operation status.'
@@ -97,14 +101,15 @@ export function PluginProjectView(props: ProjectPluginApi & { projectId?: string
       ? <p role="status">{zh ? '请先选择项目。' : 'Select a project first.'}</p>
       : !props.projectGrants
         ? <p role="status">{failure('unavailable', zh)}</p>
-        : <ProjectSession key={JSON.stringify([projectId, projectPath, !!props.staticPackages, !!props.projectArtifacts])}
+        : <ProjectSession key={JSON.stringify([projectId, projectPath, !!props.staticPackages, !!props.projectArtifacts, !!props.distributionV1])}
             {...props} v={1} projectId={projectId} projectPath={projectPath} zh={zh}/>}
   </section>
 }
 
 function ProjectSession(props: SessionProps) {
-  const { projectId, projectPath, zh, projectGrants, staticPackages, projectArtifacts,
-    onProjectGrantsInvalidated, onStaticPackagesInvalidated, onProjectArtifactsInvalidated } = props
+  const { projectId, projectPath, zh, projectGrants, staticPackages, projectArtifacts, distributionV1,
+    onProjectGrantsInvalidated, onStaticPackagesInvalidated, onProjectArtifactsInvalidated,
+    onDistributionChanged, onDistributionInvalidated } = props
   const project: ProjectScope = { v: 1, projectId, projectPath }
   const [grant, setGrant] = useState<Grant>()
   const [generation, setGeneration] = useState(0)
@@ -112,6 +117,7 @@ function ProjectSession(props: SessionProps) {
   const mounted = useRef(false)
   const staticChange = useRef<ChangeHandler['current']>(undefined)
   const artifactChange = useRef<ChangeHandler['current']>(undefined)
+  const distributionChange = useRef<ChangeHandler['current']>(undefined)
   const live = () => mounted.current && epoch.current === generation && (!grant || grant.expiresAt > Date.now())
   const request = useRequest(live)
   const { discardPending } = request
@@ -133,15 +139,17 @@ function ProjectSession(props: SessionProps) {
       onProjectGrantsInvalidated?.(event => { if (applies(event)) invalidate() }),
       onStaticPackagesInvalidated?.(() => { if (mounted.current) staticChange.current?.('invalidated') }),
       onProjectArtifactsInvalidated?.(event => { if (applies(event)) artifactChange.current?.('invalidated') }),
+      onDistributionInvalidated?.(() => { if (mounted.current) distributionChange.current?.('invalidated') }),
       onStaticPackagesChanged?.(event => { if (applies(event)) staticChange.current?.('changed') }),
       onProjectArtifactsChanged?.(event => { if (applies(event)) artifactChange.current?.('changed') }),
+      onDistributionChanged?.(event => { if (applies(event)) distributionChange.current?.('changed') }),
     ]
     return () => {
       mounted.current = false
       for (const unsubscribe of off) unsubscribe?.()
     }
   }, [invalidate, onProjectGrantsInvalidated, onStaticPackagesInvalidated, onProjectArtifactsInvalidated,
-    onStaticPackagesChanged, onProjectArtifactsChanged, projectId])
+    onDistributionInvalidated, onStaticPackagesChanged, onProjectArtifactsChanged, onDistributionChanged, projectId])
 
   useLayoutEffect(() => {
     if (!grant) return
@@ -170,7 +178,7 @@ function ProjectSession(props: SessionProps) {
           if (projectGrants) void request.run('revoke', () => projectGrants({ ...scope, action: 'revoke' }), () => invalidate())
         }}>{zh ? '撤销授权' : 'Revoke access'}</button></div>
       </> : <GrantForm key={generation} zh={zh} packages={!!staticPackages} artifacts={!!projectArtifacts}
-        authorize={authorize} request={request}/>}
+        distribution={!!distributionV1} authorize={authorize} request={request}/>}
       {request.busy === 'authorize' ? <p role="status">{zh ? '等待原生授权确认…' : 'Waiting for native authorization…'}</p>
         : <Feedback request={request} zh={zh}/>}
     </div>
@@ -191,14 +199,23 @@ function ProjectSession(props: SessionProps) {
                 api={projectArtifacts} changed={artifactChange} access={grant.artifactScope}/>
             : <p>{zh ? '请先申请成果授权。' : 'Request artifact access first.'}</p>}
       </section>
+      <section className="plugin-project__card">
+        <h3><Layers size={14} aria-hidden="true"/>{zh ? '分发' : 'Distribution'}</h3>
+        {!distributionV1 ? <p role="status">{failure('unavailable', zh)}</p>
+          : grant && scope && grant.operations.some(op => !op.startsWith('artifact.'))
+            ? <DistributionPanel key={grant.grantId} grant={grant} scope={scope} zh={zh} live={live}
+                api={distributionV1} changed={distributionChange}/>
+            : <p>{zh ? '请先申请分发授权。' : 'Request distribution access first.'}</p>}
+      </section>
     </div>
   </>
 }
 
-function GrantForm({ zh, packages, artifacts, authorize, request }: {
+function GrantForm({ zh, packages, artifacts, distribution, authorize, request }: {
   zh: boolean
   packages: boolean
   artifacts: boolean
+  distribution: boolean
   authorize: (operations: ProjectOperation[], scope?: ArtifactScope) => void
   request: ReturnType<typeof useRequest>
 }) {
@@ -213,9 +230,15 @@ function GrantForm({ zh, packages, artifacts, authorize, request }: {
   const needsDiscovery = operations.some(op => ['openPanel', 'runCommand', 'readSkill'].includes(op))
   const required = (op: ProjectOperation) => (op === 'artifact.read' && targeted) || (op === 'discover' && needsDiscovery)
   const choices: [ProjectOperation, string][] = []
-  if (packages) choices.push(['manage', zh ? '管理静态包' : 'Manage packages'], ['discover', zh ? '浏览贡献' : 'List contributions'],
-    ['openPanel', zh ? '查看面板' : 'View panels'], ['runCommand', zh ? '查看手动指令' : 'Read manual instructions'],
-    ['readSkill', zh ? '阅读技能' : 'Read skills'])
+  const pluginPanels = packages || distribution
+  if (pluginPanels) {
+    const manage = packages && distribution ? (zh ? '管理静态包与分发' : 'Manage packages and distribution')
+      : packages ? (zh ? '管理静态包' : 'Manage packages')
+      : zh ? '管理分发' : 'Manage distribution'
+    choices.push(['manage', manage], ['discover', zh ? '浏览贡献' : 'List contributions'],
+      ['openPanel', zh ? '查看面板' : 'View panels'], ['runCommand', zh ? '查看手动指令' : 'Read manual instructions'],
+      ['readSkill', zh ? '阅读技能' : 'Read skills'])
+  }
   if (artifacts) choices.push(['artifact.read', zh ? '读取成果' : 'Read artifacts'],
     ['artifact.export', zh ? '单次导出' : 'Export once'], ['artifact.append', zh ? '追加成果' : 'Append artifacts'])
 
@@ -265,7 +288,7 @@ function GrantForm({ zh, packages, artifacts, authorize, request }: {
       <p>{zh ? '可先读取列表，复制版本引用后撤销再申请。导出和已有成果追加均以数组第一项为目标，并附带读取权。'
         : 'List artifacts first, copy a version reference, then revoke and request again. Export and existing append both target the first array entry and include read access.'}</p>
     </>}
-    <p>{zh ? '查看静态贡献会同时申请浏览权。申请需要原生确认。' : 'Viewing contributions includes discovery. Requests require native confirmation.'}</p>
+    <p>{zh ? '查看静态或分发贡献会同时申请浏览权。申请需要原生确认。' : 'Viewing static or distribution contributions includes discovery. Requests require native confirmation.'}</p>
     <div><button type="button" className="button button--primary" disabled={!operations.length} onClick={submit}>
       {zh ? '申请授权' : 'Request access'}
     </button></div>
@@ -400,6 +423,205 @@ function StaticPanel({ grant, scope, zh, live, api, changed }: PanelProps & {
             void request.run(action, () => api({ ...scope, action, handle: item.handle }), setOutput)
           }}>{action === 'runCommand' ? zh ? '查看手动指令' : 'View manual instructions'
             : action === 'openPanel' ? zh ? '查看面板' : 'Open panel' : zh ? '阅读技能' : 'Read skill'}</button>}
+        </article>
+      })}
+      {output && <div role="status">
+        <strong>{output.key}</strong>
+        {output.kind === 'command' && <p>{zh ? '宿主返回的手动指令文本，未执行' : 'Manual instructions from host, no execution'} · auditId {output.auditId}</p>}
+        <pre>{output.text}</pre>
+      </div>}
+    </fieldset>
+  </>
+}
+
+const distributionId = /^[a-z][a-z0-9.-]{0,63}$/
+const distributionDigest = /^[0-9a-f]{64}$/
+const distributionToken = /^[a-zA-Z0-9_-]{1,128}$/
+type DistributionOutput = DistributionResults['openPanel' | 'runCommand' | 'readSkill']
+
+function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps & {
+  api: NonNullable<ProjectPluginApi['distributionV1']>
+}) {
+  const request = useRequest(live)
+  const { discardPending } = request
+  const [sourceId, setSourceId] = useState('')
+  const [releaseDigest, setReleaseDigest] = useState('')
+  const [select, setSelect] = useState('')
+  const [unbind, setUnbind] = useState('')
+  const [plan, setPlan] = useState<DistributionPlan>()
+  const [confirmed, setConfirmed] = useState('')
+  const [page, setPage] = useState<DistributionList>()
+  const [output, setOutput] = useState<DistributionOutput>()
+  const [opId, setOpId] = useState('')
+  const [status, setStatus] = useState<DistributionOp>()
+  const [receipt, setReceipt] = useState<DistributionReceipt>()
+  const discover = grant.operations.includes('discover')
+  const reset = useCallback(() => {
+    discardPending()
+    setPlan(undefined)
+    setConfirmed('')
+    setPage(undefined)
+    setOutput(undefined)
+    setReceipt(undefined)
+  }, [discardPending])
+  useLayoutEffect(() => {
+    changed.current = kind => {
+      reset()
+      if (kind === 'invalidated') {
+        setSourceId('')
+        setReleaseDigest('')
+        setSelect('')
+        setUnbind('')
+        setStatus(undefined)
+      }
+    }
+    return () => { changed.current = undefined }
+  }, [changed, reset])
+
+  function send<R extends DistributionRequest>(
+    input: R, kind: string, accept: (value: DistributionResults[R['action']]) => void,
+  ) {
+    void request.run(kind, () => api(input), accept)
+  }
+
+  function preview() {
+    if (!live() || request.busy) return
+    setPlan(undefined)
+    setConfirmed('')
+    const id = sourceId.trim()
+    const digest = releaseDigest.trim()
+    if (!distributionId.test(id) || !distributionDigest.test(digest)) return request.setError('invalid')
+    let choices: Record<string, string> | undefined
+    if (select.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(select)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+          || !Object.values(parsed).every(value => typeof value === 'string')) return request.setError('invalid')
+        choices = parsed as Record<string, string>
+      } catch {
+        return request.setError('invalid')
+      }
+    }
+    send({ ...scope, action: 'preview', sourceId: id, releaseDigest: digest,
+      ...(choices ? { select: choices } : {}) }, 'preview', value => setPlan(value))
+  }
+
+  function repair() {
+    if (!live() || request.busy) return
+    setPlan(undefined)
+    setConfirmed('')
+    const id = sourceId.trim()
+    const keys = unbind.trim().split(/[\s,]+/).filter(Boolean)
+    if (!distributionId.test(id) || !keys.length || !keys.every(key => distributionDigest.test(key))
+      || new Set(keys).size !== keys.length) return request.setError('invalid')
+    send({ ...scope, action: 'repair', sourceId: id, unbind: keys }, 'repair', value => setPlan(value))
+  }
+
+  function confirm() {
+    if (!plan || !live() || request.busy) return
+    const planId = plan.planId
+    setConfirmed('')
+    send({ ...scope, action: 'confirm', planId }, 'confirm', value => {
+      if (value.planId !== planId) return request.setError('denied')
+      setPlan(value)
+      setConfirmed(planId)
+    })
+  }
+
+  function commit(action: 'apply' | 'promote' | 'rollback') {
+    if (!plan || confirmed !== plan.planId || !live() || request.busy) return
+    const id = crypto.randomUUID()
+    setOpId(id)
+    setStatus(undefined)
+    setReceipt(undefined)
+    send({ ...scope, action, planId: plan.planId, opId: id, expectedEpoch: plan.epoch }, action, value => {
+      reset()
+      setReceipt(value)
+    })
+  }
+
+  function check(action: 'status' | 'reconcile') {
+    if (!opId || !live() || request.busy) return
+    setStatus(undefined)
+    send({ ...scope, action, opId }, action, value => setStatus(value))
+  }
+
+  function list(cursor?: string) {
+    if (!discover || !live() || request.busy) return
+    if (cursor && !distributionToken.test(cursor)) return request.setError('invalid')
+    setOutput(undefined)
+    if (!cursor) setPage(undefined)
+    send({ ...scope, action: 'list', ...(cursor ? { cursor } : {}) }, 'list', result => {
+      setPage(cursor && page?.epoch === result.epoch ? { ...result, items: [...page.items, ...result.items] } : result)
+    })
+  }
+
+  function readContribution(handle: string, action: 'openPanel' | 'runCommand' | 'readSkill') {
+    if (!live() || request.busy || !distributionToken.test(handle)) return
+    setOutput(undefined)
+    send({ ...scope, action, handle }, action, setOutput)
+  }
+
+  const contributionLabels = {
+    openPanel: zh ? '打开分发面板' : 'Open distribution panel',
+    runCommand: zh ? '查看分发指令' : 'View distribution instructions',
+    readSkill: zh ? '阅读分发技能' : 'Read distribution skill',
+  }
+  return <>
+    <Feedback request={request} zh={zh}/>
+    <fieldset disabled={!!request.busy}>
+      {grant.operations.includes('manage') && <>
+        <label>{zh ? '分发来源 ID' : 'Distribution source'}
+          <input type="text" value={sourceId} onChange={event => { setSourceId(event.target.value); setPlan(undefined); setConfirmed('') }}/>
+        </label>
+        <label>{zh ? '发布摘要（64 位十六进制）' : 'Release digest (64 hex)'}
+          <input type="text" value={releaseDigest} onChange={event => { setReleaseDigest(event.target.value); setPlan(undefined); setConfirmed('') }}/>
+        </label>
+        <label>{zh ? '依赖选择（可选 JSON 映射）' : 'Selections (optional JSON map)'}
+          <input type="text" value={select} onChange={event => { setSelect(event.target.value); setPlan(undefined); setConfirmed('') }}/>
+        </label>
+        <label>{zh ? '修复解绑摘要（可选，逗号分隔）' : 'Repair unbind digests (optional, comma separated)'}
+          <input type="text" value={unbind} onChange={event => { setUnbind(event.target.value); setPlan(undefined); setConfirmed('') }}/>
+        </label>
+        <div className="plugin-project__actions">
+          <button type="button" className="button" onClick={preview}>{zh ? '预览分发' : 'Preview distribution'}</button>
+          <button type="button" className="button" onClick={repair}>{zh ? '修复隔离' : 'Repair distribution'}</button>
+        </div>
+        {plan && <>
+          <Snapshot value={plan}/>
+          <div className="plugin-project__actions">
+            <button type="button" className="button" onClick={confirm}>{zh ? '确认计划' : 'Confirm plan'}</button>
+            {confirmed === plan.planId && <>
+              <button type="button" className="button" onClick={() => commit('apply')}>{zh ? '应用分发' : 'Apply distribution'}</button>
+              <button type="button" className="button" onClick={() => commit('promote')}>{zh ? '晋级' : 'Promote'}</button>
+              <button type="button" className="button" onClick={() => commit('rollback')}>{zh ? '回退' : 'Rollback'}</button>
+            </>}
+          </div>
+        </>}
+        {opId && <>
+          <p role="status">opId <code>{opId}</code> · {receipt ? zh ? '已提交' : 'Committed' : status ? status.state : zh ? '待核对' : 'Pending verification'}</p>
+          {receipt && <Snapshot value={receipt}/>}
+          {status && <Snapshot value={status}/>}
+          <div className="plugin-project__actions">
+            <button type="button" className="button" onClick={() => check('status')}>{zh ? '查询分发状态' : 'Check distribution status'}</button>
+            <button type="button" className="button" onClick={() => check('reconcile')}>{zh ? '对账' : 'Reconcile'}</button>
+          </div>
+        </>}
+      </>}
+      {discover && <div className="plugin-project__actions">
+        <button type="button" className="button" onClick={() => list()}>{zh ? '刷新分发' : 'Refresh distribution'}</button>
+        {page?.next && <button type="button" className="button" onClick={() => list(page.next)}>{zh ? '加载更多分发' : 'Load more distribution'}</button>}
+      </div>}
+      {page && <p role="status">epoch {page.epoch} · {page.items.length} {zh ? '项分发贡献' : 'distribution contributions'}</p>}
+      {page?.items.map(item => {
+        const action = contributionActions[item.kind]
+        return <article key={item.handle}>
+          <strong>{item.key} · {item.kind} · {item.version}</strong>
+          <p>{item.sourceId} / {item.publisher} / {item.id}</p>
+          <code>handle {item.handle}<br/>digest {item.digest}</code>
+          <Snapshot value={{ degraded: item.degraded }}/>
+          {grant.operations.includes(action) && <button type="button" className="button"
+            onClick={() => readContribution(item.handle, action)}>{contributionLabels[action]}</button>}
         </article>
       })}
       {output && <div role="status">

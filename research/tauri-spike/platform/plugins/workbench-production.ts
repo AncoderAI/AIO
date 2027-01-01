@@ -18,6 +18,7 @@ import { createProjectArtifactHost, type ProjectArtifactHostOptions } from './pr
 import { createProjectGrants, type DesktopCaller, type ProjectAuthority, ProjectGrantError } from './project-grants'
 import type { Authorize } from './project-resources'
 import { createStaticPackageHost, decodeStaticJson } from './static-package-host'
+import { createDistributionHost, distributionChannel, type DistributionServices } from './distribution-host'
 import { type ApprovalBinding, type TrustedIdentityService, verifyTrustedApproval } from './trusted-identity'
 import type { WorkflowAuthorization, WorkflowNodeDispatchInput, WorkflowProductionHost } from './workflow-dispatch'
 
@@ -27,7 +28,7 @@ const grantChannel = 'plugins:project-grants'
 const staticChannel = 'plugins:static-packages'
 const artifactChannel = 'plugins:project-artifacts'
 const GRANT_TTL_MS = 10 * 60_000
-export const projectChannels = new Set([capabilities, confirm, grantChannel, staticChannel, artifactChannel])
+export const projectChannels = new Set([capabilities, confirm, grantChannel, staticChannel, artifactChannel, distributionChannel])
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex')
 
 function requireAccess(ok: unknown, code: 'invalid' | 'denied' | 'timeout' | 'busy' | 'unavailable' = 'denied'): asserts ok {
@@ -35,6 +36,7 @@ function requireAccess(ok: unknown, code: 'invalid' | 'denied' | 'timeout' | 'bu
 }
 
 interface ProjectEnvironment {
+  distribution?: DistributionServices
   root: string
   session: string
   authorize: Authorize
@@ -211,12 +213,13 @@ function registry(root: string) {
   }
 }
 
-function parseCaller(input: unknown, signal: AbortSignal) {
+function parseCaller(input: unknown, signal: AbortSignal, acceptsIdentity: boolean) {
   requireAccess(input && typeof input === 'object' && !Array.isArray(input) &&
     [null, Object.prototype].includes(Object.getPrototypeOf(input)))
   const data: Record<string, unknown> = Object.create(null)
   for (const name of Reflect.ownKeys(input)) {
-    requireAccess(typeof name === 'string' && ['windowId', 'subject', 'source', 'deadline', 'confirmation', 'requestId'].includes(name))
+    requireAccess(typeof name === 'string' && ((acceptsIdentity && name === 'nativePrincipal') ||
+      ['windowId', 'subject', 'source', 'deadline', 'confirmation', 'requestId'].includes(name)))
     const field = Object.getOwnPropertyDescriptor(input, name)
     requireAccess(field?.enumerable && Object.hasOwn(field, 'value') && field.value !== undefined)
     data[name] = field.value
@@ -230,6 +233,7 @@ function parseCaller(input: unknown, signal: AbortSignal) {
   requireAccess(requestId === undefined || (typeof requestId === 'string' && requestId.length === 36 &&
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)))
   return { caller: Object.freeze({ windowId, subject, deadline: Math.min(deadline, now + 5000), signal,
+    ...(data.nativePrincipal === undefined ? {} : { nativePrincipal: data.nativePrincipal }),
     ...(requestId === undefined ? {} : { requestId }) }), confirmation }
 }
 
@@ -291,6 +295,28 @@ function createProjectBridge(env: ProjectEnvironment) {
   let nextRefresh = 0
   let policyDigest: string | undefined
   const audit = (event: object) => env.diagnostic('[plugin-project] ' + JSON.stringify(event))
+  const distributionEnvironment: Parameters<typeof createDistributionHost>[1] = {
+    current({ projectId, projectPath }) {
+      requireAccess(!closed && !removing.has(projectId) && (selected === undefined || selected === projectId) &&
+        env.current(projectId, projectPath))
+      const root = env.canonicalRoot(projectId, projectPath)
+      requireAccess(root && root === realpathSync.native(local(projectPath)))
+      return { root, projectInstance: instances.lookup(projectId, root).instanceId }
+    },
+    persist(request, id) {
+      const root = env.canonicalRoot(request.projectId, request.projectPath)
+      requireAccess(root)
+      const instance = instances.lookup(request.projectId, root)
+      requireAccess(instance.instanceId === id)
+      instances.commit(request.projectId, instance)
+    },
+    invalidate: () => env.emit('plugins:distribution-invalidated', {}),
+    changed: (projectId, epoch) => env.emit('plugins:distribution-changed', { projectId, epoch }),
+  }
+  let distribution: ReturnType<typeof createDistributionHost> | undefined
+  try {
+    if (env.distribution) distribution = createDistributionHost(env.distribution, distributionEnvironment)
+  } catch { env.diagnostic('[plugin-distribution] unavailable') }
 
   function current(caller: DesktopCaller, project: ProjectScope, operations: readonly ProjectOperation[], scope?: ArtifactScope) {
     const { projectId, projectPath } = project
@@ -337,6 +363,7 @@ function createProjectBridge(env: ProjectEnvironment) {
 
   let invalidated: Set<string> | undefined
   function invalidate(projectId: string, windowId = 'main') {
+    distribution?.reset()
     if (invalidated?.has(projectId)) return
     invalidated?.add(projectId)
     revocations.set(projectId, counter(projectId) + 1)
@@ -365,6 +392,7 @@ function createProjectBridge(env: ProjectEnvironment) {
   }
 
   function reset(windowOnly = false, policyInvalidated = false) {
+    distribution?.reset()
     revision++
     const notifyStatic = staticWindowActive || policyInvalidated
     staticWindowActive = false
@@ -545,13 +573,26 @@ function createProjectBridge(env: ProjectEnvironment) {
       const negotiate = channel === capabilities
       const prepare = channel === confirm
       requireAccess(args.length === (negotiate ? 1 : prepare ? 3 : 2), 'invalid')
-      const { caller, confirmation } = parseCaller(args[negotiate ? 0 : 1], controller.signal)
+      const distributing = channel === distributionChannel || (prepare && args[2] === distributionChannel)
+      const { caller, confirmation } = parseCaller(args[negotiate ? 0 : 1], controller.signal, negotiate || distributing)
       requestId = caller.requestId ?? requestId
       deadline = caller.deadline
+      if (distributing) {
+        requireAccess(distribution && caller.nativePrincipal && caller.requestId && (!prepare || !confirmation))
+        const id = args[0] && Object.getOwnPropertyDescriptor(args[0], 'projectId')?.value
+        requireAccess(typeof id === 'string' && requests.size < 16)
+        requests.set(controller, id)
+        timer = setTimeout(() => controller.abort(), Math.max(0, caller.deadline - Date.now()))
+        const reply = await distribution.handle(distributionChannel, args[0], caller, prepare, confirmation)
+        if (!prepare) return reply
+        requireAccess(reply.ok)
+        return reply.value
+      }
       requireAccess(!confirmation || (!negotiate && !prepare && proof && proof.expiresAt > Date.now()))
       if (negotiate) {
         reset(true)
         return { v: 1, nativeConfirmation: true, projectGrants: true,
+          ...(caller.nativePrincipal && distribution?.available(caller) ? { distributionV1: true } : {}),
           staticPackages: !!packages && policyReady, projectArtifacts: !!artifacts?.ready }
       }
       const target = prepare ? args[2] : channel
@@ -653,6 +694,7 @@ function createProjectBridge(env: ProjectEnvironment) {
       closed = true
       clearInterval(timer)
       reset()
+      distribution?.close()
       grants.close()
       try { packages?.close() } finally {
         try { artifacts?.close() } finally { instances.close() }
