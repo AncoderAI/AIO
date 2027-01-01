@@ -3,11 +3,11 @@ import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSyn
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const [hostExe, fixtureExe, roundsArg, modeArg] = process.argv.slice(2)
+const [hostExe, fixtureExe, roundsArg, modeArg, rawJsonArg] = process.argv.slice(2)
 const rounds = Number(roundsArg ?? 100)
 const mode = modeArg ?? 'echo'
 if (!hostExe || !fixtureExe || !Number.isInteger(rounds) || rounds < 1 || !['echo', 'output'].includes(mode)) {
-  console.error('Usage: node verify-plugin-run-scale.mjs <aio-terminal-host.exe> <plugin_run test exe> [rounds] [echo|output]')
+  console.error('Usage: node verify-plugin-run-scale.mjs <aio-terminal-host.exe> <plugin_run test exe> [rounds] [echo|output] [rawJsonPath]')
   process.exit(2)
 }
 if (process.platform !== 'win32') {
@@ -140,6 +140,21 @@ const output = {
   scope: 'Sequential Windows controlled-run AppContainer scale check with fixture events; does not establish full P5.',
 }
 
-rmSync(base, { recursive: true, force: true })
+// AppContainer profile teardown can briefly hold the fixture directory, so retry transient removal errors.
+let tempCleanupError = null
+for (let attempt = 0; attempt < 5; attempt += 1) {
+  try {
+    rmSync(base, { recursive: true, force: true })
+    tempCleanupError = null
+    break
+  } catch (error) {
+    tempCleanupError = String(error)
+    const code = error?.code
+    if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOTEMPTY') break
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150 * (attempt + 1))
+  }
+}
+output.tempCleanupError = tempCleanupError
+if (rawJsonArg) writeFileSync(rawJsonArg, JSON.stringify({ ...output, results }, null, 2) + '\n')
 console.log(JSON.stringify(output, null, 2))
-process.exit(output.ok ? 0 : 1)
+process.exit(output.ok && tempCleanupError === null ? 0 : 1)

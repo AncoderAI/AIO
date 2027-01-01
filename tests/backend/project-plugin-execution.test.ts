@@ -291,6 +291,9 @@ it('parses strict structured host metrics and validates runner input before spaw
     'RESULT ' + JSON.stringify({ ...metrics(), durationMs: -1 }),
     'RESULT\n',
     'OK ' + JSON.stringify(metrics()),
+    'RESULT ' + JSON.stringify(metrics()) + ' '.repeat(8_200),
+    'RESULT ' + JSON.stringify(metrics()) + '\nRESULT ' + JSON.stringify(metrics()),
+    JSON.stringify(metrics()) + ' '.repeat(8_200),
   ]) {
     expect(() => parsePluginRunMetrics(bad)).toThrow()
   }

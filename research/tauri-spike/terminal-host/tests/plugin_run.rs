@@ -126,6 +126,14 @@ fn fixture_output() {
     }
 }
 
+#[test]
+#[ignore]
+fn fixture_overflow() {
+    for index in 0..300 {
+        println!("OVERFLOW {index:04} {}", "x".repeat(64));
+    }
+}
+
 struct Fixture {
     base: PathBuf,
     root: PathBuf,
@@ -377,6 +385,27 @@ fn event_and_output_counts_are_reported() {
     assert!(
         extract_number(&stdout, "stderrBytes") >= 250.0 * 5.0,
         "{stdout}"
+    );
+}
+
+#[test]
+fn overflow_stdout_is_counted_without_being_forwarded() {
+    let fixture = Fixture::new();
+    let stdout = valid_run(&fixture, "fixture_overflow", 4000);
+    assert!(stdout.contains("\"status\":\"exited\""), "{stdout}");
+    assert!(stdout.contains("\"exitCode\":0"), "{stdout}");
+    assert!(
+        extract_number(&stdout, "stdoutBytes") > 8192.0,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "host must emit only one RESULT line: {stdout}"
+    );
+    assert!(
+        stdout.len() < 8192,
+        "host result must stay under the bridge limit: {stdout}"
     );
 }
 
