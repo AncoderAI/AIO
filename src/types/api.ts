@@ -63,6 +63,14 @@ export type DistributionRequest = GrantedScope & (
 export type DistributionError = 'invalid' | 'too_large' | 'denied' | 'integrity' | 'incompatible'
   | 'stale' | 'conflict' | 'busy' | 'read_only' | 'unavailable' | 'timeout'
 export type DistributionReply<T> = { ok: true; value: T } | { ok: false; code: DistributionError; requestId: string }
+export type DistributionMode = 'apply' | 'promote' | 'rollback' | 'repair'
+export interface DistributionCapabilities {
+  readonly repair: boolean
+  readonly mode: DistributionMode
+}
+export type DistributionApi = (<R extends DistributionRequest>(input: R) => Promise<DistributionReply<DistributionResults[R['action']]>>) & {
+  readonly capabilities?: DistributionCapabilities
+}
 
 export interface DistributionPlan {
   planId: string
@@ -264,15 +272,12 @@ function distributionManifest(value: unknown): void {
   }
 }
 
-function distributionInterfaceMap(value: unknown): void {
-  for (const [name, versions] of Object.entries(distributionRecord(value, 64))) {
+// Release descriptors negotiate with version arrays, but a negotiated Selection
+// records the single chosen version per interface (for example { openPanel: 2 }).
+function distributionSelectionMap(value: unknown): void {
+  for (const [name, version] of Object.entries(distributionRecord(value, 64))) {
     if (!/^[a-zA-Z][a-zA-Z0-9.-]{0,63}$/.test(distributionString(name, 64))) rejectDistribution()
-    const seen = new Set<number>()
-    for (const item of distributionList(versions, 32, 1)) {
-      const version = distributionInteger(item, 1)
-      if (seen.has(version)) rejectDistribution()
-      seen.add(version)
-    }
+    distributionInteger(version, 1)
   }
 }
 
@@ -284,11 +289,25 @@ function distributionCompatibility(value: unknown): void {
   for (const [key, selection] of Object.entries(distributionRecord(row.contributions, 256))) {
     distributionId(key)
     const entry = distributionExact(selection, ['methods', 'events', 'blocked', 'degraded'])
-    distributionInterfaceMap(entry.methods)
-    distributionInterfaceMap(entry.events)
+    distributionSelectionMap(entry.methods)
+    distributionSelectionMap(entry.events)
     distributionLetters(entry.blocked)
     for (const item of distributionList(entry.degraded, 32)) distributionId(item)
   }
+}
+
+export function normalizeDistributionCapabilities(value: unknown): DistributionCapabilities {
+  try {
+    const row = distributionRecord(value)
+    if (row.mode === 'repair') return { repair: true, mode: 'repair' }
+    if (row.mode === 'promote' || row.mode === 'rollback' || row.mode === 'apply') {
+      return { repair: false, mode: row.mode }
+    }
+    if (row.repair === true) return { repair: true, mode: 'repair' }
+  } catch {
+    // Fail closed to ordinary management without repair capability.
+  }
+  return { repair: false, mode: 'apply' }
 }
 
 function distributionProof(value: unknown): void {
@@ -2169,7 +2188,7 @@ export interface PrimeWorkApi {
     projectGrants?<R extends ProjectGrantRequest>(input: R): Promise<ProjectReply<ProjectGrantResults[R['action']]>>
     staticPackages?<R extends StaticPackageRequest>(input: R): Promise<ProjectReply<StaticPackageResults[R['action']]>>
     projectArtifacts?<R extends ProjectArtifactRequest>(input: R): Promise<ProjectArtifactResponse<R['action']>>
-    distributionV1?<R extends DistributionRequest>(input: R): Promise<DistributionReply<DistributionResults[R['action']]>>
+    distributionV1?: DistributionApi
     onDistributionChanged?(callback: (event: DistributionChanged) => void): () => void
     onDistributionInvalidated?(callback: () => void): () => void
     onProjectGrantsInvalidated?(callback: (event: PluginProjectInvalidation) => void): () => void
