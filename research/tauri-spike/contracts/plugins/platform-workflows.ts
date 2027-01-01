@@ -321,6 +321,8 @@ export const WORKFLOW_EVENT_KINDS = Object.freeze([
   'node_added',
   'node_started',
   'node_completed',
+  'node_failed',
+  'node_reconcile_required',
   'node_approved',
   'node_lease_expired',
   'node_reconciled',

@@ -274,6 +274,12 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
         case 'node_completed':
           if (nodeId && current) stateMap[nodeId] = { ...current, state: 'succeeded', attemptLease: null }
           break
+        case 'node_failed':
+          if (nodeId && current) stateMap[nodeId] = { ...current, state: 'failed', attemptLease: null }
+          break
+        case 'node_reconcile_required':
+          if (nodeId && current) stateMap[nodeId] = { ...current, state: 'pending_reconcile', attemptLease: null }
+          break
         case 'node_approved':
           if (nodeId && current) stateMap[nodeId] = { ...current, state: 'waiting', attemptLease: null }
           break
@@ -413,7 +419,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
 
     startNode(input: WorkflowNodeRef): WorkflowNodeView {
       const value = parseWorkflowNodeRef(input)
-      return write(() => {
+      const outcome = write(() => {
         const run = getRunRow(value.projectId, value.runId)
         if (run.state !== 'active') throw Error('Workflow run is not active')
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -425,6 +431,13 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
           dependencies.map((dep) => ({ state: asState(dep.state) })),
           { pluginVersionAvailable: available },
         )
+        if (!available && node.state !== 'succeeded' && node.state !== 'missing_dependency') {
+          const at = String(clock())
+          updateNodeState(value.runId, value.nodeId, 'missing_dependency', Number(node.attempt), null)
+          const event = appendEvent(value.runId, 'node_missing_dependency', value.nodeId, { pluginVersion: String(node.plugin_version) }, at)
+          saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
+          return { missing: true as const, view: publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView }
+        }
         if (!decision.executable) throw Error('Workflow node cannot start: ' + decision.reason)
         const at = String(clock())
         const attempt = Number(node.attempt) + 1
@@ -432,8 +445,10 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
         updateNodeState(value.runId, value.nodeId, 'executing', attempt, lease)
         const event = appendEvent(value.runId, 'node_started', value.nodeId, { attempt, attemptLease: lease }, at)
         saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
-        return publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView
+        return { missing: false as const, view: publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView }
       })
+      if (outcome.missing) throw Error('Workflow node cannot start: missing_dependency')
+      return outcome.view
     },
 
     completeNode(input: WorkflowNodeRef): WorkflowNodeView {
@@ -445,6 +460,53 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
         const at = String(clock())
         updateNodeState(value.runId, value.nodeId, 'succeeded', Number(node.attempt), null)
         const event = appendEvent(value.runId, 'node_completed', value.nodeId, { attempt: Number(node.attempt) }, at)
+        saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
+        return publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView
+      })
+    },
+
+    failNode(input: WorkflowNodeRef, error?: string): WorkflowNodeView {
+      const value = parseWorkflowNodeRef(input)
+      return write(() => {
+        const node = getNodeRow(value.projectId, value.runId, value.nodeId)
+        if (node.state === 'succeeded') throw Error('Succeeded workflow node cannot be changed')
+        if (node.state !== 'executing') throw Error('Workflow node is not executing')
+        const at = String(clock())
+        updateNodeState(value.runId, value.nodeId, 'failed', Number(node.attempt), null)
+        const event = appendEvent(
+          value.runId,
+          'node_failed',
+          value.nodeId,
+          {
+            attempt: Number(node.attempt),
+            ...(error ? { error: error.slice(0, 1_024) } : {}),
+          },
+          at,
+        )
+        saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
+        return publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView
+      })
+    },
+
+    markPendingReconcile(input: WorkflowNodeRef, reason?: string): WorkflowNodeView {
+      const value = parseWorkflowNodeRef(input)
+      return write(() => {
+        const node = getNodeRow(value.projectId, value.runId, value.nodeId)
+        if (node.state === 'succeeded') throw Error('Succeeded workflow node cannot be changed')
+        if (node.state === 'pending_reconcile') return publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView
+        if (node.state !== 'executing') throw Error('Workflow node is not executing')
+        const at = String(clock())
+        updateNodeState(value.runId, value.nodeId, 'pending_reconcile', Number(node.attempt), null)
+        const event = appendEvent(
+          value.runId,
+          'node_reconcile_required',
+          value.nodeId,
+          {
+            attempt: Number(node.attempt),
+            ...(reason ? { reason: reason.slice(0, 1_024) } : {}),
+          },
+          at,
+        )
         saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
         return publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView
       })

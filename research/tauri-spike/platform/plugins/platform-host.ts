@@ -23,6 +23,7 @@ export interface PlatformHostOptions {
   sender?: Parameters<typeof openConnectorLedger>[1] extends infer Options ? (Options extends { sender?: infer Sender } ? Sender : never) : never
   reconciler?: (request: Record<string, unknown>) => ConnectorSendResult | Promise<ConnectorSendResult>
   now?: () => string
+  pluginVersionAvailable?: (version: string) => boolean
 }
 
 interface ExternalConfigRow {
@@ -95,7 +96,7 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
   const now = options.now ?? (() => new Date().toISOString())
   const db = new DatabaseSync(join(root, 'plugin-platform.db'))
   const artifacts = openArtifactStore(db, { now })
-  const workflows = openWorkflowStore(db, { now })
+  const workflows = openWorkflowStore(db, { now, ...(options.pluginVersionAvailable ? { pluginVersionAvailable: options.pluginVersionAvailable } : {}) })
   const connectors = openConnectorLedger(db, { sender: options.sender, reconcile: options.reconciler, now })
   db.exec(`
     CREATE TABLE IF NOT EXISTS external_config_resources(
