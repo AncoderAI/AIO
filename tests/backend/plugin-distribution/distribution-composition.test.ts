@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
-  Ctx, Decision, Intent, Op, Plan, Policy, PolicyRevocation, Receipt, Release, Rollout, Stamp,
+  AuthProof, Ctx, Decision, Intent, Op, Plan, Policy, PolicyRevocation, Receipt, Release, Rollout, Stamp,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import { sha256Hex, signDetached } from '../../../research/tauri-spike/plugin-sdk/sign'
 import type { SignatureDomain } from '../../../research/tauri-spike/plugin-sdk/types'
@@ -38,6 +38,36 @@ afterEach(() => {
 function ok<T>(result: { ok: true; value: T } | { ok: false; code: string }): T {
   if (!result.ok) throw Error(result.code)
   return result.value
+}
+
+function dbState(db: DatabaseSync) {
+  const rows = (table: string, order: string) => db.prepare(`SELECT * FROM ${table} ORDER BY ${order}`).all()
+  return {
+    projects: rows('distribution_projects', 'project'),
+    markers: rows('distribution_markers', 'project,opId'),
+    ops: rows('distribution_ops', 'project,opId'),
+    partitions: rows('distribution_partitions', 'project,identityDomain,source,publisher'),
+    refs: rows('distribution_refs', 'project,identityDomain,source,publisher,digest'),
+    artifacts: rows('distribution_artifacts', 'identity'),
+    grants: rows('distribution_grants', 'grantHash'),
+    history: rows('distribution_history', 'project,opId'),
+    holds: rows('distribution_holds', 'digest,kind,owner'),
+    rules: rows('distribution_rules', 'origin,id'),
+    uncertain: rows('distribution_uncertain', 'project,opId'),
+  }
+}
+
+type AuditEvent = { seq: number; requestId?: string; action?: string; result?: string; opId?: string }
+
+function auditEvents(db: DatabaseSync, after = 0): AuditEvent[] {
+  return (db.prepare('SELECT eventSeq,payload FROM distribution_security_audit WHERE eventSeq > ? ORDER BY eventSeq')
+    .all(after) as { eventSeq: number; payload: string }[])
+    .map(({ eventSeq, payload }) => ({ seq: eventSeq, ...(JSON.parse(String(payload)) as Omit<AuditEvent, 'seq'>) }))
+}
+
+function auditMark(db: DatabaseSync) {
+  const row = db.prepare('SELECT max(eventSeq) seq FROM distribution_security_audit').get() as { seq: number | null }
+  return Number(row.seq ?? 0)
 }
 
 function signer() {
@@ -179,6 +209,9 @@ function fixture() {
   }
   const stageConfig = vi.fn()
   const consume = vi.fn()
+  const audits: { requestId: string; action: string; result: 'allow' | 'denied' }[] = []
+  const changed: { projectId: string; epoch: number }[] = []
+  let invalidations = 0
   const evidence: RolloutHost = {
     domain, now: Date.now, files: (ctx, change) => files(ctx, change.releaseDigest),
     read: () => ({ rollout, channel: 'trial', stage: 'pilot', previous: 'rehearsal',
@@ -200,10 +233,12 @@ function fixture() {
     const store = openDistributionStore(db, catalog)
     const host = createDistributionHost({
       policy, store, rollout: createDistributionRollout(policy, store, evidence), files, historicalProof, repairKeys,
-      resolvePrincipal: () => principal, reauthenticate: auth, onRevoked: () => () => {}, audit() {},
+      resolvePrincipal: () => principal, reauthenticate: auth, onRevoked: () => () => {},
+      audit(requestId, action, result) { audits.push({ requestId, action, result }) },
       checkGrant: (_, ctx) => ({ domain, ...scope(ctx), mode, expiresAt }),
     }, {
-      current: r => ({ projectInstance: r.projectId, root: r.projectPath }), invalidate() {}, changed() {},
+      current: r => ({ projectInstance: r.projectId, root: r.projectPath }),
+      invalidate() { invalidations++ }, changed(projectId, epoch) { changed.push({ projectId, epoch }) },
     })
     return { store, host }
   }
@@ -251,7 +286,8 @@ function fixture() {
     return { call, ctx, preview, stamp, snapshot, submit, install, status, list }
   }
   return { a, b, client, publish, rollout, policy, local, restart, auth, stageConfig, consume, historicalProof,
-    repairKeys, repairGrant, useRepairGrant() { mode = 'repair' }, aborts,
+    repairKeys, repairGrant, useRepairGrant() { mode = 'repair' }, aborts, audits, changed,
+    get invalidations() { return invalidations },
     get db() { return db }, get store() { return runtime.store },
     get transitions() { return transitions } }
 }
@@ -507,4 +543,149 @@ describe('retired receipt after publisher revocation', () => {
   it('returns the historical receipt to the authorized source', () => {
     expect(response).toMatchObject({ ok: true, value: { state: 'committed', receipt } })
   })
+})
+
+it('rejects duplicate submissions from the same user through the real host and counts each failure without writes', async () => {
+  const f = fixture()
+  const c = f.client()
+  const first = ok(await c.submit('install')) as Receipt
+  const plan = ok(await c.call({ action: 'preview', sourceId: f.a.sourceId, unbind: first.bound })) as Plan
+  ok(await c.call({ action: 'confirm', planId: plan.planId }, true))
+  const write = { action: 'apply', planId: plan.planId, expectedEpoch: plan.epoch, opId: 'remove' }
+  const committed = ok(await c.call(write, true)) as Receipt
+  expect(committed).toMatchObject({ epoch: 2, bound: [], removed: first.bound })
+
+  const controls = () => ({
+    audits: f.audits.length,
+    changed: f.changed.length,
+    invalidations: f.invalidations,
+    stageConfig: f.stageConfig.mock.calls.length,
+    consume: f.consume.mock.calls.length,
+  })
+  // Replay the exact confirmed request (same user, plan and opId) after commit.
+  const replayStart = auditMark(f.db)
+  const replayBefore = dbState(f.db)
+  const replayControls = controls()
+  const replay = await c.call(write, true)
+  const replayState = dbState(f.db)
+  const replayAudits = auditEvents(f.db, replayStart)
+  const replayHost = f.audits.slice(replayControls.audits)
+  const replayFailed = replay.ok ? 0 : 1
+  if (replay.ok) throw Error('expected duplicate replay rejection')
+  expect(replay).toEqual({ ok: false, code: 'denied', requestId: expect.any(String) })
+  expect(replayState).toEqual(replayBefore)
+  expect(replayAudits).toHaveLength(1)
+  expect(replayAudits[0]).toMatchObject({ requestId: replay.requestId, action: 'snapshot', result: 'ok' })
+  expect(replayHost).toEqual([{ requestId: replay.requestId, action: 'apply', result: 'denied' }])
+  expect(controls()).toEqual({ ...replayControls, audits: replayControls.audits + 1 })
+  expect(replayState.projects).toEqual([{ project: 'one', epoch: 2 }])
+  expect(replayState.markers).toEqual(replayBefore.markers)
+  expect(replayState.markers).toHaveLength(2)
+  expect(replayState.markers.map(row => ({ opId: row.opId, epoch: row.epoch })))
+    .toEqual([{ opId: 'install', epoch: 1 }, { opId: 'remove', epoch: 2 }])
+
+  // A fresh confirmed plan from the same user reusing the committed opId collides in D.
+  const next = ok(await c.call({ action: 'preview', sourceId: f.a.sourceId, releaseDigest: f.a.first.releaseDigest })) as Plan
+  ok(await c.call({ action: 'confirm', planId: next.planId }, true))
+  const conflictStart = auditMark(f.db)
+  const conflictBefore = dbState(f.db)
+  const conflictControls = controls()
+  const conflict = await c.call({ action: 'apply', planId: next.planId, expectedEpoch: next.epoch, opId: 'remove' }, true)
+  const conflictState = dbState(f.db)
+  const conflictAudits = auditEvents(f.db, conflictStart)
+  const conflictHost = f.audits.slice(conflictControls.audits)
+  const conflictFailed = conflict.ok ? 0 : 1
+  if (conflict.ok) throw Error('expected opId conflict rejection')
+  expect(conflict).toEqual({ ok: false, code: 'conflict', requestId: expect.any(String) })
+  expect(conflictState).toEqual(conflictBefore)
+  expect(conflictAudits).toHaveLength(4)
+  expect(conflictAudits.slice(0, 3).every(row => row.requestId === conflict.requestId &&
+    row.action === 'snapshot' && row.result === 'ok')).toBe(true)
+  expect(conflictAudits[3]).toMatchObject({ requestId: conflict.requestId, action: 'begin', result: 'conflict', opId: 'remove' })
+  expect(conflictHost).toEqual([
+    { requestId: conflict.requestId, action: 'apply', result: 'allow' },
+    { requestId: conflict.requestId, action: 'apply', result: 'denied' },
+  ])
+  expect(controls()).toEqual({ ...conflictControls, audits: conflictControls.audits + 2 })
+  expect(conflictState.projects).toEqual([{ project: 'one', epoch: 2 }])
+  expect(conflictState.markers).toEqual(conflictBefore.markers)
+  expect(conflictState.markers).toHaveLength(2)
+  expect(conflictState.ops.map(row => ({ opId: row.opId, state: row.state })))
+    .toEqual([{ opId: 'install', state: 'committed' }, { opId: 'remove', state: 'committed' }])
+
+  // Counts are derived from the actual host results.
+  const failed = replayFailed + conflictFailed
+  expect(failed).toBe(2)
+  expect([replay.code, conflict.code]).toEqual(['denied', 'conflict'])
+  const allHost = [...replayHost, ...conflictHost]
+  expect(allHost.filter(row => row.result === 'denied')).toHaveLength(failed)
+  const conflicts = [replay.code, conflict.code].filter(code => code === 'conflict').length
+  expect(conflictAudits.filter(row => row.action === 'begin' && row.result === 'conflict')).toHaveLength(conflicts)
+  expect([...replayAudits, ...conflictAudits].filter(row => row.action !== 'snapshot')).toHaveLength(conflicts)
+})
+
+it('rejects expired rollback reauthentication inside the real host with zero writes', async () => {
+  const f = fixture()
+  const c = f.client()
+  await c.install()
+  f.publish([f.rollout])
+  const promoted = ok(await c.submit('upgrade', c.preview(f.a.next), 'promote')) as Receipt
+  expect(promoted).toMatchObject({ epoch: 2, bound: [f.a.next.ref.sha256] })
+  Object.assign(f.rollout, { revision: 2, expectedEpoch: 2 })
+  f.publish([f.rollout])
+  const beforeBinding = await c.snapshot()
+  expect(beforeBinding).toMatchObject({ epoch: 2, proofs: [{ sha256: f.a.next.ref.sha256 }] })
+
+  const controls = () => ({
+    audits: f.audits.length,
+    changed: f.changed.length,
+    invalidations: f.invalidations,
+    stageConfig: f.stageConfig.mock.calls.length,
+    consume: f.consume.mock.calls.length,
+  })
+  f.auth.mockImplementationOnce(async (principal, projectInstance, action, planDigest, nonce) =>
+    ({ principal, projectInstance, root: '/' + projectInstance, action, planDigest, nonce, reauthenticatedAt: now, expiresAt: now }))
+  const mark = auditMark(f.db)
+  const before = dbState(f.db)
+  const start = controls()
+  const result = await c.submit('restore', c.preview(), 'rollback')
+  const after = dbState(f.db)
+  const dAudits = auditEvents(f.db, mark)
+  const hostAudits = f.audits.slice(start.audits)
+  const end = controls()
+  const afterBinding = await c.snapshot()
+
+  const failed = result.ok ? 0 : 1
+  if (result.ok) throw Error('expected expired rollback rejection')
+  expect(result).toEqual({ ok: false, code: 'denied', requestId: expect.any(String) })
+  expect(f.auth).toHaveBeenCalledOnce()
+  expect(f.auth.mock.calls[0]![2]).toBe('rollback')
+  const proof = await f.auth.mock.results[0]!.value as AuthProof
+  expect(proof).toMatchObject({ action: 'rollback', expiresAt: now })
+  expect(proof.expiresAt).toBe(Date.now())
+
+  expect(failed).toBe(1)
+  expect(hostAudits.map(row => `${row.action}/${row.result}`)).toEqual([
+    'preview/allow', 'confirm/allow', 'confirm/allow', 'rollback/allow', 'rollback/denied',
+  ])
+  const rollbackAudits = hostAudits.filter(row => row.action === 'rollback')
+  expect(rollbackAudits).toEqual([
+    { requestId: result.requestId, action: 'rollback', result: 'allow' },
+    { requestId: result.requestId, action: 'rollback', result: 'denied' },
+  ])
+  expect(hostAudits.filter(row => row.result === 'denied')).toHaveLength(failed)
+  expect(dAudits).toHaveLength(10)
+  expect(dAudits.every(row => row.action === 'snapshot' && row.result === 'ok')).toBe(true)
+  expect(dAudits.filter(row => row.requestId === result.requestId)).toHaveLength(3)
+
+  expect(after).toEqual(before)
+  expect(after.projects).toEqual([{ project: 'one', epoch: 2 }])
+  expect(after.markers).toEqual(before.markers)
+  expect(after.markers).toHaveLength(2)
+  expect(after.markers.map(row => ({ opId: row.opId, epoch: row.epoch })))
+    .toEqual([{ opId: 'install', epoch: 1 }, { opId: 'upgrade', epoch: 2 }])
+  expect({ changed: end.changed, invalidations: end.invalidations, stageConfig: end.stageConfig, consume: end.consume })
+    .toEqual({ changed: start.changed, invalidations: start.invalidations, stageConfig: start.stageConfig, consume: start.consume })
+  expect(afterBinding).toEqual(beforeBinding)
+  expect(afterBinding).toEqual({ epoch: 2, proofs: [expect.objectContaining({ sha256: f.a.next.ref.sha256 })], locks: expect.any(Array) })
 })
