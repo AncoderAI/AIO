@@ -477,7 +477,7 @@ export function evaluateRsi(input: RsiInput): RsiResult {
 export type RsiStore = Pick<ReturnType<typeof openPackages>, 'project'>
 
 export interface RsiPilotOptions {
-  db?: DatabaseSync
+  db: DatabaseSync
 }
 
 const rsiSchema = `
@@ -494,25 +494,47 @@ const rsiSchema = `
     dispatch_count INTEGER NOT NULL,
     PRIMARY KEY(project, manual_turn_id)
   );
-  CREATE TABLE IF NOT EXISTS rsi_record_claims(
-    record_key TEXT NOT NULL,
-    project TEXT NOT NULL,
-    PRIMARY KEY(record_key, project)
-  );
 `
 
-function rsiRecordKey(record: RsiResult): string {
-  return sha256(canonicalContent(record))
+function toStoredRsiResult(record: RsiResult): RsiResult {
+  const normalized: Record<string, unknown> = { ...record }
+  delete normalized.reused
+  delete normalized.dispatchCount
+  delete normalized.autoContinued
+  delete normalized.promoted
+  delete normalized.applied
+  return normalized as unknown as RsiResult
 }
 
-export function createRsiPilot(store: RsiStore, options: RsiPilotOptions = {}) {
+function rsiRecordKey(record: RsiResult): string {
+  return sha256(canonicalContent(toStoredRsiResult(record)))
+}
+
+interface RsiDraftRow {
+  result_json?: unknown
+  record_key?: unknown
+}
+
+function parseDraftRow(row: RsiDraftRow): RsiResult {
+  if (typeof row.result_json !== 'string' || typeof row.record_key !== 'string') {
+    throw Error('RSI draft is corrupted')
+  }
+  let parsed: RsiResult
+  try {
+    parsed = JSON.parse(row.result_json) as RsiResult
+  } catch {
+    throw Error('RSI draft is corrupted')
+  }
+  if (rsiRecordKey(parsed) !== row.record_key) throw Error('RSI draft digest mismatch')
+  return parsed
+}
+
+export function createRsiPilot(store: RsiStore, options: RsiPilotOptions) {
+  if (!options?.db) throw Error('RSI pilot requires a SQLite database')
   const db = options.db
-  if (db) db.exec(rsiSchema)
-  const memoryDrafts = new Map<string, Map<string, RsiResult>>()
-  const memoryClaims = new Map<string, Set<string>>()
+  db.exec(rsiSchema)
 
   function withTransaction<T>(run: () => T): T {
-    if (!db) return run()
     db.exec('BEGIN IMMEDIATE')
     try {
       const result = run()
@@ -524,77 +546,48 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions = {}) {
     }
   }
 
-  function ownersOf(key: string): string[] {
-    if (!db) return [...(memoryClaims.get(key) ?? [])]
-    return db
-      .prepare('SELECT project FROM rsi_record_claims WHERE record_key = ?')
-      .all(key)
-      .map((row) => String((row as { project: unknown }).project))
+  function findDraft(project: string, turnId: string): RsiResult | undefined {
+    const row = db.prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ? AND manual_turn_id = ?').get(project, turnId) as RsiDraftRow | undefined
+    return row ? parseDraftRow(row) : undefined
   }
 
-  function addClaim(key: string, project: string) {
-    if (db) {
-      db.prepare('INSERT OR IGNORE INTO rsi_record_claims(record_key, project) VALUES(?, ?)').run(key, project)
-      return
+  function findDraftByKey(project: string, key: string): RsiResult | undefined {
+    const row = db.prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ? AND record_key = ?').get(project, key) as RsiDraftRow | undefined
+    return row ? parseDraftRow(row) : undefined
+  }
+
+  function recordExistsElsewhere(project: string, key: string): boolean {
+    const row = db.prepare('SELECT 1 FROM rsi_drafts WHERE record_key = ? AND project <> ? LIMIT 1').get(key, project)
+    return Boolean(row)
+  }
+
+  function verifyRecords(project: string, records: readonly RsiResult[]) {
+    for (const record of records) {
+      const key = rsiRecordKey(record)
+      if (findDraftByKey(project, key)) continue
+      if (recordExistsElsewhere(project, key)) throw Error('RSI record belongs to another project')
+      throw Error('RSI record is not registered for project')
     }
-    const owners = memoryClaims.get(key) ?? new Set<string>()
-    owners.add(project)
-    memoryClaims.set(key, owners)
-  }
-
-  function claimRecords(project: string, records: readonly RsiResult[]) {
-    const keys = records.map((record) => rsiRecordKey(record))
-    withTransaction(() => {
-      for (const key of keys) {
-        const owners = ownersOf(key)
-        if (owners.length > 0 && !owners.includes(project)) {
-          throw Error('RSI record belongs to another project')
-        }
-      }
-      for (const key of keys) addClaim(key, project)
-    })
-  }
-
-  function getDraft(project: string, turnId: string): RsiResult | undefined {
-    if (!db) {
-      const stored = memoryDrafts.get(project)?.get(turnId)
-      return stored ? structuredClone(stored) : undefined
-    }
-    const row = db.prepare('SELECT result_json FROM rsi_drafts WHERE project = ? AND manual_turn_id = ?').get(project, turnId) as { result_json?: unknown } | undefined
-    if (!row || typeof row.result_json !== 'string') return undefined
-    return JSON.parse(row.result_json) as RsiResult
   }
 
   function loadDrafts(project: string): RsiResult[] {
-    if (!db) {
-      const stored = memoryDrafts.get(project)
-      if (!stored) return []
-      return [...stored.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, value]) => structuredClone(value))
-    }
     return db
-      .prepare('SELECT result_json FROM rsi_drafts WHERE project = ? ORDER BY manual_turn_id')
+      .prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ? ORDER BY manual_turn_id')
       .all(project)
-      .map((row) => JSON.parse(String((row as { result_json: unknown }).result_json)) as RsiResult)
+      .map((row) => parseDraftRow(row as RsiDraftRow))
   }
 
   function saveTurn(project: string, turnId: string, result: RsiResult, dispatchCount: number) {
     const key = rsiRecordKey(result)
-    withTransaction(() => {
-      if (!db) {
-        let projectDrafts = memoryDrafts.get(project)
-        if (!projectDrafts) {
-          projectDrafts = new Map<string, RsiResult>()
-          memoryDrafts.set(project, projectDrafts)
-        }
-        if (projectDrafts.has(turnId)) return
-        projectDrafts.set(turnId, structuredClone(result))
-        addClaim(key, project)
-        return
-      }
+    return withTransaction(() => {
       const inserted = db.prepare('INSERT OR IGNORE INTO rsi_drafts(project, manual_turn_id, result_json, record_key) VALUES(?, ?, ?, ?)').run(project, turnId, JSON.stringify(result), key)
-      if (Number(inserted.changes) === 0) return
-      db.prepare('INSERT OR IGNORE INTO rsi_dispatch_ledger(project, manual_turn_id, dispatch_count) VALUES(?, ?, ?)').run(project, turnId, dispatchCount)
-      db.prepare('INSERT OR IGNORE INTO rsi_record_claims(record_key, project) VALUES(?, ?)').run(key, project)
+      if (Number(inserted.changes) > 0) {
+        db.prepare('INSERT OR IGNORE INTO rsi_dispatch_ledger(project, manual_turn_id, dispatch_count) VALUES(?, ?, ?)').run(project, turnId, dispatchCount)
+        return { inserted: true, record: result }
+      }
+      const existing = findDraft(project, turnId)
+      if (!existing) throw Error('RSI draft conflict could not be resolved')
+      return { inserted: false, record: existing }
     })
   }
 
@@ -618,20 +611,21 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions = {}) {
   function hypothesize(project: string, input: RsiInput): RsiTurnResult {
     gate(project)
     const turnId = isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : ''
-    const existing = turnId ? getDraft(project, turnId) : undefined
-    if (existing) {
-      return {
-        ...structuredClone(existing),
-        reused: true,
-        dispatchCount: 0,
-        autoContinued: false,
-        promoted: false,
-        applied: false,
-      }
-    }
     const result = evaluateRsi(input)
     const dispatchCount = result.stopReason === 'invalid_input' ? 0 : 1
-    if (turnId) saveTurn(project, turnId, result, dispatchCount)
+    if (turnId) {
+      const saved = saveTurn(project, turnId, result, dispatchCount)
+      if (!saved.inserted) {
+        return {
+          ...structuredClone(saved.record),
+          reused: true,
+          dispatchCount: 0,
+          autoContinued: false,
+          promoted: false,
+          applied: false,
+        }
+      }
+    }
     return {
       ...result,
       reused: false,
@@ -644,13 +638,13 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions = {}) {
 
   function inspect(project: string, records: readonly RsiResult[]): RsiResult[] {
     gate(project)
-    claimRecords(project, records)
+    verifyRecords(project, records)
     return records.map((record) => structuredClone(record))
   }
 
   function candidateCard(project: string, result: RsiResult) {
     gate(project)
-    claimRecords(project, [result])
+    verifyRecords(project, [result])
     return {
       schema: 'aio.p7.rsi.candidate-card.v1' as const,
       manualTurnId: result.manualTurnId,
@@ -676,7 +670,7 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions = {}) {
     if (records === undefined) {
       loaded = loadDrafts(project)
     } else {
-      claimRecords(project, records)
+      verifyRecords(project, records)
       loaded = records.map((record) => structuredClone(record))
     }
     return {

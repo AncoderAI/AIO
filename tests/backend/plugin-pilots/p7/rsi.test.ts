@@ -330,6 +330,7 @@ it('caps one candidate per manual turn, reuses repeated calls and never auto-con
       const store = openPackages(db, new Set([rsiDigest]))
       store.apply('synthetic-rsi-alpha', { bind: [manifest] })
       const pilot = createRsiPilot(store, { db })
+      expect(() => createRsiPilot(store, undefined as never)).toThrow(/requires a SQLite database/i)
       const first = pilot.hypothesize('synthetic-rsi-alpha', makeInput())
       expect(first.reused).toBe(false)
       expect(first.dispatchCount).toBe(1)
@@ -349,6 +350,12 @@ it('caps one candidate per manual turn, reuses repeated calls and never auto-con
       expect(repeated.applied).toBe(false)
       expect(repeated.candidateDigest).toBe(first.candidateDigest)
       expect(repeated.decision).toBe('pending_review')
+      const repeatLedger = db.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(dispatch_count), 0) AS dispatched FROM rsi_dispatch_ledger WHERE project = ?').get('synthetic-rsi-alpha') as {
+        count: number
+        dispatched: number
+      }
+      expect(Number(repeatLedger.count)).toBe(1)
+      expect(Number(repeatLedger.dispatched)).toBe(1)
 
       const card = pilot.candidateCard('synthetic-rsi-alpha', first)
       expect(card.parentDigest).toBe(PARENT_DIGEST)
@@ -472,6 +479,16 @@ it('reopens existing drafts without dispatching or promoting and still gates by 
       expect(pilot.inspect(alpha, [expectedDraft])).toEqual([expectedDraft])
       expect(pilot.candidateCard(alpha, expectedDraft).decision).toBe('pending_review')
       expect(() => pilot.resume(beta, [expectedDraft])).toThrow(/not bound/i)
+
+      const storedRow = reopened.prepare('SELECT result_json, record_key FROM rsi_drafts WHERE project = ?').get(alpha) as { result_json: string; record_key: string }
+      const tampered = JSON.parse(storedRow.result_json) as RsiResult
+      tampered.candidateText += '\n+ tampered sqlite draft\n'
+      reopened.prepare('UPDATE rsi_drafts SET result_json = ? WHERE project = ? AND record_key = ?').run(JSON.stringify(tampered), alpha, storedRow.record_key)
+      expect(() => pilot.resume(alpha)).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.resume(alpha, [expectedDraft])).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.inspect(alpha, [expectedDraft])).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.candidateCard(alpha, expectedDraft)).toThrow(/digest mismatch|corrupt/i)
+      expect(() => pilot.hypothesize(alpha, makeInput())).toThrow(/digest mismatch|corrupt/i)
     } finally {
       reopened.close()
     }
@@ -516,12 +533,22 @@ it('gates hypothesize, inspect, candidateCard and resume through real A/B projec
       expect(() => pilot.inspect(beta, [persisted])).toThrow(/another project/i)
       expect(() => pilot.candidateCard(beta, persisted)).toThrow(/another project/i)
       expect(() => pilot.resume(beta, [persisted])).toThrow(/another project/i)
+      expect(() => pilot.inspect(beta, [alphaTurn])).toThrow(/another project/i)
+      expect(() => pilot.candidateCard(beta, alphaTurn)).toThrow(/another project/i)
+      expect(() => pilot.resume(beta, [alphaTurn])).toThrow(/another project/i)
       expect(() => pilot.inspect(beta, alphaDrafts)).toThrow(/another project/i)
       expect(() => pilot.candidateCard(beta, alphaDrafts[0])).toThrow(/another project/i)
       expect(() => pilot.resume(beta, alphaDrafts)).toThrow(/another project/i)
       expect(() => pilot.inspect(alpha, betaDrafts)).toThrow(/another project/i)
       expect(() => pilot.candidateCard(alpha, betaDrafts[0])).toThrow(/another project/i)
       expect(() => pilot.resume(alpha, betaDrafts)).toThrow(/another project/i)
+      expect(() => pilot.inspect(alpha, [betaTurn])).toThrow(/another project/i)
+      const unknownInput = makeInput()
+      unknownInput.manualTurnId = 'synthetic-rsi-turn-unregistered'
+      const unknownRecord = evaluateRsi(unknownInput)
+      expect(() => pilot.inspect(alpha, [unknownRecord])).toThrow(/not registered/i)
+      expect(() => pilot.candidateCard(alpha, unknownRecord)).toThrow(/not registered/i)
+      expect(() => pilot.resume(alpha, [unknownRecord])).toThrow(/not registered/i)
       store.apply(alpha, { unbind: [rsiDigest] })
       expect(() => pilot.hypothesize(alpha, makeInput())).toThrow(/not bound/i)
       expect(() => pilot.inspect(alpha, [persisted])).toThrow(/not bound/i)
