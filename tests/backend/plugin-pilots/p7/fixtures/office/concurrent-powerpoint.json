@@ -1,0 +1,17 @@
+{
+  "schema": "aio.p7.office.snapshot.v1",
+  "documentKind": "powerpoint",
+  "documentId": "synthetic-doc-ppt-1",
+  "sourceDocumentDigest": "dd75b613df69b5ee5e36531b115b30446203c41627d6f40bc64f3293f81df142",
+  "masters": [{ "id": "master-1", "name": "Synthetic Master" }],
+  "slides": [
+    {
+      "objectId": "slide-1",
+      "masterId": "master-1",
+      "title": "Synthetic deck concurrent copy",
+      "elements": [{ "objectId": "shape-1", "kind": "text", "text": "Synthetic status" }]
+    }
+  ],
+  "macroMarkers": [],
+  "externalLinks": []
+}

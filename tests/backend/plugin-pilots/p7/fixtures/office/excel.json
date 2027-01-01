@@ -1,0 +1,15 @@
+{
+  "schema": "aio.p7.office.snapshot.v1",
+  "documentKind": "excel",
+  "documentId": "synthetic-doc-excel-1",
+  "sourceDocumentDigest": "c1d779869dc86eb24370838b5eda199ad7f7ff38baaadef4811e37fa1589043e",
+  "sheets": [
+    {
+      "sheetId": "sheet-1",
+      "name": "Synthetic Metrics",
+      "cells": [{ "objectId": "A1", "value": "Budget", "formula": null }, { "objectId": "B1", "value": "10", "formula": null }, { "objectId": "B2", "value": "10", "formula": "=SUM(B1:B1)" }]
+    }
+  ],
+  "macroMarkers": [],
+  "externalLinks": []
+}
