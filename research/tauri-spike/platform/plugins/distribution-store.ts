@@ -87,18 +87,22 @@ const schema = `
   CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER, domain TEXT);
   CREATE TABLE distribution_ops(
     v INTEGER, source TEXT, identityDomain TEXT, project TEXT, subject TEXT, binding TEXT,
-    action TEXT, requestKey TEXT, opId TEXT, intent TEXT NOT NULL, state TEXT NOT NULL,
+    action TEXT, requestKey TEXT, publisher TEXT, opId TEXT, intent TEXT NOT NULL, state TEXT NOT NULL,
     receipt TEXT, PRIMARY KEY(project,opId),
     UNIQUE(v,source,identityDomain,project,subject,binding,action,requestKey));
   CREATE TABLE distribution_markers(project TEXT, opId TEXT, nonce TEXT UNIQUE,
     epoch INTEGER, snapshot TEXT, digest TEXT, PRIMARY KEY(project,opId));
   CREATE TABLE distribution_uncertain(project TEXT, opId TEXT, PRIMARY KEY(project,opId));
-  CREATE TABLE distribution_projects(project TEXT PRIMARY KEY, epoch INTEGER, data TEXT, digest TEXT);
+  CREATE TABLE distribution_projects(project TEXT PRIMARY KEY, epoch INTEGER);
+  CREATE TABLE distribution_partitions(project TEXT, identityDomain TEXT, source TEXT, publisher TEXT,
+    data TEXT, digest TEXT, PRIMARY KEY(project,identityDomain,source,publisher));
+  CREATE TABLE distribution_grants(grantHash TEXT PRIMARY KEY, source TEXT, publisher TEXT);
   CREATE TABLE distribution_artifacts(identity TEXT PRIMARY KEY, digest TEXT UNIQUE, generation TEXT, proof TEXT);
-  CREATE TABLE distribution_refs(project TEXT, digest TEXT, PRIMARY KEY(project,digest));
+  CREATE TABLE distribution_refs(project TEXT, identityDomain TEXT, source TEXT, publisher TEXT, digest TEXT, keyId TEXT,
+    PRIMARY KEY(project,identityDomain,source,publisher,digest));
   CREATE TABLE distribution_holds(digest TEXT, kind TEXT CHECK(kind IN ('hold','lease','recovery')),
     owner TEXT, PRIMARY KEY(digest,kind,owner));
-  CREATE TABLE distribution_rules(id TEXT PRIMARY KEY, sequence INTEGER, rule TEXT);
+  CREATE TABLE distribution_rules(origin TEXT, id TEXT, generation INTEGER, rule TEXT, PRIMARY KEY(origin,id));
   CREATE TABLE distribution_security_audit(auditId TEXT PRIMARY KEY, domain TEXT, eventSeq INTEGER,
     previousDigest TEXT, eventDigest TEXT, payload TEXT, UNIQUE(domain,eventSeq));
   CREATE TRIGGER immutable_update BEFORE UPDATE ON distribution_security_audit
@@ -114,7 +118,11 @@ const schema = `
 type Point = { seq: number; digest: string }
 type Pending = { next: Point; operation?: { project: string; opId: string } }
 type Project = Snapshot & { isolated: Record<string, 'isolated' | 'pending_reapproval'> }
+type Scope = Pick<Intent, 'sourceId' | 'publisher'>
+type Partition = [string, string, string, string]
+type Recovery = { opId: string; result: string; basis: string }
 type Event = {
+  scope?: Scope; policy?: Pick<Stamp, 'sequence' | 'policyDigest' | 'denyGeneration'>; recovery?: Recovery[]; scan?: boolean
   action: string; ctx?: Ctx; stamp?: Stamp; intent?: Intent; opId?: string
   proofs?: Proof[]; before?: number; after?: number; decision?: Decision; epochs?: Epochs
 }
@@ -125,6 +133,9 @@ export interface DistributionHost {
   domain: string
   now(): number
   authorize(ctx: Ctx, intent?: Intent): void
+  // Resolve live grant facts under the same lease, including for stamp-less reads.
+  grant?(ctx: Ctx): Scope & { stamp: Stamp }
+  provesAbort?(ctx: Ctx, intent: Intent): boolean
   assertCurrent(ctx: Ctx, stamp: Stamp): void
   assertIsolation(decision: Decision, stamp: Stamp): void
   // Protected deny survives an audit failure and process restart. authorize must
@@ -163,7 +174,8 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
   function guard() {
     const rows = sql('SELECT * FROM catalog').all()
     check(rows.length === 1 && rows[0].format === 3 && rows[0].min_writer === 3 &&
-      rows[0].committed === 1 && rows[0].domain === domain, 'read_only')
+      rows[0].committed === 1 && rows[0].domain === domain &&
+      sql("SELECT 1 FROM sqlite_schema WHERE name='distribution_partitions'").get(), 'read_only')
   }
   function rollback() {
     if (db.isTransaction) db.exec('ROLLBACK')
@@ -187,22 +199,36 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
   }
   guard()
 
-  function project(id: string): Project {
-    const row = sql('SELECT * FROM distribution_projects WHERE project=?').get(id)
-    if (!row) return { epoch: 0, proofs: [], locks: [], isolated: {} }
+  function epochOf(id: string) {
+    return Number(sql('SELECT epoch FROM distribution_projects WHERE project=?').get(id)?.epoch ?? 0)
+  }
+
+  function partition(ctx: Ctx, scope: Scope): Partition {
+    return [ctx.projectInstance, ctx.principal.identityDomain, scope.sourceId, scope.publisher]
+  }
+
+  const where = 'project=? AND identityDomain=? AND source=? AND publisher=?'
+  function project(key: Partition): Project {
+    const epoch = epochOf(key[0])
+    const row = sql(`SELECT data,digest FROM distribution_partitions WHERE ${where}`).get(...key)
+    if (!row) return { epoch, proofs: [], locks: [], isolated: {} }
     const data: Project = JSON.parse(String(row.data))
-    check(row.digest === hash(data) && row.epoch === data.epoch, 'integrity')
-    return data
+    check(row.digest === hash([key, data]) && data.epoch <= epoch, 'integrity')
+    const owned = (p: Proof) => p.domain === domain && p.sourceId === key[2] && p.publisher === key[3]
+    check(data.proofs.every(owned) && data.locks.every(l => owned(l.consumerProof) && owned(l.providerProof)))
+    return { ...data, epoch }
   }
 
-  function save(id: string, data: Project) {
+  function save(key: Partition, data: Project) {
     check(Number.isSafeInteger(data.epoch), 'stale')
-    sql('INSERT OR REPLACE INTO distribution_projects VALUES(?,?,?,?)').run(id, data.epoch, encode(data), hash(data))
-    sql('DELETE FROM distribution_refs WHERE project=?').run(id)
-    for (const proof of data.proofs) sql('INSERT INTO distribution_refs VALUES(?,?)').run(id, proof.sha256)
+    sql('INSERT OR REPLACE INTO distribution_projects VALUES(?,?)').run(key[0], data.epoch)
+    sql('INSERT OR REPLACE INTO distribution_partitions VALUES(?,?,?,?,?,?)').run(...key, encode(data), hash([key, data]))
+    sql(`DELETE FROM distribution_refs WHERE ${where}`).run(...key)
+    for (const p of data.proofs) sql('INSERT INTO distribution_refs VALUES(?,?,?,?,?,?)').run(...key, p.sha256, p.keyId)
   }
 
-  function recover(): Point {
+  function recover(event: Event): Point {
+    event.recovery = []
     let point = { seq: 0, digest: origin }
     for (const row of sql('SELECT * FROM distribution_security_audit ORDER BY eventSeq').iterate()) {
       check(row.domain === domain && row.eventSeq === point.seq + 1 && row.previousDigest === point.digest &&
@@ -210,33 +236,42 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
       point = { seq: point.seq + 1, digest: String(row.eventDigest) }
     }
     const { sealed, pending } = host.checkpoint()
-    if (pending && same(pending.next, point)) host.finish(point)
-    else {
+    if (pending && same(pending.next, point)) {
+      if (pending.operation) event.recovery.push({ opId: pending.operation.opId, result: 'committed', basis: 'prepared_tail' })
+    } else {
       check(same(point, sealed), 'read_only')
       if (pending) {
         // A protected prepare with the old intact tail proves SQLite rolled back.
         const op = pending.operation
         if (op) {
           check(!sql('SELECT 1 FROM distribution_markers WHERE project=? AND opId=?').get(op.project, op.opId), 'integrity')
-          sql("UPDATE distribution_ops SET state='aborted' WHERE project=? AND opId=? AND state='pending' AND receipt IS NULL")
-            .run(op.project, op.opId)
+          check(sql("UPDATE distribution_ops SET state='aborted' WHERE project=? AND opId=? AND state='pending' AND receipt IS NULL")
+            .run(op.project, op.opId).changes === 1, 'integrity')
+          event.recovery.push({ opId: op.opId, result: 'aborted', basis: 'sealed_tail_no_marker' })
         }
-        host.finish(point)
       }
     }
     return point
   }
 
+  function prepare(point: Point, pending: Pending) {
+    // Leave the previous proof intact until the recovery audit has been appended.
+    if (host.checkpoint().pending) host.finish(point)
+    host.prepare(point, pending)
+  }
+
   function audit(event: Event, auditId: string, point: Point, result: string) {
-    const { ctx, stamp, intent, decision } = event
+    const { ctx, intent, decision } = event
+    const stamp = event.stamp ?? event.policy
     const payload = encode({
       requestId: ctx?.requestId, opId: intent?.opId ?? event.opId, action: event.action, mutation: intent?.action,
       subject: ctx && hash([ctx.principal.identityDomain, ctx.principal.subjectId]),
-      project: ctx && hash(ctx.projectInstance), source: intent?.sourceId, publisher: intent?.publisher,
+      project: ctx && hash(ctx.projectInstance), source: intent?.sourceId ?? event.scope?.sourceId,
+      publisher: intent?.publisher ?? event.scope?.publisher, recovery: event.recovery?.length ? event.recovery : undefined,
       artifacts: event.proofs?.map(({ sourceId, publisher, keyId, version, sha256, releaseDigest }) =>
         ({ sourceId, publisher, keyId, version, sha256, releaseDigest })),
       sequence: stamp?.sequence, policyDigest: stamp?.policyDigest, denyGeneration: stamp?.denyGeneration,
-      rules: decision?.rules.map(r => [r.ruleId, r.reasonCode]), before: event.before, after: event.after,
+      rules: decision?.rules.map(r => [ruleOrigin(r), r.ruleId, r.reasonCode]), before: event.before, after: event.after,
       affected: Object.entries(event.epochs ?? {}).map(([id, epoch]) => [hash(id), epoch - 1, epoch]),
       time: host.now(), result, repairOwner: ctx && intent?.action === 'repair' ? hash(ctx.principal.subjectId) : undefined,
     })
@@ -254,6 +289,19 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
       check(ctx.deadline > host.now(), 'timeout')
       check(ctx.principal.expiresAt > host.now())
       host.authorize(ctx, event.intent)
+      if (host.grant) {
+        const grant = host.grant(ctx)
+        check(grant && grant.sourceId && grant.publisher && grant.sourceId !== 'aio' && grant.publisher !== 'aio')
+        check(grant.stamp.domain === domain && grant.stamp.authEpoch === ctx.principal.authEpoch)
+        const scope = { sourceId: grant.sourceId, publisher: grant.publisher }
+        check(!event.scope || same(event.scope, scope))
+        event.scope = scope
+        event.policy = grant.stamp
+      } else {
+        const row = sql('SELECT source,publisher FROM distribution_grants WHERE grantHash=?').get(grantKey(ctx))
+        if (row) event.scope = { sourceId: String(row.source), publisher: String(row.publisher) }
+      }
+      if (event.intent) checkScope(event, event.intent)
       if (stamp) {
         check(stamp.authEpoch === ctx.principal.authEpoch && stamp.expiresAt > host.now(), 'stale')
         host.assertCurrent(ctx, stamp)
@@ -274,7 +322,7 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
       db.exec('BEGIN IMMEDIATE')
       started = true
       guard()
-      const point = recover()
+      const point = recover(event)
       validate(event)
       const id = randomUUID()
       const value = work(id)
@@ -283,7 +331,7 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
       const operation = event.action === 'commit' && event.intent && event.after !== undefined
         ? { project: event.intent.projectInstance, opId: event.intent.opId } : undefined
       prepared = true
-      host.prepare(point, { next, operation })
+      prepare(point, { next, operation })
       if (operation) host.fault?.('beforeCommit')
       db.exec('COMMIT')
       if (operation) host.fault?.('afterCommit')
@@ -294,14 +342,16 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
     } catch (error) {
       if (started) rollback()
       let code: DistributionError = error instanceof Failure ? error.code :
+        error instanceof Error && error.message === 'denied' ? 'denied' :
         (error as { errcode?: number })?.errcode === 5 ? 'busy' : 'unavailable'
       if (!prepared && started && code !== 'read_only') {
         try {
           db.exec('BEGIN IMMEDIATE')
           guard()
-          const point = recover()
+          const point = recover(event)
+          if (event.scan && event.ctx) scan(event.ctx.projectInstance, event)
           const next = audit(event, randomUUID(), point, code)
-          host.prepare(point, { next })
+          prepare(point, { next })
           db.exec('COMMIT')
           host.finish(next)
         } catch {
@@ -313,40 +363,94 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
     }
   }
 
+  function ruleOrigin(rule: PolicyRevocation & { local?: boolean }) {
+    return rule.local ? 'local' : 'upstream'
+  }
+
   function rules() {
     return sql('SELECT rule FROM distribution_rules').all().map(row => JSON.parse(String(row.rule)) as PolicyRevocation)
       .filter(r => !r.liftApproval && r.effectiveAt <= host.now())
   }
 
+  // Legacy hosts authorize a single source/publisher per grant via the intent.
+  // Pin that authorization, never infer a grant from project contents.
+  function grantKey(ctx: Ctx) {
+    return hash([ctx.projectInstance, ctx.principal.identityDomain, ctx.principal.subjectId, ctx.grantId])
+  }
+
+  function checkScope(event: Event, intent: Intent) {
+    const scope = event.scope
+    check(!scope || (scope.sourceId === intent.sourceId && scope.publisher === intent.publisher))
+  }
+
+  function scan(project: string, event: Event) {
+    for (const row of sql(`SELECT opId,state FROM distribution_ops WHERE project=? AND state IN ('pending','unknown')`).all(project)) {
+      const opId = String(row.opId)
+      if (row.state === 'pending' && live.has(encode([project, opId]))) continue
+      if (row.state === 'pending') {
+        sql("UPDATE distribution_ops SET state='unknown' WHERE project=? AND opId=?").run(project, opId)
+        event.recovery?.push({ opId, result: 'unknown', basis: 'abandoned_pending' })
+      }
+      sql('INSERT OR IGNORE INTO distribution_uncertain VALUES(?,?)').run(project, opId)
+    }
+  }
+
   function lookup(ctx: Ctx, opId: string, event: Event): Op {
-    const row = sql('SELECT * FROM distribution_ops WHERE project=? AND opId=? AND identityDomain=? AND subject=?')
-      .get(ctx.projectInstance, opId, ctx.principal.identityDomain, ctx.principal.subjectId)
+    check(event.scope)
+    const row = sql(`SELECT * FROM distribution_ops WHERE ${where} AND opId=? AND subject=?`)
+      .get(...partition(ctx, event.scope), opId, ctx.principal.subjectId)
     check(row)
     const intent: Intent = JSON.parse(String(row.intent))
     check(intent.opId === opId && intent.projectInstance === ctx.projectInstance &&
       intent.identityDomain === ctx.principal.identityDomain && intent.subjectId === ctx.principal.subjectId)
     host.authorize(ctx, intent)
+    checkScope(event, intent)
     event.intent = intent
     const marker = sql('SELECT * FROM distribution_markers WHERE project=? AND opId=?').get(ctx.projectInstance, opId)
-    const current = project(ctx.projectInstance)
+    const current = project(partition(ctx, intent))
     event.before = current.epoch
-    if (marker && row.receipt && row.state === 'committed' && sql('SELECT json_valid(?) valid').get(row.receipt)?.valid) {
+    function reconciled(state: 'committed' | 'aborted', basis: string) {
+      if (ctx.action !== 'reconcile') return
+      if (sql('DELETE FROM distribution_uncertain WHERE project=? AND opId=?').run(ctx.projectInstance, opId).changes) {
+        event.recovery?.push({ opId, result: state, basis })
+      }
+    }
+    const recovering = row.state === 'unknown' && ctx.action === 'reconcile'
+    if (marker && row.receipt && (row.state === 'committed' || recovering) &&
+      sql('SELECT json_valid(?) valid').get(row.receipt)?.valid) {
       const receipt: Receipt = JSON.parse(String(row.receipt))
+      const audit = typeof receipt?.auditId === 'string' &&
+        sql('SELECT payload FROM distribution_security_audit WHERE auditId=?').get(receipt.auditId)
       if (receipt?.opId === opId && receipt.epoch === marker.epoch && current.epoch >= receipt.epoch &&
         (current.epoch > receipt.epoch || marker.snapshot === hash(current)) &&
-        marker.digest === hash([intent, receipt, marker.snapshot]) &&
-        sql('SELECT 1 FROM distribution_security_audit WHERE auditId=?').get(receipt.auditId)) {
+        marker.digest === hash([intent, receipt, marker.snapshot]) && audit) {
+        const recorded = JSON.parse(String(audit.payload))
+        check(recorded.action === 'commit' && recorded.opId === opId && recorded.result === 'ok' &&
+          recorded.project === hash(ctx.projectInstance) && recorded.after === receipt.epoch, 'integrity')
+        event.policy ??= recorded
+        if (recovering) sql("UPDATE distribution_ops SET state='committed' WHERE project=? AND opId=?")
+          .run(ctx.projectInstance, opId)
+        reconciled('committed', 'verified_receipt')
         return { intent, state: 'committed', receipt }
       }
     }
+    if (!marker && !row.receipt && recovering &&
+      host.provesAbort?.(ctx, intent) === true) {
+      sql("UPDATE distribution_ops SET state='aborted' WHERE project=? AND opId=?").run(ctx.projectInstance, opId)
+      reconciled('aborted', 'protected_abort')
+      return { intent, state: 'aborted' }
+    }
     if (!marker && !row.receipt && (row.state === 'aborted' || row.state === 'pending')) {
+      if (row.state === 'aborted') reconciled('aborted', 'recorded_abort')
       if (row.state === 'aborted' || (ctx.action !== 'reconcile' && live.has(encode([ctx.projectInstance, opId])))) {
         return { intent, state: row.state }
       }
     }
     sql('INSERT OR IGNORE INTO distribution_uncertain VALUES(?,?)').run(ctx.projectInstance, opId)
-    sql("UPDATE distribution_ops SET state='unknown' WHERE project=? AND opId=? AND state='pending'")
-      .run(ctx.projectInstance, opId)
+    if (sql("UPDATE distribution_ops SET state='unknown' WHERE project=? AND opId=? AND state='pending'")
+      .run(ctx.projectInstance, opId).changes) {
+      event.recovery?.push({ opId, result: 'unknown', basis: 'missing_terminal_proof' })
+    }
     return { intent, state: 'unknown' }
   }
 
@@ -372,7 +476,9 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
     async snapshot(ctx, stamp) {
       const event: Event = { ctx, stamp, action: 'snapshot' }
       return run(event, () => {
-        const old = project(ctx.projectInstance)
+        check(event.scope || stamp.epoch === 0)
+        const old: Project = event.scope ? project(partition(ctx, event.scope)) :
+          { epoch: 0, proofs: [], locks: [], isolated: {} }
         event.before = old.epoch
         check(old.epoch === stamp.epoch, 'stale')
         const denied = blocked(old, rules())
@@ -396,6 +502,13 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
           i.projectInstance === ctx.projectInstance && i.action === ctx.action && i.publisher !== 'aio' && i.sourceId !== 'aio')
         event.intent = i
         host.authorize(ctx, i)
+        checkScope(event, i)
+        if (!host.grant && !event.scope) {
+          sql('INSERT INTO distribution_grants VALUES(?,?,?)').run(grantKey(ctx), i.sourceId, i.publisher)
+          event.scope = { sourceId: i.sourceId, publisher: i.publisher }
+        }
+        event.scan = true
+        scan(i.projectInstance, event)
         const keys = [i.v, i.sourceId, i.identityDomain, i.projectInstance, i.subjectId, i.binding, i.action, i.requestKey]
         const hit = sql(`SELECT opId FROM distribution_ops WHERE
           (v,source,identityDomain,project,subject,binding,action,requestKey)=(?,?,?,?,?,?,?,?)`).get(...keys)
@@ -406,9 +519,10 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
           return prior
         }
         available(i)
-        event.before = project(i.projectInstance).epoch
+        event.before = epochOf(i.projectInstance)
         check(i.expectedEpoch === event.before, 'stale')
-        sql("INSERT INTO distribution_ops VALUES(?,?,?,?,?,?,?,?,?,?,'pending',NULL)").run(...keys, i.opId, encode(i))
+        sql("INSERT INTO distribution_ops VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',NULL)")
+          .run(...keys, i.publisher, i.opId, encode(i))
         created = true
         return { intent: i, state: 'pending' as const }
       })
@@ -434,14 +548,17 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
         check(prior.state === 'pending' && op.state === 'pending', 'busy')
         available(i)
         const id = ctx.projectInstance
-        const old = project(id)
+        const key = partition(ctx, i)
+        const old = project(key)
         check(old.epoch === i.expectedEpoch && plan.epoch === old.epoch && stamp.epoch === old.epoch &&
           same(stamp, plan.stamp) && plan.expiresAt > host.now() && confirmation.expiresAt > host.now(), 'stale')
         check(same(confirmation.principal, ctx.principal) && confirmation.projectInstance === id &&
           confirmation.root === ctx.root && confirmation.action === i.action && confirmation.planDigest === plan.digest &&
           confirmation.nonce && !sql('SELECT 1 FROM distribution_markers WHERE nonce=?').get(confirmation.nonce))
-        host.verifyPlan(ctx, i, plan)
         const { proofs, locks, diff } = plan
+        const owned = (p: Proof) => p.domain === domain && p.publisher === i.publisher && p.sourceId === i.sourceId
+        check(proofs.every(owned) && locks.every(l => owned(l.consumerProof) && owned(l.providerProof)))
+        host.verifyPlan(ctx, i, plan)
         event.proofs = proofs
         const before = old.proofs.map(p => p.sha256)
         const after = proofs.map(p => p.sha256)
@@ -451,13 +568,11 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
         for (const [k, list] of Object.entries({ bound, removed, retained })) {
           check(same([...diff[k as keyof typeof diff]].sort(), list.sort()), 'conflict')
         }
-        const owned = (p: Proof) => p.domain === domain && p.publisher === i.publisher && p.sourceId === i.sourceId
-        for (const p of old.proofs) if (removed.includes(p.sha256)) check(owned(p))
         if (i.action === 'repair') check(!bound.length && removed.length)
         const denied = rules()
         for (const p of proofs) {
-          check(p.domain === domain && !denied.some(rule => matches(p, rule)))
-          if (bound.includes(p.sha256)) check(owned(p) && same(p.target, i.target) && old.isolated[p.sha256] !== 'isolated')
+          check(!denied.some(rule => matches(p, rule)))
+          if (bound.includes(p.sha256)) check(same(p.target, i.target) && old.isolated[p.sha256] !== 'isolated')
           else check(old.proofs.some(q => q.sha256 === p.sha256 && group(q) === group(p)))
           host.verify(ctx, p, stamp)
         }
@@ -468,7 +583,7 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
         for (const p of proofs) if (bound.includes(p.sha256)) install(p)
         const epoch = old.epoch + 1
         const data = { proofs, locks, epoch, isolated: {} }
-        save(id, data)
+        save(key, data)
         const receipt = { ...diff, epoch, opId: i.opId, auditId }
         const snapshot = hash(data)
         sql('INSERT INTO distribution_markers VALUES(?,?,?,?,?,?)')
@@ -488,22 +603,39 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
       return run(event, () => {
         check(decision.state !== 'unknown')
         for (const rule of decision.rules) {
-          const row = sql('SELECT * FROM distribution_rules WHERE id=?').get(rule.ruleId)
+          const origin = ruleOrigin(rule)
+          const generation = origin === 'local' ? stamp.denyGeneration : stamp.sequence
+          check(Number.isSafeInteger(generation) && generation > 0, 'stale')
+          const row = sql('SELECT * FROM distribution_rules WHERE origin=? AND id=?').get(origin, rule.ruleId)
           if (row) {
             const prior: PolicyRevocation = JSON.parse(String(row.rule))
-            check(Number(row.sequence) <= stamp.sequence && (same(prior, rule) ||
-              (rule.liftApproval && stamp.sequence > Number(row.sequence) && same(rule.scope, prior.scope) &&
-                rule.reasonCode === prior.reasonCode)), 'stale')
+            check(generation >= Number(row.generation), 'stale')
+            if (!same(prior, rule)) {
+              check(generation > Number(row.generation), 'stale')
+              if (rule.liftApproval) check(!prior.liftApproval && same(rule, { ...prior, liftApproval: rule.liftApproval }), 'stale')
+              else check(origin === 'local' && prior.liftApproval, 'stale')
+            }
           } else check(!rule.liftApproval)
-          sql('INSERT OR REPLACE INTO distribution_rules VALUES(?,?,?)').run(rule.ruleId, stamp.sequence, encode(rule))
+          sql('INSERT OR REPLACE INTO distribution_rules VALUES(?,?,?,?)').run(origin, rule.ruleId, generation, encode(rule))
         }
         const active = rules()
         check(decision.state !== 'deny' || active.length)
         const epochs: Epochs = Object.create(null)
         event.epochs = epochs
-        for (const row of sql('SELECT project FROM distribution_projects ORDER BY project').all()) {
-          const id = String(row.project)
-          const old = project(id)
+        const affected = new Map<string, Partition>()
+        for (const { scope } of decision.rules) {
+          const [column, value] = 'publisher' in scope ? ['publisher', scope.publisher] :
+            'sourceId' in scope ? ['source', scope.sourceId] :
+            'keyId' in scope ? ['keyId', scope.keyId] : ['digest', scope.sha256]
+          const rows = sql(`SELECT DISTINCT project,identityDomain,source,publisher FROM distribution_refs WHERE ${column}=?`)
+          for (const row of rows.iterate(value)) {
+            const key: Partition = [String(row.project), String(row.identityDomain), String(row.source), String(row.publisher)]
+            affected.set(encode(key), key)
+          }
+        }
+        for (const key of affected.values()) {
+          const id = key[0]
+          const old = project(key)
           const denied = blocked(old, active)
           const next: Project['isolated'] = {}
           for (const p of old.proofs) {
@@ -512,8 +644,9 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
           }
           if (same(next, old.isolated)) continue
           old.isolated = next
-          epochs[id] = ++old.epoch
-          save(id, old)
+          old.epoch = epochs[id] ?? old.epoch + 1
+          epochs[id] = old.epoch
+          save(key, old)
         }
         return epochs
       })

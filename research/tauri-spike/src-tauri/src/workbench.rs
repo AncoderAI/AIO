@@ -348,17 +348,17 @@ fn project_action(channel: &str, request: &Value) -> Result<bool, String> {
 // A webview label authenticates the transport, never a distribution principal.
 #[derive(PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Principal {
-    identity_domain: String,
-    subject_id: String,
-    session: String,
-    window: String,
-    strength: String,
-    expires_at: u64,
-    auth_epoch: u64,
+pub(crate) struct Principal {
+    pub(crate) identity_domain: String,
+    pub(crate) subject_id: String,
+    pub(crate) session: String,
+    pub(crate) window: String,
+    pub(crate) strength: String,
+    pub(crate) expires_at: u64,
+    pub(crate) auth_epoch: u64,
 }
 
-trait DistributionIdentity: Send + Sync {
+pub(crate) trait DistributionIdentity: Send + Sync {
     fn resolve_principal(&self, caller: &tauri::Webview) -> Option<Principal>;
     fn check_grant(&self, principal: &Principal, scope: &Value, auth_epoch: u64) -> bool;
     // Bind the independent authentication to the sidecar's one-use plan challenge.
@@ -366,7 +366,7 @@ trait DistributionIdentity: Send + Sync {
     fn on_revoked(&self, callback: fn(&str, u64)) -> bool;
 }
 
-type IdentityProvider = Arc<dyn DistributionIdentity>;
+pub(crate) type IdentityProvider = Arc<dyn DistributionIdentity>;
 
 fn distribution_principal(
     app: &tauri::AppHandle,

@@ -11,7 +11,19 @@ import { decodeStaticJson } from './static-package-host'
 type Key = { keyId: string; publicKey: string }
 type Signed = { raw: Uint8Array; sig: Uint8Array }
 type Channel = 'trial' | 'stable'
-type Rule = PolicyRevocation
+// Origin is attached only after validation, never accepted in a signed policy page.
+type Rule = PolicyRevocation & { local?: boolean }
+const signedRollouts = new WeakMap<Stamp, Policy['rollouts']>()
+
+export function assertSignedRollout(stamp: Stamp, rollout: Policy['rollouts'][number]) {
+  const page = signedRollouts.get(stamp)
+  // Alternate policy implementations own their own leases.
+  if (!page) return
+  const signed = page.find(r => r.rolloutId === rollout.rolloutId)
+  ensure(signed, 'denied')
+  ensure(signed.revision === rollout.revision, 'stale')
+  ensure(isDeepStrictEqual(signed, rollout))
+}
 type Recovery = {
   compromisedKeyId: string
   invalidFrom: number
@@ -216,9 +228,9 @@ function applyRules(map: Map<string, Rule>, changes: Rule[], generation: number,
     if (rule.liftApproval) {
       const { liftApproval, ...original } = rule
       ensure(liftApproval.trim() && old && isDeepStrictEqual(old, original))
-    } else ensure(!old)
+    } else ensure(!old || (local && old.liftApproval))
     map.set(rule.ruleId, rule)
-    transitions.push({ local, rule, generation, at: rule.liftApproval ? at : rule.effectiveAt })
+    transitions.push({ local, rule: local ? { ...rule, local } : rule, generation, at: rule.liftApproval ? at : rule.effectiveAt })
   }
 }
 
@@ -232,6 +244,7 @@ function replay(options: DistributionPolicyOptions, input: ProtectedDistribution
   const transitions: Transition[] = []
   const upstream = new Map<string, Rule>()
   const overrides = new Map<string, Rule>()
+  const revisions = new Map<string, { revision: number; digest: string }>()
   const keys = new Set([input.root.keyId, ...input.sdkKeyIds])
   const revoked = new Set<string>()
   const publishers = new Set<string>()
@@ -284,6 +297,13 @@ function replay(options: DistributionPolicyOptions, input: ProtectedDistribution
       for (const publisher of p.publishers) publishers.add(publisher.keyId)
       // Compromised pages can tighten the baseline but cannot lift a denial.
       const discarded = next?.recovery && n >= next.recovery.invalidFrom
+      for (const rollout of discarded ? [] : p.rollouts) {
+        const old = revisions.get(rollout.rolloutId)
+        const digest = hash(JSON.stringify(rollout))
+        ensure(!old || rollout.revision >= old.revision, 'stale')
+        ensure(!old || rollout.revision !== old.revision || old.digest === digest)
+        revisions.set(rollout.rolloutId, { revision: rollout.revision, digest })
+      }
       applyRules(upstream, discarded ? p.revocations.filter(rule => !rule.liftApproval) : p.revocations,
         n, false, transitions, received)
       current = p
@@ -318,9 +338,10 @@ function decision(input: ProtectedDistribution, chain: ReturnType<typeof replay>
   for (const map of [chain.upstream, chain.overrides]) {
     for (const rule of map.values()) {
       if (!Object.entries(rule.scope).every(([key, value]) => artifact[key as keyof Artifact] === value)) continue
-      if (rule.liftApproval) {
-        if (input.reapproved(artifact, rule, map === chain.overrides) !== true) rules.push(rule)
-      } else if (rule.effectiveAt <= now) rules.push(rule)
+      const local = map === chain.overrides
+      if (rule.liftApproval ? input.reapproved(artifact, rule, local) !== true : rule.effectiveAt <= now) {
+        rules.push(local ? { ...rule, local } : rule)
+      }
     }
   }
   return { state: rules.length ? 'deny' : 'allow', rules, nextBoundary: boundary }
@@ -408,6 +429,7 @@ export function createDistributionPolicy(options: DistributionPolicyOptions): Di
       denyGeneration: next.denyGeneration, authEpoch: ctx.principal.authEpoch, epoch: input.epoch, expiresAt,
     }
     if (refresh) {
+      signedRollouts.set(stamp, current.rollouts)
       store.publish(saved, next, chain.transitions, expiresAt)
       ensure(isDeepStrictEqual(store.read(domain), next))
       closed.delete(domain)

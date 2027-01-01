@@ -104,6 +104,15 @@ async function fixture(rollback = false) {
 }
 
 describe('distribution rollout', () => {
+  it('rechecks the rollout after consuming confirmation and before writing an intent', async () => {
+    const f = await fixture()
+    const plan = await f.plan()
+    f.host.consume = () => { f.evidence.rollout.revision++ }
+    expect(await f.promote(plan)).toMatchObject({ code: 'stale' })
+    expect(f.commit).not.toHaveBeenCalled()
+    expect(f.db.prepare("SELECT 1 FROM distribution_ops WHERE opId='op'").get()).toBeUndefined()
+  })
+
   it('requires a separate confirmed plan for each project and explicit group expansion', async () => {
     const f = await fixture()
     const p = await f.plan()

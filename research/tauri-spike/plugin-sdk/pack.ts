@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseRelease, parseReleaseSignature } from '../contracts/plugins/distribution'
 import { buildSha256Sums, isSafeFileName, writeDeterministicFiles } from './checksums'
@@ -80,14 +80,46 @@ function readManifest(inputDirectory: string, manifestFile: string): SdkResult<U
     return fail('invalid', 'Input directory must contain only the manifest file')
   }
   const path = join(inputDirectory, manifestFile)
+  let link
   try {
-    const info = lstatSync(path)
-    if (!info.isFile() || info.isSymbolicLink()) return fail('invalid', 'Manifest must be a regular file')
-    const bytes = readFileSync(path)
-    if (bytes.byteLength > MAX_JSON_BYTES) return fail('too_large', 'Manifest is too large')
-    return ok(bytes)
+    link = lstatSync(path)
   } catch {
     return fail('unavailable', 'Cannot read manifest')
+  }
+  if (!link.isFile() || link.isSymbolicLink()) return fail('invalid', 'Manifest must be a regular file')
+  let fd: number | undefined
+  try {
+    const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0
+    fd = openSync(path, constants.O_RDONLY | noFollow)
+    const info = fstatSync(fd)
+    if (!info.isFile() || info.isSymbolicLink() || info.dev !== link.dev || info.ino !== link.ino) {
+      return fail('invalid', 'Manifest must be a regular file')
+    }
+    if (info.size > MAX_JSON_BYTES) return fail('too_large', 'Manifest is too large')
+    const bytes = Buffer.allocUnsafe(info.size)
+    let offset = 0
+    while (offset < bytes.byteLength) {
+      const count = readSync(fd, bytes, offset, bytes.byteLength - offset, null)
+      if (count <= 0) return fail('unavailable', 'Cannot read manifest')
+      offset += count
+    }
+    const extra = Buffer.allocUnsafe(1)
+    if (readSync(fd, extra, 0, 1, null) > 0) return fail('too_large', 'Manifest is too large')
+    return ok(bytes)
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error &&
+      (error.code === 'ELOOP' || error.code === 'EMLINK')) {
+      return fail('invalid', 'Manifest must be a regular file')
+    }
+    return fail('unavailable', 'Cannot read manifest')
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close failures after read completes.
+      }
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { join } from 'node:path'
 import { parseReleaseSignature } from '../contracts/plugins/distribution'
 import { verifySha256Sums, isSafeFileName } from './checksums'
@@ -109,13 +109,46 @@ export function readSdkFiles(directory: string, prefix: string): SdkResult<SdkAr
   }
   const read = (name: string, max: number): SdkResult<Uint8Array> => {
     const path = join(directory, name)
+    let link
     try {
-      const info = lstatSync(path)
-      if (!info.isFile() || info.isSymbolicLink()) return fail('invalid', `Not a regular file: ${name}`)
-      if (info.size > max) return fail('too_large', `File is too large: ${name}`)
-      return ok(readFileSync(path))
+      link = lstatSync(path)
     } catch {
       return fail('unavailable', `Cannot read ${name}`)
+    }
+    if (!link.isFile() || link.isSymbolicLink()) return fail('invalid', `Not a regular file: ${name}`)
+    let fd: number | undefined
+    try {
+      const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0
+      fd = openSync(path, constants.O_RDONLY | noFollow)
+      const info = fstatSync(fd)
+      if (!info.isFile() || info.isSymbolicLink() || info.dev !== link.dev || info.ino !== link.ino) {
+        return fail('invalid', `Not a regular file: ${name}`)
+      }
+      if (info.size > max) return fail('too_large', `File is too large: ${name}`)
+      const bytes = Buffer.allocUnsafe(info.size)
+      let offset = 0
+      while (offset < bytes.byteLength) {
+        const count = readSync(fd, bytes, offset, bytes.byteLength - offset, null)
+        if (count <= 0) return fail('unavailable', `Cannot read ${name}`)
+        offset += count
+      }
+      const extra = Buffer.allocUnsafe(1)
+      if (readSync(fd, extra, 0, 1, null) > 0) return fail('too_large', `File is too large: ${name}`)
+      return ok(bytes)
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error &&
+        (error.code === 'ELOOP' || error.code === 'EMLINK')) {
+        return fail('invalid', `Not a regular file: ${name}`)
+      }
+      return fail('unavailable', `Cannot read ${name}`)
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {
+          // Ignore close failures after read completes.
+        }
+      }
     }
   }
   const zip = read(`${prefix}.zip`, MAX_ZIP_BYTES)

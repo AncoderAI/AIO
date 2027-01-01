@@ -19,6 +19,9 @@ import { createProjectGrants, type DesktopCaller, type ProjectAuthority, Project
 import type { Authorize } from './project-resources'
 import { createStaticPackageHost, decodeStaticJson } from './static-package-host'
 import { createDistributionHost, distributionChannel, type DistributionServices } from './distribution-host'
+import { createDistributionPolicy, type DistributionPolicyOptions } from './distribution-policy'
+import { createDistributionRollout, type RolloutHost } from './distribution-rollout'
+import { openDistributionStore, type DistributionHost } from './distribution-store'
 import { type ApprovalBinding, type TrustedIdentityService, verifyTrustedApproval } from './trusted-identity'
 import type { WorkflowAuthorization, WorkflowNodeDispatchInput, WorkflowProductionHost } from './workflow-dispatch'
 
@@ -29,6 +32,39 @@ const staticChannel = 'plugins:static-packages'
 const artifactChannel = 'plugins:project-artifacts'
 const GRANT_TTL_MS = 10 * 60_000
 export const projectChannels = new Set([capabilities, confirm, grantChannel, staticChannel, artifactChannel, distributionChannel])
+
+type DistributionBootstrap = (root: string) => {
+  services: Omit<DistributionServices, 'policy' | 'store' | 'rollout'>
+  policy: DistributionPolicyOptions
+  database: DatabaseSync
+  catalog: DistributionHost
+  rollout: RolloutHost
+}
+
+// Only the linked, trusted desktop bootstrap can register a protected provider.
+// Never load a provider from a project, renderer request or user configuration.
+let distributionBootstrap: DistributionBootstrap | undefined
+export function registerDistributionBootstrap(bootstrap: DistributionBootstrap) {
+  requireAccess(!distributionBootstrap)
+  distributionBootstrap = bootstrap
+}
+
+export function createProductionDistribution(root: string, diagnostic: (message: string) => void): DistributionServices | undefined {
+  if (!distributionBootstrap) return
+  try {
+    const { services, policy: options, database, catalog, rollout } = distributionBootstrap(root)
+    requireAccess(catalog.domain && catalog.domain === rollout.domain &&
+      [catalog.grant, services.resolvePrincipal, services.checkGrant, services.onRevoked, services.reauthenticate,
+        services.files, services.historicalProof, services.repairKeys, services.audit].every(fn => typeof fn === 'function'))
+    const policy = createDistributionPolicy(options)
+    const store = openDistributionStore(database, catalog)
+    return Object.assign(services, { policy, store, rollout: createDistributionRollout(policy, store, rollout) })
+  } catch {
+    diagnostic('[plugin-distribution] unavailable')
+    return undefined
+  }
+}
+
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex')
 
 function requireAccess(ok: unknown, code: 'invalid' | 'denied' | 'timeout' | 'busy' | 'unavailable' = 'denied'): asserts ok {
@@ -258,7 +294,7 @@ function projectErrorCode(error: unknown) {
   if (error instanceof ProjectGrantError || error instanceof ProjectArtifactError) return error.code
   if (!(error instanceof Error)) return 'denied'
   if (error.message === 'Artifact held') return 'busy'
-  return ['invalid', 'busy', 'denied', 'timeout', 'too_large', 'stale', 'conflict', 'integrity',
+  return ['invalid', 'busy', 'denied', 'timeout', 'too_large', 'stale', 'conflict', 'integrity', 'incompatible',
     'read_only', 'unavailable', 'isolated'].includes(error.message) ? error.message : 'denied'
 }
 
@@ -585,7 +621,7 @@ function createProjectBridge(env: ProjectEnvironment) {
         timer = setTimeout(() => controller.abort(), Math.max(0, caller.deadline - Date.now()))
         const reply = await distribution.handle(distributionChannel, args[0], caller, prepare, confirmation)
         if (!prepare) return reply
-        requireAccess(reply.ok)
+        if (!reply.ok) throw Error(reply.code)
         return reply.value
       }
       requireAccess(!confirmation || (!negotiate && !prepare && proof && proof.expiresAt > Date.now()))

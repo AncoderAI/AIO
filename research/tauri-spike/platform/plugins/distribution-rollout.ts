@@ -4,6 +4,7 @@ import type {
   AuthProof, Change, Confirmation, Ctx, DistributionError, DistributionPolicy, DistributionRollout,
   DistributionStore, Intent, Op, Plan, Proof, Receipt, ReleaseFile, Result, Rollout, Snapshot, Stamp,
 } from '../../contracts/plugins/distribution'
+import { assertSignedRollout } from './distribution-policy'
 import { resolveDistribution } from './distribution-store'
 
 type Action = 'promote' | 'rollback'
@@ -90,7 +91,7 @@ function scope(ctx: Ctx, e: Evidence, action: Action, now: number) {
 
 type Prepared = {
   ctx: Ctx; change: Change; plan: Plan; evidence: Evidence; action: Action
-  candidate: Proof; created: number
+  candidate: Proof; before: Snapshot; created: number
 }
 type Attempt = { op: Op; diff?: Plan['diff'] }
 
@@ -178,6 +179,7 @@ export function createDistributionRollout(
     check(before.epoch === stamp.epoch, 'stale')
     const evidence = structuredClone(host.read(ctx, stamp, candidate, before))
     const r = evidence.rollout
+    assertSignedRollout(stamp, r)
     const owned = (p: Proof) => p.domain === stamp.domain && p.sourceId === r.sourceId &&
       p.publisher === r.publisher && p.id === r.id && same(p.target, r.target)
     const current = before.proofs.filter(owned)
@@ -211,7 +213,7 @@ export function createDistributionRollout(
       ctx.principal, ctx.projectInstance, ctx.root])
     const plan = { ...body, stamp, digest }
     if (prior) check(digest === prior.plan.digest, 'stale')
-    return { ctx, change, plan, evidence, action, candidate, created: host.now() }
+    return { ctx, change, plan, evidence, action, candidate, before, created: host.now() }
   }
 
   function validate(ctx: Ctx, p: Prepared, c: Confirmation) {
@@ -244,7 +246,7 @@ export function createDistributionRollout(
     let timer: ReturnType<typeof setTimeout> | undefined
     let cancelled = false
     async function execute() {
-      const { plan, candidate, evidence } = await prepare(ctx, p.change, p)
+      const { plan, candidate, evidence, before } = await prepare(ctx, p.change, p)
       const intent: Intent = {
         v: 1, ...pair(ctx), identityDomain: ctx.principal.identityDomain, action, opId,
         sourceId: candidate.sourceId, publisher: candidate.publisher, target: candidate.target,
@@ -258,6 +260,7 @@ export function createDistributionRollout(
         if (auth) validate(ctx, p, auth)
         host.authorize(ctx, evidence, action)
         policy.assertCurrent(ctx, plan.stamp)
+        check(same(structuredClone(host.read(ctx, plan.stamp, candidate, before).rollout), evidence.rollout), 'stale')
       }
       guard()
       host.consume(ctx, c, auth)

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual as same } from 'node:util'
 import {
   parseDistributionRequest, type AuthProof, type Confirmation, type Ctx, type DistributionPolicy,
-  type DistributionRequest, type DistributionRollout, type DistributionStore, type Intent, type Plan,
+  type DistributionError, type DistributionRequest, type DistributionRollout, type DistributionStore, type Intent, type Plan,
   type Principal, type Proof, type Receipt, type ReleaseFile, type Result, type Stamp,
 } from '../../contracts/plugins/distribution'
 import { resolveDistribution } from './distribution-store'
@@ -27,6 +27,8 @@ export interface DistributionServices {
   onRevoked(listener: (scope: string, newAuthEpoch: number) => void): () => void
   reauthenticate(principal: Principal, instance: string, action: 'rollback', digest: string, nonce: string): Promise<AuthProof | undefined>
   files(ctx: Ctx, releaseDigest: string): Promise<ReleaseFile>
+  // Protected commit evidence, including retired bindings. Reject isolated or foreign records.
+  historicalProof(ctx: Ctx, receipt: Receipt, digest: string, stamp: Stamp): Proof | undefined
   // Protected lookup includes isolated tombstones, never their content.
   repairKeys(ctx: Ctx, grant: Grant): readonly string[]
   audit(requestId: string, action: string, result: 'allow' | 'denied'): void
@@ -39,12 +41,29 @@ type Environment = {
 }
 type Prepared = { plan: Plan; owner: string; mode: Intent['action']; confirmed?: Confirmation }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-function check(value: unknown): asserts value {
-  if (!value) throw Error('denied')
+class Failure extends Error {
+  constructor(readonly code: DistributionError) {
+    super(code)
+  }
+}
+function check(value: unknown, code: DistributionError = 'denied'): asserts value {
+  if (!value) throw new Failure(code)
 }
 function unwrap<T>(result: Result<T>) {
-  check(result.ok)
+  if (!result.ok) throw new Failure(result.code)
   return result.value
+}
+function failureCode(error: unknown): DistributionError {
+  if (error instanceof Error && error.name === 'TimeoutError') return 'timeout'
+  const code = error && typeof error === 'object' && 'code' in error ? error.code :
+    error instanceof Error ? error.message : undefined
+  switch (code) {
+    case 'invalid': case 'too_large': case 'denied': case 'integrity': case 'incompatible':
+    case 'stale': case 'conflict': case 'busy': case 'read_only': case 'unavailable': case 'timeout':
+      return code
+    default:
+      return 'unavailable'
+  }
 }
 function revision(s: Stamp) {
   return [s.domain, s.rootRevision, s.sequence, s.policyDigest, s.denyGeneration, s.authEpoch]
@@ -92,6 +111,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
     if (token) challenges.delete(token)
     const start = generation
     let action = 'invalid'
+    let recheck: (() => void) | undefined
     try {
       check(channel === distributionChannel)
       const r = unwrap(parseDistributionRequest(input))
@@ -128,9 +148,10 @@ export function createDistributionHost(s: DistributionServices, env: Environment
         live()
         const stamp = unwrap(await policy.refreshPolicy(ctx, grant!.domain))
         live()
-        check(stamp.domain === grant!.domain && stamp.authEpoch === ctx.principal.authEpoch && stamp.expiresAt > Date.now())
+        check(stamp.domain === grant!.domain && stamp.authEpoch === ctx.principal.authEpoch)
+        check(stamp.expiresAt > Date.now(), 'stale')
         const snapshot = unwrap(await store.snapshot(ctx, stamp))
-        check(snapshot.epoch === stamp.epoch)
+        check(snapshot.epoch === stamp.epoch, 'stale')
         const visible = snapshot.proofs.filter(owned)
         for (const proof of visible) await verify(proof, stamp)
         live()
@@ -138,6 +159,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
         return { stamp, snapshot, visible }
       }
       live()
+      recheck = live
       env.persist?.(r, project.projectInstance)
       const { stamp, snapshot, visible } = await read()
       const locks = snapshot.locks.filter(l => owned(l.consumerProof) && owned(l.providerProof))
@@ -155,11 +177,14 @@ export function createDistributionHost(s: DistributionServices, env: Environment
       check(native === (prepare || !!token) && !(prepare && token))
       const entry = 'planId' in r ? plans.get(r.planId) : undefined
       if ('planId' in r) {
-        check(entry && entry.owner === owner && entry.plan.expiresAt > Date.now() && entry.mode === grant.mode)
+        check(entry && entry.owner === owner && entry.mode === grant.mode)
+        check(entry.plan.expiresAt > Date.now(), 'stale')
         if (entry.mode === 'repair') repairAllowed(entry.plan.diff.removed)
         for (const proof of entry.plan.proofs) await verify(proof, stamp)
-        if ('expectedEpoch' in r) check(r.expectedEpoch === stamp.epoch &&
-          (r.action === entry.mode || (r.action === 'apply' && entry.mode === 'repair')))
+        if ('expectedEpoch' in r) {
+          check(r.action === entry.mode || (r.action === 'apply' && entry.mode === 'repair'))
+          check(r.expectedEpoch === stamp.epoch, 'stale')
+        }
       }
       const binding = hash([owner, r, requestId, entry?.plan.digest, grant.mode])
       live()
@@ -262,7 +287,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
               const target = { os: 'any', arch: 'any', abi: 'none' } as const
               const intent: Intent = { v: 1, identityDomain: principal.identityDomain, subjectId: principal.subjectId,
                 projectInstance: project.projectInstance, action: mode, sourceId: grant.sourceId, publisher: grant.publisher,
-                binding: hash([grant.sourceId, grant.publisher, plan.diff]), target, expectedEpoch: stamp.epoch,
+                binding: hash([grant.domain, grant.sourceId, grant.publisher, target, mode]), target, expectedEpoch: stamp.epoch,
                 requestKey: plan.planId, parameterDigest: plan.digest, opId: r.opId }
               const guard = () => {
                 live()
@@ -276,7 +301,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
               guard()
               if (op.state === 'committed') receipt = op.receipt
               else {
-                check(op.state === 'pending')
+                check(op.state === 'pending', 'busy')
                 receipt = unwrap(await store.commit(write, op, { ...plan, stamp }, stamp, confirmed))
               }
             }
@@ -295,7 +320,16 @@ export function createDistributionHost(s: DistributionServices, env: Environment
             if (op.state === 'committed') {
               check(op.receipt.opId === r.opId && op.receipt.epoch === i.expectedEpoch + 1 &&
                 op.receipt.epoch <= stamp.epoch && op.receipt.auditId)
-              check(op.receipt.bound.every(key => visible.some(p => p.sha256 === key)))
+              // D verified the commit marker and audit. A later epoch can legitimately retire a binding.
+              for (const key of op.receipt.bound) {
+                if (visible.some(p => p.sha256 === key)) continue
+                check(op.receipt.epoch < stamp.epoch)
+                const proof = s.historicalProof(ctx, op.receipt, key, stamp)
+                check(proof && owned(proof) && proof.sha256 === key && same(proof.target, i.target))
+                const decision = unwrap(await policy.checkRevocation(ctx, proof, stamp))
+                check(decision.state === 'allow' && Date.now() < decision.nextBoundary)
+                live()
+              }
             }
             value = op.state === 'committed' && i.action === 'repair'
               ? { ...op, receipt: { ...op.receipt, retained: [] } } : op
@@ -341,7 +375,8 @@ export function createDistributionHost(s: DistributionServices, env: Environment
         }
       }
       const after = await read()
-      check(same(revision(stamp), revision(after.stamp)) && after.stamp.epoch === (receipt?.epoch ?? stamp.epoch))
+      check(same(revision(stamp), revision(after.stamp)))
+      check(after.stamp.epoch === (receipt?.epoch ?? stamp.epoch), 'stale')
       if (receipt) {
         check(entry && same(after.visible, entry.plan.proofs) && same(after.snapshot.locks, entry.plan.locks))
         if (entry.mode === 'repair') value = { ...receipt, retained: [] }
@@ -355,7 +390,8 @@ export function createDistributionHost(s: DistributionServices, env: Environment
           if (grant.mode === 'repair') repairAllowed(pending.diff.removed)
         }
       }
-      check(value && Buffer.byteLength(JSON.stringify(value)) <= 262144)
+      check(value)
+      check(Buffer.byteLength(JSON.stringify(value)) <= 262144, 'too_large')
       if (native && !prepare) check(offered && offered.expiresAt > Date.now())
       s.audit(requestId, action, 'allow')
       live()
@@ -366,9 +402,21 @@ export function createDistributionHost(s: DistributionServices, env: Environment
         env.changed(r.projectId, receipt.epoch)
       }
       return { ok: true as const, value }
-    } catch {
-      try { s.audit(requestId, action, 'denied') } catch { reset() }
-      return { ok: false as const, code: 'denied' as const, requestId }
+    } catch (error) {
+      let code: DistributionError = 'denied'
+      let auditFailed = false
+      try { s.audit(requestId, action, 'denied') } catch { auditFailed = true }
+      if (recheck) {
+        try {
+          recheck()
+          code = failureCode(error)
+          if (auditFailed && code !== 'denied') code = 'unavailable'
+        } catch {
+          if (generation === start && Date.now() >= caller.deadline) code = 'timeout'
+        }
+      }
+      if (auditFailed) reset()
+      return { ok: false as const, code, requestId }
     }
   }
   return { handle, available, reset, close() { closed = true; unsubscribe(); reset() } }

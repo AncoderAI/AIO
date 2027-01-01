@@ -46,8 +46,7 @@ import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
 import { loadPluginExecutionConfig } from './platform/plugins/plugin-runner'
 import { createProjectResourceHost } from './platform/plugins/project-resources'
-import type { DistributionServices } from './platform/plugins/distribution-host'
-import { createWorkbenchPluginHosts, projectChannels } from './platform/plugins/workbench-production'
+import { createProductionDistribution, createWorkbenchPluginHosts, projectChannels } from './platform/plugins/workbench-production'
 import { PluginOperations } from './integrations/omp/plugin-operations'
 import { userInfo as desktopUser } from 'node:os'
 import { PluginService } from '../../electron/main/plugins'
@@ -2284,8 +2283,7 @@ async function prepareProjectMemory(context: ServiceContext, projectId: string, 
 
 const projectDirectoryIsolation = new ProjectDirectoryIsolation()
 
-async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean,
-  distribution?: DistributionServices): Promise<ServiceContext> {
+async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
   await projectResults.restore(resolve(appDataPath, 'project-bot-results-v1.json'))
@@ -2773,8 +2771,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const resourceHost = createProjectResourceHost(appDataPath, authorizeResourceProject, currentResourceProject, pluginHostExe,
     (path, signal) => git.status(path, { signal, requireProjectRoot: true }), pluginExecutionConfig)
   const { platformHost, projectHost } = createWorkbenchPluginHosts({
-    // Only a trusted bootstrap may supply a provider. The desktop session is window authority only.
-    distribution,
+    distribution: createProductionDistribution(appDataPath, diagnostic),
     root: appDataPath, session: resourceHost.session, headless, budget, diagnostic,
     current: currentResourceProject, authorize: authorizeResourceProject,
     canonicalRoot(id, path) {

@@ -1,9 +1,10 @@
 import { FileText, Layers, Package, ShieldCheck } from 'lucide-react'
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
-import type {
-  DistributionList, DistributionOp, DistributionPlan, DistributionReceipt, DistributionRequest,
-  DistributionResults, PluginProjectInvalidation, PrimeWorkApi, ProjectGrantResults, StaticPackageResults,
+import {
+  isValidDistributionResult, type DistributionList, type DistributionOp, type DistributionPlan,
+  type DistributionReceipt, type DistributionRequest, type DistributionResults,
+  type PluginProjectInvalidation, type PrimeWorkApi, type ProjectGrantResults, type StaticPackageResults,
 } from '@/types/api'
 import type { ArtifactExportFormat } from '../../research/tauri-spike/contracts/plugins/platform-workflows'
 import {
@@ -448,6 +449,7 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   const [releaseDigest, setReleaseDigest] = useState('')
   const [select, setSelect] = useState('')
   const [unbind, setUnbind] = useState('')
+  const [uninstall, setUninstall] = useState('')
   const [plan, setPlan] = useState<DistributionPlan>()
   const [confirmed, setConfirmed] = useState('')
   const [page, setPage] = useState<DistributionList>()
@@ -472,6 +474,7 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
         setReleaseDigest('')
         setSelect('')
         setUnbind('')
+        setUninstall('')
         setStatus(undefined)
       }
     }
@@ -481,7 +484,10 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   function send<R extends DistributionRequest>(
     input: R, kind: string, accept: (value: DistributionResults[R['action']]) => void,
   ) {
-    void request.run(kind, () => api(input), accept)
+    void request.run(kind, () => api(input), value => {
+      if (!isValidDistributionResult(input, value)) return request.setError('unavailable')
+      accept(value)
+    })
   }
 
   function preview() {
@@ -506,13 +512,26 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
       ...(choices ? { select: choices } : {}) }, 'preview', value => setPlan(value))
   }
 
+  function previewUnbind() {
+    if (!live() || request.busy) return
+    setPlan(undefined)
+    setConfirmed('')
+    const id = sourceId.trim()
+    const keys = uninstall.trim().split(/[\s,]+/).filter(Boolean)
+    if (!distributionId.test(id) || !keys.length || keys.length > 256
+      || !keys.every(key => distributionDigest.test(key))
+      || new Set(keys).size !== keys.length) return request.setError('invalid')
+    send({ ...scope, action: 'preview', sourceId: id, unbind: keys }, 'preview', value => setPlan(value))
+  }
+
   function repair() {
     if (!live() || request.busy) return
     setPlan(undefined)
     setConfirmed('')
     const id = sourceId.trim()
     const keys = unbind.trim().split(/[\s,]+/).filter(Boolean)
-    if (!distributionId.test(id) || !keys.length || !keys.every(key => distributionDigest.test(key))
+    if (!distributionId.test(id) || !keys.length || keys.length > 256
+      || !keys.every(key => distributionDigest.test(key))
       || new Set(keys).size !== keys.length) return request.setError('invalid')
     send({ ...scope, action: 'repair', sourceId: id, unbind: keys }, 'repair', value => setPlan(value))
   }
@@ -580,14 +599,19 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
         <label>{zh ? '依赖选择（可选 JSON 映射）' : 'Selections (optional JSON map)'}
           <input type="text" value={select} onChange={event => { setSelect(event.target.value); setPlan(undefined); setConfirmed('') }}/>
         </label>
+        <label>{zh ? '解绑摘要（可选，逗号分隔）' : 'Unbind digests (optional, comma separated)'}
+          <input type="text" value={uninstall} onChange={event => { setUninstall(event.target.value); setPlan(undefined); setConfirmed('') }}/>
+        </label>
         <label>{zh ? '修复解绑摘要（可选，逗号分隔）' : 'Repair unbind digests (optional, comma separated)'}
           <input type="text" value={unbind} onChange={event => { setUnbind(event.target.value); setPlan(undefined); setConfirmed('') }}/>
         </label>
         <div className="plugin-project__actions">
           <button type="button" className="button" onClick={preview}>{zh ? '预览分发' : 'Preview distribution'}</button>
+          <button type="button" className="button" onClick={previewUnbind}>{zh ? '预览解绑' : 'Preview unbind'}</button>
           <button type="button" className="button" onClick={repair}>{zh ? '修复隔离' : 'Repair distribution'}</button>
         </div>
         {plan && <>
+          <p>{zh ? '影响差异' : 'Impact'} · {zh ? '绑定' : 'bound'} {plan.diff.bound.length} · {zh ? '移除' : 'removed'} {plan.diff.removed.length} · {zh ? '保留' : 'retained'} {plan.diff.retained.length}</p>
           <Snapshot value={plan}/>
           <div className="plugin-project__actions">
             <button type="button" className="button" onClick={confirm}>{zh ? '确认计划' : 'Confirm plan'}</button>

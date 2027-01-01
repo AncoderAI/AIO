@@ -80,6 +80,64 @@ const staticItem = (kind: 'panel' | 'command' | 'skill', key: string) => ({
   degraded: [],
 })
 
+const distributionItem = {
+  sourceId: 'lab', publisher: 'pub', id: 'pack', version: '1.0.0', digest: 'f'.repeat(64),
+  handle: 'dist-handle', key: 'pub/pack#dist-panel-id', kind: 'panel' as const,
+  contributionId: 'dist-panel-id', degraded: [],
+}
+const distributionPlan = (planId = 'dist-plan-1') => ({
+  planId, epoch: 2, diff: { bound: [DIGEST], removed: [], retained: [] },
+  stamp: {
+    domain: 'main', rootRevision: 1, sequence: 1, policyDigest: DIGEST,
+    denyGeneration: 0, authEpoch: 0, epoch: 2, expiresAt: Date.now() + 60_000,
+  },
+  digest: DIGEST, expiresAt: Date.now() + 60_000, proofs: [], locks: [],
+})
+const distributionReceipt = (opId: string) => ({
+  opId, epoch: 3, auditId: 'audit-dist', bound: [DIGEST], removed: [], retained: [],
+})
+const distributionIntent = (opId: string, action: 'apply' | 'promote' | 'rollback' | 'repair' = 'apply') => ({
+  v: 1, identityDomain: 'main', projectInstance: 'project-1', subjectId: 'subject-1', binding: 'pub/pack',
+  action, opId, requestKey: 'dist-plan-1', parameterDigest: DIGEST,
+  target: { os: 'windows', arch: 'x64', abi: 'msvc' }, expectedEpoch: 2, sourceId: 'lab', publisher: 'pub',
+})
+const distributionOp = (opId: string) => ({
+  intent: distributionIntent(opId), state: 'committed' as const, receipt: distributionReceipt(opId),
+})
+const distributionProof = (overrides: Record<string, unknown> = {}) => ({
+  sourceId: 'lab', publisher: 'pub', id: 'pack', target: { os: 'windows', arch: 'x64', abi: 'msvc' },
+  version: '1.0.0', sha256: 'b'.repeat(64), domain: 'main', releaseDigest: 'c'.repeat(64),
+  keyId: 'd'.repeat(64), sequence: 1, policyDigest: DIGEST, originalRef: 'lab/pack',
+  manifest: {
+    publisher: 'pub', id: 'pack', version: '1.0.0', hostApi: 1,
+    contributions: [{
+      id: 'dist-panel-id', kind: 'panel', entry: 'panel.html', activation: 'manual', permissions: [],
+      provides: [{ name: 'panel.show', version: 1 }], requires: [], optional: [],
+    }],
+  },
+  compatibility: {
+    compatible: true, hostApi: 1, blocked: [], contributions: {
+      'dist-panel-id': { methods: {}, events: {}, blocked: [], degraded: [] },
+    },
+  },
+  ...overrides,
+})
+const distributionLock = (overrides: Record<string, unknown> = {}) => ({
+  name: 'panel.show', version: 1, consumer: 'pub/pack#dist-panel-id', provider: 'pub/core#panel',
+  versionOfPackage: '1.0.0', digest: 'd'.repeat(64), optional: false,
+  consumerProof: distributionProof(), providerProof: distributionProof({ id: 'core' }),
+  ...overrides,
+})
+const distributionListValue = () => ({
+  epoch: 2,
+  items: [{ ...distributionItem, degraded: [{ name: 'panel.show', version: 1, consumer: 'pub/pack#dist-panel-id' }] }],
+  next: 'dist-next',
+})
+const distributionText = (kind: 'panel' | 'command' | 'skill') => ({
+  kind, key: 'pub/pack#dist-panel-id', digest: 'e'.repeat(64), text: `${kind}-text`, epoch: 2,
+  ...(kind === 'command' ? { auditId: 'audit-1' } : {}),
+})
+
 describe('PluginProjectView project plugins', () => {
   let container: HTMLDivElement
   let root: Root
@@ -778,23 +836,6 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).toContain('panel-mark')
   })
 
-  const distributionItem = {
-    sourceId: 'lab', publisher: 'pub', id: 'pack', version: '1.0.0', digest: 'f'.repeat(64),
-    handle: 'dist-handle', key: 'dist-panel', kind: 'panel' as const,
-    contributionId: 'dist-panel-id', degraded: [],
-  }
-  const distributionPlan = () => ({
-    planId: 'dist-plan-1', epoch: 2, diff: { bound: ['lab'], removed: [], retained: [] },
-    stamp: {
-      domain: 'main', rootRevision: 1, sequence: 1, policyDigest: DIGEST,
-      denyGeneration: 0, authEpoch: 0, epoch: 2, expiresAt: Date.now() + 60_000,
-    },
-    digest: DIGEST, expiresAt: Date.now() + 60_000, proofs: [], locks: [],
-  })
-  const distributionReceipt = (opId: string) => ({
-    opId, epoch: 3, auditId: 'audit-dist', bound: ['lab'], removed: [], retained: [],
-  })
-
   it('does not fall back to the old static package channel when distributionV1 is missing', async () => {
     const staticApi = vi.fn(async (input: Record<string, unknown>) => {
       if (input.action === 'list') return { ok: true, value: { epoch: 1, items: [staticItem('panel', 'static-only')] } }
@@ -844,15 +885,15 @@ describe('PluginProjectView project plugins', () => {
         return { ok: true, value: distributionReceipt(String(input.opId)) }
       }
       if (input.action === 'status' || input.action === 'reconcile') {
-        return { ok: true, value: { intent: {}, state: 'committed', receipt: distributionReceipt(String(input.opId)) } }
+        return { ok: true, value: distributionOp(String(input.opId)) }
       }
       if (input.action === 'list') {
-        if (input.cursor === 'dist-next') return { ok: true, value: { epoch: 2, items: [{ ...distributionItem, handle: 'dist-handle-2', key: 'dist-skill', kind: 'skill' }] } }
+        if (input.cursor === 'dist-next') return { ok: true, value: { epoch: 2, items: [{ ...distributionItem, handle: 'dist-handle-2', key: 'pub/pack#skill-id', kind: 'skill', contributionId: 'skill-id' }] } }
         return { ok: true, value: { epoch: 2, items: [distributionItem], next: 'dist-next' } }
       }
-      if (input.action === 'openPanel') return { ok: true, value: { kind: 'panel', key: 'dist-panel', digest: 'e'.repeat(64), text: 'DIST-OUTPUT', epoch: 2 } }
-      if (input.action === 'runCommand') return { ok: true, value: { kind: 'command', key: 'dist-panel', digest: 'e'.repeat(64), text: 'DIST-MANUAL', epoch: 2, auditId: 'audit-88' } }
-      if (input.action === 'readSkill') return { ok: true, value: { kind: 'skill', key: 'dist-skill', digest: 'e'.repeat(64), text: 'DIST-SKILL', epoch: 2 } }
+      if (input.action === 'openPanel') return { ok: true, value: { kind: 'panel', key: 'pub/pack#dist-panel-id', digest: 'e'.repeat(64), text: 'DIST-OUTPUT', epoch: 2 } }
+      if (input.action === 'runCommand') return { ok: true, value: { kind: 'command', key: 'pub/pack#dist-panel-id', digest: 'e'.repeat(64), text: 'DIST-MANUAL', epoch: 2, auditId: 'audit-88' } }
+      if (input.action === 'readSkill') return { ok: true, value: { kind: 'skill', key: 'pub/pack#skill-id', digest: 'e'.repeat(64), text: 'DIST-SKILL', epoch: 2 } }
       return { ok: false, code: 'invalid', requestId: 'x' }
     })
     await renderProject({
@@ -946,15 +987,15 @@ describe('PluginProjectView project plugins', () => {
       }
       if (input.action === 'list') {
         return { ok: true, value: { epoch: 2, items: [
-          { ...distributionItem, handle: 'cmd-handle', key: 'dist-command', kind: 'command', contributionId: 'cmd-id' },
-          { ...distributionItem, handle: 'skill-handle', key: 'dist-skill', kind: 'skill', contributionId: 'skill-id' },
+          { ...distributionItem, handle: 'cmd-handle', key: 'pub/pack#cmd-id', kind: 'command', contributionId: 'cmd-id' },
+          { ...distributionItem, handle: 'skill-handle', key: 'pub/pack#skill-id', kind: 'skill', contributionId: 'skill-id' },
         ] } }
       }
       if (input.action === 'runCommand') {
-        return { ok: true, value: { kind: 'command', key: 'dist-command', digest: 'e'.repeat(64), text: 'DIST-MANUAL', epoch: 2, auditId: 'audit-77' } }
+        return { ok: true, value: { kind: 'command', key: 'pub/pack#cmd-id', digest: 'e'.repeat(64), text: 'DIST-MANUAL', epoch: 2, auditId: 'audit-77' } }
       }
       if (input.action === 'readSkill') {
-        return { ok: true, value: { kind: 'skill', key: 'dist-skill', digest: 'e'.repeat(64), text: 'DIST-SKILL', epoch: 2 } }
+        return { ok: true, value: { kind: 'skill', key: 'pub/pack#skill-id', digest: 'e'.repeat(64), text: 'DIST-SKILL', epoch: 2 } }
       }
       return { ok: false, code: 'invalid', requestId: 'x' }
     })
@@ -1023,7 +1064,7 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).not.toContain('Waiting for the host')
     expect(container.textContent).not.toContain('dist-handle')
     await act(async () => {
-      latePanel.resolve({ ok: true, value: { kind: 'panel', key: 'dist-panel', digest: 'e'.repeat(64), text: 'LATE-DIST-OUTPUT', epoch: 2 } })
+      latePanel.resolve({ ok: true, value: { kind: 'panel', key: 'pub/pack#dist-panel-id', digest: 'e'.repeat(64), text: 'LATE-DIST-OUTPUT', epoch: 2 } })
       await latePanel.promise
       await Promise.resolve()
     })
@@ -1044,6 +1085,84 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).not.toContain('late-plan')
     await click(button('Preview distribution'))
     expect(container.textContent).toContain('dist-plan-2')
+  })
+
+  it('previews ordinary unbind separately from repair and reuses the existing confirmation channel', async () => {
+    const events = eventBus()
+    const unbindPlan = () => ({
+      ...distributionPlan('unbind-plan'), diff: { bound: [], removed: [DIGEST], retained: [] },
+    })
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview') return { ok: true, value: unbindPlan() }
+      if (input.action === 'confirm') return { ok: true, value: unbindPlan() }
+      if (input.action === 'apply') return { ok: true, value: distributionReceipt(String(input.opId)) }
+      if (input.action === 'repair') return { ok: true, value: { ...distributionPlan('repair-plan'), proofs: [], locks: [] } }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({ projectGrants: grantMock(), distributionV1: distApi, ...events.handlers })
+    await authorize(['manage'])
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await change(control('Repair unbind digests'), DIGEST)
+    await change(control('Unbind digests'), DIGEST)
+    await click(button('Preview unbind'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'preview', sourceId: 'lab', unbind: [DIGEST] })
+    const previewCall = distApi.mock.calls.at(-1)![0] as Record<string, unknown>
+    expect(previewCall).not.toHaveProperty('releaseDigest')
+    expect(previewCall).not.toHaveProperty('select')
+    expect(distApi.mock.calls.some(([input]) => (input as Record<string, unknown>).action === 'repair')).toBe(false)
+    expect(container.textContent).toContain('unbind-plan')
+    expect(container.textContent).toContain('Impact')
+    expect(container.textContent).toContain('removed 1')
+    expect(container.textContent).toContain(DIGEST)
+
+    await click(button('Confirm plan'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'confirm', planId: 'unbind-plan' })
+    await click(button('Apply distribution'))
+    const applyCall = distApi.mock.calls.find((call) => (call[0] as Record<string, unknown>).action === 'apply')![0] as Record<string, unknown>
+    expect(applyCall).toMatchObject({ ...SCOPE, action: 'apply', planId: 'unbind-plan', expectedEpoch: 2 })
+    expect(applyCall.opId).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(distApi.mock.calls.some(([input]) => (input as Record<string, unknown>).action === 'repair')).toBe(false)
+
+    await click(button('Repair distribution'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'repair', sourceId: 'lab', unbind: [DIGEST] })
+    expect(container.textContent).toContain('repair-plan')
+  })
+
+  it('rejects malformed distribution success responses in the UI without applying them', async () => {
+    const events = eventBus()
+    const previewApi = vi.fn(async () => ({
+      ok: true as const,
+      value: { ...distributionPlan(), stamp: { ...distributionPlan().stamp, epoch: 9 } },
+    }))
+    await renderProject({ projectGrants: grantMock(), distributionV1: previewApi, ...events.handlers })
+    await authorize(['manage'])
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    expect(container.textContent).toContain('Unavailable or unsupported by this desktop version.')
+    expect(container.textContent).not.toContain('dist-plan-1')
+    expect(container.textContent).not.toContain('Confirm plan')
+
+    await resetProject()
+    const commitApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview' || input.action === 'confirm') return { ok: true, value: distributionPlan() }
+      if (input.action === 'apply') return { ok: true, value: { ...distributionReceipt(String(input.opId)), epoch: 9 } }
+      if (input.action === 'status') return { ok: true, value: { intent: distributionIntent(String(input.opId)), state: 'committed' } }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({ projectGrants: grantMock(), distributionV1: commitApi, ...events.handlers })
+    await authorize(['manage'])
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    await click(button('Confirm plan'))
+    await click(button('Apply distribution'))
+    expect(container.textContent).toContain('Unavailable or unsupported by this desktop version.')
+    expect(container.textContent).not.toContain('audit-dist')
+    await click(button('Check distribution status'))
+    expect(container.textContent).toContain('Unavailable or unsupported by this desktop version.')
+    expect(container.textContent).not.toContain('committed')
   })
 
   it('clears static panel state and pending work on invalidation without touching grant or artifact panel', async () => {
@@ -1288,27 +1407,45 @@ describe('workbench renderer project capabilities', () => {
   })
 
   it('strictly parses distribution v1 requests, gates native confirmation, and keeps host-only credentials', async () => {
-    const value = { planId: 'plan-1', epoch: 1 }
+    const plan = { ...distributionPlan('plan-1'), proofs: [distributionProof()], locks: [distributionLock()] }
+    const repairPlan = distributionPlan('plan-1')
     const renderer = await loadRenderer({
       caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true },
-      channel: () => ({ ok: true, value }),
+      channel: (_channel, raw) => {
+        const input = raw as Record<string, unknown>
+        if (input.action === 'preview' || input.action === 'confirm') return { ok: true, value: plan }
+        if (input.action === 'repair') return { ok: true, value: repairPlan }
+        if (input.action === 'apply' || input.action === 'promote' || input.action === 'rollback') {
+          return { ok: true, value: distributionReceipt(String(input.opId)) }
+        }
+        if (input.action === 'status' || input.action === 'reconcile') {
+          return { ok: true, value: distributionOp(String(input.opId)) }
+        }
+        if (input.action === 'list') return { ok: true, value: distributionListValue() }
+        if (input.action === 'openPanel') return { ok: true, value: distributionText('panel') }
+        if (input.action === 'runCommand') return { ok: true, value: distributionText('command') }
+        if (input.action === 'readSkill') return { ok: true, value: distributionText('skill') }
+        return { ok: false, code: 'invalid', requestId: 'x' }
+      },
     })
     const distribution = renderer.prime.plugins.distributionV1!
     const scope = { v: 1 as const, projectId: 'p1', projectPath: '/repo', grantId: 'g1' }
     renderer.invoke.mockClear()
     const preview = { ...scope, action: 'preview' as const, sourceId: 'lab', releaseDigest: DIGEST }
-    await expect(distribution(preview)).resolves.toEqual({ ok: true, value })
+    await expect(distribution(preview)).resolves.toEqual({ ok: true, value: plan })
     expect(renderer.invoke.mock.calls.map((item) => (item[1] as RendererInvokeArgs).channel))
       .toEqual(['plugins:distribution-v1'])
+    await expect(distribution({ ...scope, action: 'preview', sourceId: 'lab', unbind: [DIGEST] }))
+      .resolves.toEqual({ ok: true, value: plan })
 
     const gated = [
-      { ...scope, action: 'confirm' as const, planId: 'plan-1' },
-      { ...scope, action: 'apply' as const, planId: 'plan-1', opId: 'op-1', expectedEpoch: 1 },
-      { ...scope, action: 'promote' as const, planId: 'plan-1', opId: 'op-2', expectedEpoch: 1 },
-      { ...scope, action: 'rollback' as const, planId: 'plan-1', opId: 'op-3', expectedEpoch: 1 },
-      { ...scope, action: 'repair' as const, sourceId: 'lab', unbind: [DIGEST] },
+      { input: { ...scope, action: 'confirm' as const, planId: 'plan-1' }, value: plan },
+      { input: { ...scope, action: 'apply' as const, planId: 'plan-1', opId: 'op-1', expectedEpoch: 2 }, value: distributionReceipt('op-1') },
+      { input: { ...scope, action: 'promote' as const, planId: 'plan-1', opId: 'op-2', expectedEpoch: 2 }, value: distributionReceipt('op-2') },
+      { input: { ...scope, action: 'rollback' as const, planId: 'plan-1', opId: 'op-3', expectedEpoch: 2 }, value: distributionReceipt('op-3') },
+      { input: { ...scope, action: 'repair' as const, sourceId: 'lab', unbind: [DIGEST] }, value: repairPlan },
     ]
-    for (const input of gated) {
+    for (const { input, value } of gated) {
       renderer.invoke.mockClear()
       await expect(distribution(input)).resolves.toEqual({ ok: true, value })
       const calls = renderer.invoke.mock.calls.map((item) => item[1] as RendererInvokeArgs)
@@ -1320,7 +1457,7 @@ describe('workbench renderer project capabilities', () => {
 
     renderer.invoke.mockClear()
     const forged = (await distribution({
-      ...scope, action: 'apply', planId: 'plan-1', opId: 'op-1', expectedEpoch: 1,
+      ...scope, action: 'apply', planId: 'plan-1', opId: 'op-1', expectedEpoch: 2,
       confirmation: { nonce: 'forged' },
     } as never)) as { ok: false; code: string; requestId: string }
     expect(forged).toMatchObject({ ok: false, code: 'invalid', requestId: expect.any(String) })
@@ -1345,5 +1482,114 @@ describe('workbench renderer project capabilities', () => {
     renderer.setChannel((_channel, _input, requestId) => ({ ok: false, code: 'unexpected', requestId }))
     await expect(distribution({ ...scope, action: 'list' }))
       .resolves.toMatchObject({ ok: false, code: 'unavailable' })
+  })
+
+  it('validates every distribution v1 success shape and rejects malformed replies as unavailable', async () => {
+    const plan = { ...distributionPlan('plan-1'), proofs: [distributionProof()], locks: [distributionLock()] }
+    const repairPlan = { ...distributionPlan('plan-1') }
+    const renderer = await loadRenderer({
+      caps: { v: 1, nativeBridge: true, projectGrants: true, distributionV1: true },
+    })
+    const distribution = renderer.prime.plugins.distributionV1!
+    const scope = { v: 1 as const, projectId: 'p1', projectPath: '/repo', grantId: 'g1' }
+    const preview = { ...scope, action: 'preview' as const, sourceId: 'lab', releaseDigest: DIGEST }
+    const previewUnbind = { ...scope, action: 'preview' as const, sourceId: 'lab', unbind: [DIGEST] }
+    const confirm = { ...scope, action: 'confirm' as const, planId: 'plan-1' }
+    const apply = { ...scope, action: 'apply' as const, planId: 'plan-1', opId: 'op-1', expectedEpoch: 2 }
+    const promote = { ...scope, action: 'promote' as const, planId: 'plan-1', opId: 'op-2', expectedEpoch: 2 }
+    const rollback = { ...scope, action: 'rollback' as const, planId: 'plan-1', opId: 'op-3', expectedEpoch: 2 }
+    const repair = { ...scope, action: 'repair' as const, sourceId: 'lab', unbind: [DIGEST] }
+    const status = { ...scope, action: 'status' as const, opId: 'op-1' }
+    const reconcile = { ...scope, action: 'reconcile' as const, opId: 'op-1' }
+    const list = { ...scope, action: 'list' as const }
+    const openPanel = { ...scope, action: 'openPanel' as const, handle: 'dist-handle' }
+    const runCommand = { ...scope, action: 'runCommand' as const, handle: 'dist-handle' }
+    const readSkill = { ...scope, action: 'readSkill' as const, handle: 'dist-handle' }
+    const pendingOp = { intent: distributionIntent('op-1'), state: 'pending' }
+
+    const valid: Array<[Record<string, unknown>, unknown]> = [
+      [preview, plan],
+      [previewUnbind, plan],
+      [confirm, plan],
+      [apply, distributionReceipt('op-1')],
+      [promote, distributionReceipt('op-2')],
+      [rollback, distributionReceipt('op-3')],
+      [repair, repairPlan],
+      [status, distributionOp('op-1')],
+      [reconcile, pendingOp],
+      [list, distributionListValue()],
+      [openPanel, distributionText('panel')],
+      [runCommand, distributionText('command')],
+      [readSkill, distributionText('skill')],
+    ]
+    for (const [input, value] of valid) {
+      renderer.setChannel(() => ({ ok: true, value }))
+      await expect(distribution(input as never)).resolves.toEqual({ ok: true, value })
+    }
+
+    const malformed: Array<[Record<string, unknown>, unknown]> = [
+      [preview, { planId: 'plan-1' }],
+      [preview, { ...plan, forged: true }],
+      [preview, { ...plan, epoch: 3 }],
+      [preview, { ...plan, stamp: { ...plan.stamp, epoch: 3 } }],
+      [preview, { ...plan, digest: 'bad' }],
+      [preview, { ...plan, expiresAt: 'soon' }],
+      [preview, { ...plan, proofs: [{ ...distributionProof(), keyId: 'short' }] }],
+      [preview, { ...plan, proofs: [{ ...distributionProof(), unexpected: true }] }],
+      [preview, { ...plan, locks: [{ ...distributionLock(), consumer: 'bad' }] }],
+      [preview, { ...plan, locks: [{ ...distributionLock(), optional: 'no' }] }],
+      [preview, { ...plan, ['__proto__']: { forged: true } }],
+      [confirm, distributionPlan('other-plan')],
+      [apply, distributionReceipt('op-2')],
+      [apply, { ...distributionReceipt('op-1'), epoch: 4 }],
+      [apply, { ...distributionReceipt('op-1'), auditId: '' }],
+      [apply, { ...distributionReceipt('op-1'), bound: ['lab'] }],
+      [promote, { ...distributionReceipt('op-2'), extra: true }],
+      [rollback, { ...distributionReceipt('op-3'), opId: '' }],
+      [repair, { ...repairPlan, diff: { ...repairPlan.diff, retained: ['lab'] } }],
+      [status, { ...distributionOp('op-1'), state: 'mystery' }],
+      [status, { intent: distributionIntent('op-1'), state: 'committed' }],
+      [status, { intent: distributionIntent('op-1'), state: 'pending', receipt: distributionReceipt('op-1') }],
+      [status, { ...distributionOp('op-1'), intent: distributionIntent('op-2') }],
+      [status, { ...distributionOp('op-1'), receipt: { ...distributionReceipt('op-1'), epoch: 4 } }],
+      [reconcile, { intent: { ...distributionIntent('op-1'), extra: true }, state: 'pending' }],
+      [list, { epoch: 2, items: [{ ...distributionItem, key: 'dist-panel' }] }],
+      [list, { epoch: 2, items: [{ ...distributionItem, degraded: [{ name: 'panel.show', version: 1, consumer: 'pub/pack:panel.show' }] }] }],
+      [list, { epoch: 2, items: [distributionItem], next: 'bad next' }],
+      [list, { epoch: 2, items: [distributionItem], extra: true }],
+      [openPanel, distributionText('command')],
+      [runCommand, { ...distributionText('command'), auditId: '' }],
+      [readSkill, { ...distributionText('skill'), text: ' ' }],
+      [readSkill, { ...distributionText('skill'), key: 'pub/pack' }],
+    ]
+    for (const [input, value] of malformed) {
+      renderer.setChannel(() => ({ ok: true, value }))
+      const reply = await distribution(input as never)
+      expect(reply).toMatchObject({ ok: false, code: 'unavailable', requestId: expect.any(String) })
+    }
+
+    const validValue = distributionPlan('plan-1')
+    for (const reply of [
+      { ok: true, value: validValue, extra: true },
+      { ok: true },
+      { ok: true, value: validValue, requestId: 'x' },
+      { ok: false, code: 'busy' },
+      { ok: false, code: 'busy', requestId: 'wrong' },
+      { ok: false, code: 'busy', requestId: 'x', extra: true },
+      Object.assign(Object.create({ ok: true, value: validValue }), {}),
+    ]) {
+      renderer.setChannel(() => reply)
+      await expect(distribution(preview as never))
+        .resolves.toMatchObject({ ok: false, code: 'unavailable', requestId: expect.any(String) })
+    }
+
+    renderer.setChannel(() => new Proxy({}, {
+      ownKeys() { throw new Error('boom') },
+    }))
+    await expect(distribution(preview as never))
+      .resolves.toMatchObject({ ok: false, code: 'unavailable', requestId: expect.any(String) })
+    renderer.setChannel(() => { throw new Error('boom') })
+    await expect(distribution(preview as never))
+      .resolves.toMatchObject({ ok: false, code: 'unavailable', requestId: expect.any(String) })
   })
 })

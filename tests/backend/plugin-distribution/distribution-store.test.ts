@@ -43,6 +43,7 @@ function fixture(path = ':memory:') {
   const host: DistributionHost = {
     domain: 'lab', now: () => now, assertCurrent() {}, assertIsolation() {},
     authorize() { if (fenced) throw Error('fenced') },
+    grant: () => ({ sourceId: 'lab', publisher: 'acme', stamp }),
     fence() { fenced = true },
     isolated() { fenced = false },
     verify() {}, verifyPlan() {},
@@ -138,6 +139,24 @@ describe('distribution catalog', () => {
   })
 
   for (const point of ['beforeCommit', 'afterCommit'] as const) {
+    it(`retains the ${point} recovery proof across an audit outage`, async () => {
+      const f = fixture()
+      const s = f.open()
+      const op = ok(await s.beginIntent(f.ctx, f.intent))
+      f.host.fault = p => { if (point === p) throw Error('power') }
+      expect(await s.commit(f.ctx, op, f.plan(), f.stamp, f.confirm())).toMatchObject({ code: 'unavailable' })
+      const ctx = { ...f.ctx, action: 'reconcile' as const }
+      f.db.exec(`CREATE TRIGGER broken BEFORE INSERT ON distribution_security_audit
+        BEGIN SELECT RAISE(ABORT,'offline'); END`)
+      expect(await f.open().status(ctx, 'op1')).toMatchObject({ code: 'unavailable' })
+      expect(f.host.checkpoint().pending?.operation?.opId).toBe('op1')
+      f.db.exec('DROP TRIGGER broken')
+      const state = point === 'beforeCommit' ? 'aborted' : 'committed'
+      expect(ok(await f.open().status(ctx, 'op1')).state).toBe(state)
+      expect(f.host.checkpoint().pending).toBeUndefined()
+      expect(ok(await f.open().status(ctx, 'op1')).state).toBe(state)
+    })
+
     it(`reconciles power loss at ${point} without replay`, async () => {
       const f = fixture()
       const s = f.open()
@@ -149,6 +168,12 @@ describe('distribution catalog', () => {
         v.name === (point === 'beforeCommit' ? 'power before commit' : 'power after commit')).expected
       expect(result.state).toBe(expected.state)
       expect(f.count()).toBe(expected.audits)
+      const tail = f.db.prepare('SELECT payload FROM distribution_security_audit ORDER BY eventSeq DESC LIMIT 1').get()
+      expect(JSON.parse(String(tail?.payload))).toMatchObject({
+        action: 'reconcile', source: 'lab', publisher: 'acme', sequence: 1, denyGeneration: 0,
+        policyDigest: proof.policyDigest, recovery: [{ opId: 'op1', result: expected.state,
+          basis: point === 'beforeCommit' ? 'sealed_tail_no_marker' : 'prepared_tail' }],
+      })
       expect(f.db.prepare('SELECT count(*) n FROM distribution_markers').get()?.n).toBe(expected.writes)
       expect(ok(await s.beginIntent(f.ctx, f.intent)).state).toBe(result.state)
     })
@@ -172,6 +197,25 @@ describe('distribution catalog', () => {
     expect(ok(await restarted.beginIntent(f.ctx, f.intent)).state).toBe('unknown')
     expect(await restarted.commit(f.ctx, op, f.plan(), f.stamp, f.confirm())).toMatchObject({ code: 'busy' })
     expect(f.db.prepare('SELECT 1 FROM distribution_markers').get()).toBeUndefined()
+  })
+
+  it('blocks a new binding first after restart until protected reconciliation is durable', async () => {
+    const f = fixture()
+    const s = f.open()
+    ok(await s.beginIntent(f.ctx, f.intent))
+    expect(ok(await s.beginIntent(f.ctx, f.intent)).state).toBe('pending')
+    const next = { ...f.intent, requestKey: 'new', binding: 'different', opId: 'new' }
+    const restarted = f.open()
+    expect(await restarted.beginIntent(f.ctx, next)).toMatchObject({ code: 'busy' })
+    expect(f.db.prepare('SELECT state FROM distribution_ops').get()?.state).toBe('unknown')
+    expect(f.db.prepare('SELECT opId FROM distribution_uncertain').get()?.opId).toBe('op1')
+    const reconcile = { ...f.ctx, action: 'reconcile' as const }
+    expect(ok(await restarted.status(reconcile, 'op1')).state).toBe('unknown')
+    expect(await restarted.beginIntent(f.ctx, next)).toMatchObject({ code: 'busy' })
+    f.host.provesAbort = (_, i) => i.opId === 'op1'
+    expect(ok(await restarted.status(reconcile, 'op1')).state).toBe('aborted')
+    expect(f.db.prepare('SELECT 1 FROM distribution_uncertain').get()).toBeUndefined()
+    expect(ok(await f.open().beginIntent(f.ctx, next)).state).toBe('pending')
   })
 
   it('keeps the protected deny in force after isolation audit failure and restart', async () => {
@@ -209,7 +253,8 @@ describe('distribution catalog', () => {
     const f = fixture()
     const s = f.open()
     const b = ok(await s.beginIntent(f.ctx, { ...f.intent, opId: 'b', binding: 'other', requestKey: 'b' }))
-    await f.apply()
+    const a = ok(await s.beginIntent(f.ctx, f.intent))
+    ok(await s.commit(f.ctx, a, f.plan(), f.stamp, f.confirm()))
     expect(await s.commit(f.ctx, b, f.plan(), f.stamp, f.confirm('b'))).toMatchObject({ code: 'stale' })
     expect(f.db.prepare('SELECT count(*) n FROM distribution_markers').get()?.n).toBe(1)
   })
@@ -267,6 +312,77 @@ describe('distribution catalog', () => {
     required.sha256 = packageDigest(JSON.stringify(required.manifest))
     return { required, provider }
   }
+
+  it('reads only the granted partition and preserves foreign locks, references and isolation', async () => {
+    const f = fixture()
+    const { required, provider } = graph()
+    await f.apply([required, provider])
+    const other = structuredClone(proof)
+    other.publisher = other.manifest.publisher = 'beta'
+    other.sourceId = 'second'
+    other.sha256 = packageDigest(JSON.stringify(other.manifest))
+    const primary = { ...f.ctx }
+    f.host.grant = ctx => ctx.grantId === 'second'
+      ? { sourceId: 'second', publisher: 'beta', stamp: f.stamp }
+      : { sourceId: 'lab', publisher: 'acme', stamp: f.stamp }
+    f.ctx.grantId = 'second'
+    Object.assign(f.intent, { opId: 'op2', requestKey: 'key2', sourceId: 'second', publisher: 'beta', expectedEpoch: 1 })
+    f.stamp.epoch = 1
+    await f.apply([other])
+    const s = f.open()
+    f.stamp.epoch = 2
+    expect(ok(await s.snapshot(primary, f.stamp)).locks).toHaveLength(1)
+    expect(await s.status({ ...f.ctx, action: 'status' }, 'op1')).toMatchObject({ code: 'denied' })
+    expect(ok(await s.snapshot({ ...primary, principal: { ...primary.principal, identityDomain: 'other' } },
+      f.stamp)).proofs).toEqual([])
+    const rule = { ruleId: 'stop', scope: { sha256: provider.sha256 }, effectiveAt: now, reasonCode: 'blocked' }
+    expect(ok(await s.isolate('lab', { state: 'deny', rules: [rule], nextBoundary: expiresAt }, f.stamp))).toEqual({ p1: 3 })
+    f.stamp.epoch = 3
+    expect(ok(await s.snapshot(f.ctx, f.stamp)).proofs).toEqual([other])
+    Object.assign(f.intent, { opId: 'op3', requestKey: 'key3', expectedEpoch: 3 })
+    await f.apply([], [other.sha256])
+    f.stamp.epoch = 4
+    expect(ok(await s.snapshot(primary, f.stamp)).proofs).toEqual([])
+    expect(f.db.prepare('SELECT count(*) n FROM distribution_refs').get()?.n).toBe(2)
+    f.db.exec("UPDATE distribution_partitions SET data='invalid' WHERE publisher='acme'")
+    expect(ok(await s.snapshot(f.ctx, f.stamp))).toEqual({ ...empty, epoch: 4 })
+  })
+
+  it('never verifies or counts another publisher during a snapshot', async () => {
+    const f = fixture()
+    await f.apply()
+    f.stamp.epoch = 1
+    f.host.grant = () => ({ sourceId: 'lab', publisher: 'beta', stamp: f.stamp })
+    f.host.verify = () => { throw Error('foreign proof') }
+    expect(ok(await f.open().snapshot(f.ctx, f.stamp))).toEqual({ ...empty, epoch: 1 })
+    const row = f.db.prepare('SELECT payload FROM distribution_security_audit ORDER BY eventSeq DESC LIMIT 1').get()
+    expect(JSON.parse(String(row?.payload))).toMatchObject({ source: 'lab', publisher: 'beta', artifacts: [],
+      sequence: 1, policyDigest: proof.policyDigest, denyGeneration: 0 })
+    expect(await f.open().beginIntent(f.ctx, f.intent)).toMatchObject({ code: 'denied' })
+  })
+
+  it('unions independent upstream and local generations even when their rule IDs coincide', async () => {
+    const f = fixture()
+    await f.apply()
+    const rule = { ruleId: 'stop', scope: { publisher: 'acme' }, effectiveAt: now, reasonCode: 'blocked' }
+    const local = { ...rule, local: true }
+    const isolate = (r: typeof rule & { local?: boolean; liftApproval?: string }) =>
+      f.open().isolate('lab', { state: r.liftApproval ? 'allow' : 'deny', rules: [r], nextBoundary: expiresAt }, f.stamp)
+    expect(ok(await isolate(rule))).toEqual({ p1: 2 })
+    f.stamp.denyGeneration = 1
+    expect(ok(await isolate(local))).toEqual({})
+    f.stamp.sequence++
+    expect(await isolate({ ...local, liftApproval: 'admin' })).toMatchObject({ code: 'stale' })
+    f.stamp.denyGeneration++
+    expect(ok(await isolate({ ...local, liftApproval: 'admin' }))).toEqual({})
+    expect(ok(await isolate({ ...rule, liftApproval: 'policy' }))).toEqual({ p1: 3 })
+    f.stamp.denyGeneration++
+    expect(ok(await isolate(local))).toEqual({ p1: 4 })
+    expect(f.db.prepare('SELECT origin,generation FROM distribution_rules ORDER BY origin').all())
+      .toEqual([{ origin: 'local', generation: 3 }, { origin: 'upstream', generation: 2 }])
+    f.stamp.denyGeneration--
+    expect(await isolate(local)).toMatchObject({ code: 'stale' })
+  })
 
   it('propagates isolation to required consumers across projects and degrades optional edges once', async () => {
     const f = fixture()

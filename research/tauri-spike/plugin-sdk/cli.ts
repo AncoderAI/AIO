@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { basename } from 'node:path'
 import { parseTestSigningKey } from './sign'
 import { strictJsonBytes, strictJsonText, isRecord, isSafeInteger } from './strict'
@@ -46,9 +46,36 @@ function numberOption(options: Record<string, string>, name: string): number {
 
 function readBytes(path: string | undefined, max = MAX_JSON_BYTES): Buffer {
   if (!path) throw new Error('Missing file argument')
-  const bytes = readFileSync(path)
-  if (bytes.byteLength > max) throw new Error(`File is too large: ${path}`)
-  return bytes
+  const link = lstatSync(path)
+  if (!link.isFile() || link.isSymbolicLink()) throw new Error(`Not a regular file: ${path}`)
+  let fd: number | undefined
+  try {
+    const noFollow = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0
+    fd = openSync(path, constants.O_RDONLY | noFollow)
+    const info = fstatSync(fd)
+    if (!info.isFile() || info.isSymbolicLink() || info.dev !== link.dev || info.ino !== link.ino) {
+      throw new Error(`Not a regular file: ${path}`)
+    }
+    if (info.size > max) throw new Error(`File is too large: ${path}`)
+    const bytes = Buffer.allocUnsafe(info.size)
+    let offset = 0
+    while (offset < bytes.byteLength) {
+      const count = readSync(fd, bytes, offset, bytes.byteLength - offset, null)
+      if (count <= 0) throw new Error(`Cannot read file: ${path}`)
+      offset += count
+    }
+    const extra = Buffer.allocUnsafe(1)
+    if (readSync(fd, extra, 0, 1, null) > 0) throw new Error(`File is too large: ${path}`)
+    return bytes
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close failures after read completes.
+      }
+    }
+  }
 }
 
 function parseTargetOption(raw: string | undefined): Target {

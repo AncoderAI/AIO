@@ -5,7 +5,7 @@ import {
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import {
   type DistributionPolicyOptions, type PolicyWatermark, type ProtectedDistribution,
-  createDistributionPolicy, verifyEd25519,
+  assertSignedRollout, createDistributionPolicy, verifyEd25519,
 } from '../../../research/tauri-spike/platform/plugins/distribution-policy'
 import v from './vectors/v1.json'
 
@@ -240,7 +240,7 @@ function signer() {
   }
 }
 
-function custom(mode: string) {
+function custom(mode: string, revisions?: [number, number]) {
   const f = fixture(2)
   const root = signer()
   const old = signer()
@@ -252,6 +252,13 @@ function custom(mode: string) {
   const first = root.sign('delegation', { ...JSON.parse(v.delegations[0].raw), ...old.key,
     maxSequence: recovery ? 10 : mode === 'overlap' ? 2 : 1 })
   const p: Policy = JSON.parse(v.policies[0].raw)
+  if (revisions) {
+    const { sourceId, publisher, id, target, version, sha256 } = p.approvals[0]
+    p.rollouts = [{ rolloutId: 'pilot', revision: revisions[0], sourceId, publisher, id, target,
+      from: { version, sha256 }, to: { version: '2.1.0', sha256: 'c'.repeat(64) }, rollback: { version, sha256 },
+      allowed: [{ projectInstance: 'p1', subjectId: 'alice' }], channel: 'trial', startsAt: start,
+      expiresAt: start + 60000, approval: 'first', expectedEpoch: 4 }]
+  }
   if (mode === 'expiry') p.approvals[0].expiresAt = start + 50
   const page = old.sign('policy', { ...p, keyId: old.key.keyId, delegationDigest: hash(first.raw),
     revocations: mode === 'expiry' ? [] : [rule] })
@@ -272,6 +279,10 @@ function custom(mode: string) {
     f.input.reapproved = () => true
   }
   const second = root.sign('delegation', d)
+  if (revisions) {
+    p.rollouts[0].revision = revisions[1]
+    if (mode === 'changed') p.rollouts[0].approval = 'second'
+  }
   const head = next.sign('policy', { ...p, sequence: d.minSequence, rootRevision: 2, keyId: next.key.keyId,
     previousDigest: recovery ? hash(second.raw) : hash(page.raw), delegationDigest: hash(second.raw),
     revocations: mode === 'bad-lift' ? [{ ...rule, ruleId: 'unknown', liftApproval: 'yes' }] : [] })
@@ -283,6 +294,28 @@ function custom(mode: string) {
     policyDigest: hash(head.raw), rootRevision: 2, rootDigest: hash(second.raw) } }
   return f
 }
+
+it('checks signed rollout revisions across delegations and binds the lease to the latest page', async () => {
+  const f = custom('changed', [1, 2])
+  const stamp = await f.stamp()
+  const latest: Policy = JSON.parse(Buffer.from(f.input.head.raw).toString())
+  const r = latest.rollouts[0]
+  assertSignedRollout(stamp, r)
+  expect(() => assertSignedRollout(stamp, { ...r, revision: 1 })).toThrow('stale')
+  expect(() => assertSignedRollout(stamp, { ...r, approval: 'other' })).toThrow('integrity')
+  expect((await custom('unchanged', [2, 2]).stamp()).sequence).toBe(2)
+  blocked(await custom('changed', [2, 1]).refresh(), 'stale')
+  blocked(await custom('changed', [2, 2]).refresh(), 'integrity')
+})
+
+it('replays a fresh local denial after an approved lift', async () => {
+  const f = fixture()
+  f.input.local = [rule, { ...rule, liftApproval: 'admin' }, rule].map((entry, index) =>
+    ({ generation: index + 1, receivedAt: start, rules: [entry] }))
+  f.input.reapproved = () => true
+  expect((await f.stamp()).denyGeneration).toBe(3)
+  blocked(await f.verify(), 'denied')
+})
 
 it.each(['gap', 'overlap', 'reverse', 'sdk', 'bad-lift', 'recover-bad'])('rejects signed %s', async mode => {
   blocked(await custom(mode).refresh(), 'integrity')

@@ -11,7 +11,9 @@ import {
   createDistributionHost, distributionChannel, type DistributionServices,
 } from '../../../research/tauri-spike/platform/plugins/distribution-host'
 import { RootBudget } from '../../../research/tauri-spike/headless/root-budget'
-import { createWorkbenchPluginHosts, projectChannels } from '../../../research/tauri-spike/platform/plugins/workbench-production'
+import {
+  createProductionDistribution, createWorkbenchPluginHosts, projectChannels,
+} from '../../../research/tauri-spike/platform/plugins/workbench-production'
 
 const vectors = JSON.parse(readFileSync(new URL('./vectors/v1.json', import.meta.url), 'utf8'))
 const release = JSON.parse(vectors.release.raw)
@@ -50,6 +52,7 @@ function fixture(mode: Intent['action'] = 'apply') {
     },
     reauthenticate: async () => undefined,
     files: async () => ({ manifest: new Uint8Array(), release: new Uint8Array(), signature: new Uint8Array() }),
+    historicalProof: () => proof,
     repairKeys: () => [proof.sha256],
     audit: vi.fn(),
     policy: {
@@ -80,10 +83,113 @@ function fixture(mode: Intent['action'] = 'apply') {
     const request = { action: 'rollback', planId: plan.planId, opId: 'op', expectedEpoch: 1 }
     return call(request, false, await prepare(request))
   }
-  return { services, principal, caller, proof, host, call, prepare, rollback, write, invalidate, revoke: () => revoke() }
+  return { services, principal, caller, proof, stamp, intent, host, call, prepare, rollback, write, invalidate, revoke: () => revoke() }
 }
 
 describe('distribution v1 host', () => {
+  it('constructs distribution in production context and stays closed without a protected bootstrap', () => {
+    const service = readFileSync(new URL('../../../research/tauri-spike/workbench-service.ts', import.meta.url), 'utf8')
+    expect(service).toMatch(/createWorkbenchPluginHosts\(\{\s*distribution: createProductionDistribution\(appDataPath, diagnostic\)/)
+    expect(createProductionDistribution('/one', vi.fn())).toBeUndefined()
+  })
+
+  it('keeps the binding stable across changed diffs while binding native approval to the exact request', async () => {
+    const { services, proof, call, prepare, write } = fixture('repair')
+    const intents: Intent[] = []
+    const keys = [proof.sha256, 'f'.repeat(64)]
+    services.repairKeys = () => keys
+    services.store.beginIntent = async (ctx, intent) => {
+      intents.push(intent)
+      return { ok: false, code: 'busy', requestId: ctx.requestId }
+    }
+    for (const unbind of [[proof.sha256], keys]) {
+      const repair = { action: 'repair', sourceId: proof.sourceId, unbind }
+      const preview = await call(repair, false, await prepare(repair))
+      if (!preview.ok) throw Error('repair denied')
+      const { planId } = preview.value as Plan
+      const confirm = { action: 'confirm', planId }
+      expect((await call(confirm, false, await prepare(confirm))).ok).toBe(true)
+      const apply = { action: 'apply', planId, expectedEpoch: 1, opId: randomUUID() }
+      const token = await prepare(apply)
+      expect(await call({ ...apply, opId: randomUUID() }, false, token)).toMatchObject(denied)
+      expect(await call(apply, false, token)).toMatchObject(denied)
+      expect(await call(apply, false, await prepare(apply))).toMatchObject({ ok: false, code: 'busy' })
+    }
+    expect(intents).toHaveLength(2)
+    expect(intents[0].binding).toBe(intents[1].binding)
+    expect(intents[0].parameterDigest).not.toBe(intents[1].parameterDigest)
+    expect(intents[0].requestKey).not.toBe(intents[1].requestKey)
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('returns a matching committed intent without a second commit', async () => {
+    const { services, call, proof, stamp, prepare, write } = fixture()
+    const preview = await call({ action: 'preview', sourceId: proof.sourceId, unbind: [proof.sha256] })
+    if (!preview.ok) throw Error('preview denied')
+    const { planId, diff, digest } = preview.value as Plan
+    const confirm = { action: 'confirm', planId }
+    expect((await call(confirm, false, await prepare(confirm))).ok).toBe(true)
+    const apply = { action: 'apply', planId, expectedEpoch: 1, opId: 'retry' }
+    const receipt = { ...diff, opId: apply.opId, epoch: 2, auditId: 'audit' }
+    services.store.beginIntent = async (_, intent) => {
+      expect(intent).toMatchObject({ requestKey: planId, parameterDigest: digest, opId: apply.opId })
+      stamp.epoch = receipt.epoch
+      services.store.snapshot = async () => ok({ epoch: stamp.epoch, proofs: [], locks: [] })
+      return ok({ intent, state: 'committed' as const, receipt })
+    }
+    expect(await call(apply, false, await prepare(apply))).toMatchObject(ok(receipt))
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it.each(['status', 'reconcile'])('checks historical evidence after upgrade and uninstall on %s', async action => {
+    const { services, intent, proof, stamp, call } = fixture()
+    const previous = { ...proof, sha256: 'c'.repeat(64), version: '0.9.0' }
+    const receipt = { opId: intent.opId, epoch: 2, auditId: 'audit', bound: [previous.sha256], removed: [], retained: [] }
+    const op: Op = { state: 'committed', intent, receipt }
+    services.store.status = services.rollout.reconcile = async () => ok(op)
+    services.historicalProof = () => previous
+    const query = () => call({ action, opId: intent.opId })
+    stamp.epoch = 3
+    expect(await query()).toMatchObject(ok(op))
+    stamp.epoch++
+    services.store.snapshot = async () => ok({ epoch: stamp.epoch, proofs: [], locks: [] })
+    expect(await query()).toMatchObject(ok(op))
+    for (const field of ['sourceId', 'publisher'] as const) {
+      const original = intent[field]
+      intent[field] = 'foreign'
+      expect(await query()).toMatchObject(denied)
+      intent[field] = original
+      services.historicalProof = () => ({ ...previous, [field]: 'foreign' })
+      expect(await query()).toMatchObject(denied)
+    }
+    services.historicalProof = () => undefined
+    expect(await query()).toMatchObject(denied)
+    services.historicalProof = () => previous
+    services.policy.checkRevocation = async () => ok({ state: 'deny' as const, rules: [], nextBoundary: Infinity })
+    expect(await query()).toMatchObject(denied)
+  })
+
+  it.each(['invalid', 'too_large', 'integrity', 'incompatible', 'stale', 'conflict', 'busy',
+    'read_only', 'unavailable', 'timeout'] as const)('preserves %s only for authorized reads', async code => {
+    const { services, call, caller, revoke } = fixture()
+    services.store.snapshot = async () => ({ ok: false, code, requestId: 'internal' })
+    expect(await call({ action: 'list' })).toEqual({ ok: false, code, requestId: caller.requestId })
+    expect(await call({ action: 'list', grantId: 'foreign' })).toMatchObject(denied)
+    services.store.snapshot = async () => {
+      revoke()
+      throw Object.assign(Error('internal'), { code })
+    }
+    expect(await call({ action: 'list' })).toMatchObject(denied)
+  })
+
+  it('sanitizes unexpected service failures and preserves structured synchronous failures', async () => {
+    const { services, call, caller } = fixture()
+    services.policy.assertCurrent = () => { throw Object.assign(Error('internal'), { code: 'stale' }) }
+    expect(await call({ action: 'list' })).toMatchObject({ ok: false, code: 'stale' })
+    services.policy.assertCurrent = () => { throw Error('internal') }
+    expect(await call({ action: 'list' })).toEqual({ ok: false, code: 'unavailable', requestId: caller.requestId })
+  })
+
   it('negotiates only matching native identity and never forwards static calls to the distribution store', async () => {
     const { services, principal } = fixture()
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'aio-distribution-')))

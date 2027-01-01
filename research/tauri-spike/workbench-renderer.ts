@@ -1,8 +1,11 @@
 import { runHeadlessTask } from '../../src/lib/headless-task'
 import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
-import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
-import { parseDistributionRequest } from './contracts/plugins/distribution'
+import {
+  isValidDistributionResult, type BotRecoveryResult, type HeadlessJob, type HeadlessStartOptions, type PrimeWorkApi,
+  type TerminalCreatedEvent, type TerminalDataEvent, type TerminalExitEvent,
+} from '../../src/types/api'
+import { parseDistributionRequest, type DistributionRequest } from './contracts/plugins/distribution'
 import { parseProjectArtifactRequest } from './contracts/plugins/project-artifacts'
 import { parseProjectGrantRequest, parseStaticPackageRequest } from './contracts/plugins/static-packages'
 
@@ -126,10 +129,53 @@ const distributionCodes = new Set([
   'conflict', 'busy', 'read_only', 'unavailable', 'timeout',
 ])
 const distributionConfirmActions = ['confirm', 'apply', 'promote', 'rollback', 'repair']
+const distributionReplyForbidden = new Set(['__proto__', 'constructor', 'prototype'])
+
+type DistributionReplyResult =
+  | { ok: true; value: unknown }
+  | { ok: false; code: string; requestId: string }
+
+function distributionReplyRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return undefined
+  const row: Record<string, unknown> = {}
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== 'string' || distributionReplyForbidden.has(key)) return undefined
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value') || descriptor.value === undefined) return undefined
+    row[key] = descriptor.value
+  }
+  return row
+}
+
+function parseDistributionReply(input: DistributionRequest, reply: unknown, requestId: string): DistributionReplyResult {
+  const unavailable: DistributionReplyResult = { ok: false, code: 'unavailable', requestId }
+  try {
+    const row = distributionReplyRecord(reply)
+    if (!row) return unavailable
+    const keys = Object.keys(row)
+    const ok = row.ok
+    if (ok === false) {
+      const code = row.code
+      const replyRequestId = row.requestId
+      if (keys.length !== 3 || !Object.hasOwn(row, 'code') || !Object.hasOwn(row, 'requestId')) return unavailable
+      if (typeof code !== 'string' || !distributionCodes.has(code)) return unavailable
+      if (typeof replyRequestId !== 'string' || replyRequestId !== requestId) return unavailable
+      return { ok: false, code, requestId: replyRequestId }
+    }
+    if (ok !== true) return unavailable
+    if (keys.length !== 2 || !Object.hasOwn(row, 'value')) return unavailable
+    if (!isValidDistributionResult(input, row.value)) return unavailable
+    return { ok: true, value: row.value }
+  } catch {
+    return unavailable
+  }
+}
 
 async function projectCall(channel: string, args: unknown[]) {
   const requestId = crypto.randomUUID()
-  const failure = (code: string) => ({ ok: false, code, requestId })
+  const failure = (code: string): { ok: false; code: string; requestId: string } => ({ ok: false, code, requestId })
   if (args.length !== 1) return failure('invalid')
   let input
   if (channel === distributionChannel) {
@@ -156,6 +202,9 @@ async function projectCall(channel: string, args: unknown[]) {
       if (result !== null) return failure('denied')
     }
     const reply = await request<unknown>(channel, [input, requestId])
+    if (channel === distributionChannel) {
+      return parseDistributionReply(input as DistributionRequest, reply, requestId)
+    }
     if (!reply || typeof reply !== 'object' || !('ok' in reply)) return failure('unavailable')
     if (reply.ok === false && 'code' in reply && typeof reply.code === 'string'
       && 'requestId' in reply && typeof reply.requestId === 'string') {
