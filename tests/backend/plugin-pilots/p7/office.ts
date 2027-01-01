@@ -105,6 +105,11 @@ export interface OfficeResult {
   schema: 'aio.p7.office.result.v1'
   package: 'aio/office'
   projectId: string
+  snapshotProjectIds: {
+    base: string
+    copy: string | null
+  }
+  resultDigest: string
   documentKind: 'word' | 'excel' | 'powerpoint'
   documentId: string
   baseDigest: string
@@ -147,6 +152,11 @@ function snapshotContent(snapshot: OfficeSnapshot): Record<string, unknown> {
 
 export function snapshotDigest(snapshot: OfficeSnapshot): string {
   return sha256(canonicalContent(snapshotContent(snapshot)))
+}
+
+export function officeResultDigest(result: Omit<OfficeResult, 'resultDigest'> | OfficeResult): string {
+  const content = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'resultDigest'))
+  return sha256(canonicalContent(content))
 }
 
 function checkSnapshotIntegrity(label: 'base' | 'copy', snapshot: OfficeSnapshot, findings: OfficeFinding[]) {
@@ -460,10 +470,14 @@ export function evaluateOffice(input: OfficeInput): OfficeResult {
   const unknown = warnings.some((item) => item.severity === 'unknown')
   const fidelityStatus: OfficeResult['fidelityStatus'] = blocked ? 'blocked' : unknown ? 'unknown' : warnings.length > 0 ? 'warning' : 'unknown'
 
-  return {
+  const result: Omit<OfficeResult, 'resultDigest'> = {
     schema: 'aio.p7.office.result.v1',
     package: 'aio/office',
     projectId: base.projectId,
+    snapshotProjectIds: {
+      base: base.projectId,
+      copy: copy?.projectId ?? null,
+    },
     documentKind: base.documentKind,
     documentId: base.documentId,
     baseDigest,
@@ -482,6 +496,7 @@ export function evaluateOffice(input: OfficeInput): OfficeResult {
     fidelityStatus,
     writeBack: 'not_performed',
   }
+  return { ...result, resultDigest: officeResultDigest(result) }
 }
 
 export type OfficeStore = Pick<ReturnType<typeof openPackages>, 'project'>
@@ -512,8 +527,18 @@ export function createOfficePilot(store: OfficeStore) {
     if (snapshot.projectId !== project) throw Error(`Office ${label} snapshot belongs to another project`)
   }
 
-  function assertResultOwner(project: string, result: OfficeResult) {
+  function assertResultIntegrity(project: string, result: OfficeResult) {
     if (result.projectId !== project) throw Error('Office result belongs to another project')
+    const ownership = result.snapshotProjectIds
+    if (!ownership) throw Error('Office result snapshot ownership mismatch')
+    if (ownership.base !== project) throw Error('Office result snapshot ownership mismatch')
+    if (ownership.copy !== null && ownership.copy !== project) throw Error('Office result snapshot ownership mismatch')
+    if ((result.copyDigest === null) !== (ownership.copy === null)) throw Error('Office result snapshot ownership mismatch')
+    const declaredDigest = typeof result.resultDigest === 'string' ? result.resultDigest : null
+    const computedDigest = officeResultDigest(result)
+    if (!declaredDigest || !HEX64.test(declaredDigest) || declaredDigest !== computedDigest) {
+      throw Error('Office result integrity mismatch')
+    }
   }
 
   function draft(project: string, input: OfficeInput): OfficeResult {
@@ -525,13 +550,13 @@ export function createOfficePilot(store: OfficeStore) {
 
   function inspect(project: string, result: OfficeResult): OfficeResult {
     gate(project)
-    assertResultOwner(project, result)
+    assertResultIntegrity(project, result)
     return structuredClone(result)
   }
 
   function fidelity(project: string, result: OfficeResult) {
     gate(project)
-    assertResultOwner(project, result)
+    assertResultIntegrity(project, result)
     return {
       schema: 'aio.p7.office.fidelity.v1' as const,
       documentKind: result.documentKind,
@@ -554,7 +579,7 @@ export function createOfficePilot(store: OfficeStore) {
 
   function exportResult(project: string, result: OfficeResult) {
     gate(project)
-    assertResultOwner(project, result)
+    assertResultIntegrity(project, result)
     const content = JSON.stringify(result)
     return {
       format: 'json' as const,

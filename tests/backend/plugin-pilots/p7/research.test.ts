@@ -447,6 +447,43 @@ it('rejects cross-project study, source, baseline, rerun and result artifacts wi
         }).toThrow(/another project/i)
       }
 
+      const forgedContent = structuredClone(alphaResult)
+      forgedContent.explanation = 'Synthetic forged explanation'
+      for (const method of ['inspect', 'provenance', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(alpha, forgedContent)
+          else if (method === 'provenance') pilot.provenance(alpha, forgedContent)
+          else pilot.exportResult(alpha, forgedContent)
+        }).toThrow(/integrity/i)
+      }
+      const forgedEvidenceValue = structuredClone(alphaResult)
+      forgedEvidenceValue.evidence.rerun!.value = '1.009'
+      for (const method of ['inspect', 'provenance', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(alpha, forgedEvidenceValue)
+          else if (method === 'provenance') pilot.provenance(alpha, forgedEvidenceValue)
+          else pilot.exportResult(alpha, forgedEvidenceValue)
+        }).toThrow(/integrity/i)
+      }
+      const forgedEvidenceOwner = structuredClone(alphaResult)
+      forgedEvidenceOwner.evidence.rerun!.projectId = beta
+      for (const method of ['inspect', 'provenance', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(alpha, forgedEvidenceOwner)
+          else if (method === 'provenance') pilot.provenance(alpha, forgedEvidenceOwner)
+          else pilot.exportResult(alpha, forgedEvidenceOwner)
+        }).toThrow(/another project/i)
+      }
+      const forgedProject = structuredClone(alphaResult)
+      forgedProject.projectId = beta
+      for (const method of ['inspect', 'provenance', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(beta, forgedProject)
+          else if (method === 'provenance') pilot.provenance(beta, forgedProject)
+          else pilot.exportResult(beta, forgedProject)
+        }).toThrow(/another project/i)
+      }
+
       const betaResult = pilot.reproduce(beta, projectStudy(beta))
       expect(betaResult.projectId).toBe(beta)
       expect(betaResult.conclusion).toBe('reproduced')

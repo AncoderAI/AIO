@@ -110,6 +110,7 @@ export interface ResearchResult {
   schema: 'aio.p7.research.result.v1'
   package: 'aio/research'
   projectId: string
+  resultDigest: string
   hypothesisId: string
   sourceDigest: string
   locator: ResearchLocator[]
@@ -131,6 +132,8 @@ export interface ResearchResult {
   onlineVerification: 'not_verified'
   writeBack: 'not_performed'
   evidence: {
+    projectId: string
+    sourceProjectId: string
     hypothesisId: string
     sourceId: string
     sourceDigest: string
@@ -172,6 +175,11 @@ export function sourceDigestFor(source: ResearchSource): string {
 
 export function resultDigestFor(record: ResearchResultRecord): string {
   const content = Object.fromEntries(Object.entries(record).filter(([key]) => key !== 'digest'))
+  return sha256(canonicalContent(content))
+}
+
+export function researchResultDigest(result: Omit<ResearchResult, 'resultDigest'> | ResearchResult): string {
+  const content = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'resultDigest'))
   return sha256(canonicalContent(content))
 }
 
@@ -611,6 +619,7 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
   }
   const evidence = {
     projectId: input.projectId,
+    sourceProjectId: source?.projectId ?? '',
     hypothesisId: input.hypothesisId,
     sourceId: source?.sourceId ?? '',
     sourceDigest: source?.sourceDigest ?? '',
@@ -623,7 +632,7 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
   }
   const provenanceStatus: ResearchResult['provenanceStatus'] = blocked ? 'blocked' : !modelAvailable ? 'unknown' : findings.length > 0 ? 'warning' : 'ok'
 
-  return {
+  const result: Omit<ResearchResult, 'resultDigest'> = {
     schema: 'aio.p7.research.result.v1',
     package: 'aio/research',
     projectId: input.projectId,
@@ -646,6 +655,7 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
     writeBack: 'not_performed',
     evidence,
   }
+  return { ...result, resultDigest: researchResultDigest(result) }
 }
 
 export type ResearchStore = Pick<ReturnType<typeof openPackages>, 'project'>
@@ -683,15 +693,24 @@ export function createResearchPilot(store: ResearchStore) {
     }
   }
 
-  function assertResultOwner(project: string, result: ResearchResult) {
+  function assertResultIntegrity(project: string, result: ResearchResult) {
     if (result.projectId !== project) throw Error('Research result belongs to another project')
-    const baseline = result.evidence?.baseline
+    const evidence = result.evidence
+    if (!evidence) throw Error('Research result evidence missing')
+    if (evidence.projectId !== project) throw Error('Research evidence belongs to another project')
+    if (evidence.sourceProjectId !== project) throw Error('Research source record belongs to another project')
+    const baseline = evidence.baseline
     if (baseline) {
       if (baseline.projectId !== project) throw Error('Research baseline result belongs to another project')
     }
-    const rerun = result.evidence?.rerun
+    const rerun = evidence.rerun
     if (rerun) {
       if (rerun.projectId !== project) throw Error('Research rerun result belongs to another project')
+    }
+    const declaredDigest = typeof result.resultDigest === 'string' ? result.resultDigest : null
+    const computedDigest = researchResultDigest(result)
+    if (!declaredDigest || !HEX64.test(declaredDigest) || declaredDigest !== computedDigest) {
+      throw Error('Research result integrity mismatch')
     }
   }
 
@@ -703,16 +722,17 @@ export function createResearchPilot(store: ResearchStore) {
 
   function inspect(project: string, result: ResearchResult): ResearchResult {
     gate(project)
-    assertResultOwner(project, result)
+    assertResultIntegrity(project, result)
     return structuredClone(result)
   }
 
   function provenance(project: string, result: ResearchResult) {
     gate(project)
-    assertResultOwner(project, result)
+    assertResultIntegrity(project, result)
     return {
       schema: 'aio.p7.research.provenance.v1' as const,
       projectId: result.projectId,
+      resultDigest: result.resultDigest,
       hypothesisId: result.hypothesisId,
       sourceDigest: result.sourceDigest,
       locator: structuredClone(result.locator),
@@ -735,7 +755,7 @@ export function createResearchPilot(store: ResearchStore) {
 
   function exportResult(project: string, result: ResearchResult) {
     gate(project)
-    assertResultOwner(project, result)
+    assertResultIntegrity(project, result)
     const content = JSON.stringify(result)
     return {
       format: 'json' as const,

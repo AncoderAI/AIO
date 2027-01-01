@@ -400,6 +400,34 @@ it('rejects cross-project snapshots and results with dual A/B bindings and block
         }).toThrow(/another project/i)
       }
 
+      const forgedContent = clone(alphaResult)
+      forgedContent.documentId = 'synthetic-forged-document'
+      for (const method of ['inspect', 'fidelity', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(alpha, forgedContent)
+          else if (method === 'fidelity') pilot.fidelity(alpha, forgedContent)
+          else pilot.exportResult(alpha, forgedContent)
+        }).toThrow(/integrity/i)
+      }
+      const forgedProject = clone(alphaResult)
+      forgedProject.projectId = beta
+      for (const method of ['inspect', 'fidelity', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(beta, forgedProject)
+          else if (method === 'fidelity') pilot.fidelity(beta, forgedProject)
+          else pilot.exportResult(beta, forgedProject)
+        }).toThrow(/ownership/i)
+      }
+      const forgedSnapshotOwner = clone(alphaResult)
+      forgedSnapshotOwner.snapshotProjectIds.base = beta
+      for (const method of ['inspect', 'fidelity', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(alpha, forgedSnapshotOwner)
+          else if (method === 'fidelity') pilot.fidelity(alpha, forgedSnapshotOwner)
+          else pilot.exportResult(alpha, forgedSnapshotOwner)
+        }).toThrow(/ownership/i)
+      }
+
       const betaResult = pilot.draft(beta, taggedInput(beta, word, concurrentWord))
       expect(betaResult.projectId).toBe(beta)
       expect(pilot.inspect(beta, betaResult).projectId).toBe(beta)
