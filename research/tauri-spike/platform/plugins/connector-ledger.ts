@@ -35,9 +35,7 @@ import {
 } from '../../contracts/plugins/platform-workflows'
 
 const schema = `
-  CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER);
-  INSERT INTO catalog VALUES(1, 1, 1);
-  CREATE TABLE connector_accounts(
+  CREATE TABLE IF NOT EXISTS connector_accounts(
     account_id TEXT PRIMARY KEY,
     connector TEXT NOT NULL,
     project_id TEXT NOT NULL,
@@ -46,8 +44,8 @@ const schema = `
     state TEXT NOT NULL CHECK(state IN ('active','revoked')),
     created_at TEXT NOT NULL
   );
-  CREATE INDEX connector_account_project ON connector_accounts(project_id, account_id);
-  CREATE TABLE external_operations(
+  CREATE INDEX IF NOT EXISTS connector_account_project ON connector_accounts(project_id, account_id);
+  CREATE TABLE IF NOT EXISTS external_operations(
     operation_id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES connector_accounts(account_id),
     connector TEXT NOT NULL,
@@ -62,8 +60,8 @@ const schema = `
     result_json TEXT,
     reconciled_at TEXT
   );
-  CREATE INDEX external_operation_account ON external_operations(account_id, state);
-  CREATE TABLE connector_audit(
+  CREATE INDEX IF NOT EXISTS external_operation_account ON external_operations(account_id, state);
+  CREATE TABLE IF NOT EXISTS connector_audit(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT NOT NULL,
     account_id TEXT,
@@ -71,7 +69,7 @@ const schema = `
     at TEXT NOT NULL,
     detail_json TEXT NOT NULL
   );
-  CREATE TABLE connector_write_settings(
+  CREATE TABLE IF NOT EXISTS connector_write_settings(
     project_id TEXT NOT NULL,
     scope TEXT NOT NULL CHECK(scope IN ('global','connector','account')),
     scope_id TEXT NOT NULL,
@@ -79,7 +77,7 @@ const schema = `
     updated_at TEXT NOT NULL,
     PRIMARY KEY(project_id, scope, scope_id)
   );
-  CREATE TABLE scheduler_settings(
+  CREATE TABLE IF NOT EXISTS scheduler_settings(
     project_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
     updated_at TEXT NOT NULL
@@ -122,11 +120,22 @@ export function openConnectorLedger(
     }
   }
 
-  const empty = () => !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
-  if (empty())
+  const ensureSchema = () => {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connector_accounts'").get()) return
     transaction(true, () => {
-      if (empty()) db.exec(schema)
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='connector_accounts'").get()) return
+      const hasAny = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
+      const hasCatalog = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()
+      if (!hasAny) {
+        db.exec('CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER)')
+        db.exec('INSERT INTO catalog VALUES(1, 1, 1)')
+        db.exec(schema)
+      } else if (hasCatalog) {
+        db.exec(schema)
+      }
     })
+  }
+  ensureSchema()
 
   function compatible() {
     try {

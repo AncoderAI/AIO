@@ -25,15 +25,13 @@ import {
 import { evaluateNodeExecution } from './workflow-dag'
 
 const schema = `
-  CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER);
-  INSERT INTO catalog VALUES(1, 1, 1);
-  CREATE TABLE workflow_runs(
+  CREATE TABLE IF NOT EXISTS workflow_runs(
     run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('active','paused','cancelled','failed','completed')),
     created_at TEXT NOT NULL
   );
-  CREATE INDEX workflow_run_project ON workflow_runs(project_id, run_id);
-  CREATE TABLE workflow_nodes(
+  CREATE INDEX IF NOT EXISTS workflow_run_project ON workflow_runs(project_id, run_id);
+  CREATE TABLE IF NOT EXISTS workflow_nodes(
     run_id TEXT NOT NULL REFERENCES workflow_runs(run_id), node_id TEXT NOT NULL,
     plugin_version TEXT NOT NULL, agent TEXT NOT NULL, model TEXT NOT NULL,
     inputs_json TEXT NOT NULL, output_artifact TEXT, connector_account_ref TEXT,
@@ -42,18 +40,18 @@ const schema = `
     attempt INTEGER NOT NULL DEFAULT 0, attempt_lease TEXT,
     PRIMARY KEY(run_id, node_id)
   );
-  CREATE TABLE workflow_edges(
+  CREATE TABLE IF NOT EXISTS workflow_edges(
     run_id TEXT NOT NULL, from_node TEXT NOT NULL, to_node TEXT NOT NULL,
     PRIMARY KEY(run_id, from_node, to_node),
     FOREIGN KEY(run_id, from_node) REFERENCES workflow_nodes(run_id, node_id),
     FOREIGN KEY(run_id, to_node) REFERENCES workflow_nodes(run_id, node_id)
   );
-  CREATE TABLE workflow_events(
+  CREATE TABLE IF NOT EXISTS workflow_events(
     run_id TEXT NOT NULL REFERENCES workflow_runs(run_id), seq INTEGER NOT NULL,
     at TEXT NOT NULL, kind TEXT NOT NULL, node_id TEXT, detail_json TEXT NOT NULL,
     PRIMARY KEY(run_id, seq)
   );
-  CREATE TABLE workflow_snapshots(
+  CREATE TABLE IF NOT EXISTS workflow_snapshots(
     run_id TEXT PRIMARY KEY REFERENCES workflow_runs(run_id),
     snapshot_json TEXT NOT NULL, updated_at TEXT NOT NULL
   );
@@ -106,11 +104,22 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     }
   }
 
-  const empty = () => !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
-  if (empty())
+  const ensureSchema = () => {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_runs'").get()) return
     transaction(true, () => {
-      if (empty()) db.exec(schema)
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_runs'").get()) return
+      const hasAny = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
+      const hasCatalog = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()
+      if (!hasAny) {
+        db.exec('CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER)')
+        db.exec('INSERT INTO catalog VALUES(1, 1, 1)')
+        db.exec(schema)
+      } else if (hasCatalog) {
+        db.exec(schema)
+      }
     })
+  }
+  ensureSchema()
 
   function compatible() {
     try {

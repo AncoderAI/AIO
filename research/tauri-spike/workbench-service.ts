@@ -45,6 +45,7 @@ import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
 import { loadPluginExecutionConfig } from './platform/plugins/plugin-runner'
 import { createProjectResourceHost } from './platform/plugins/project-resources'
+import { createPlatformHost } from './platform/plugins/platform-host'
 import { PluginOperations } from './integrations/omp/plugin-operations'
 import { userInfo as desktopUser } from 'node:os'
 import { PluginService } from '../../electron/main/plugins'
@@ -141,6 +142,7 @@ interface ServiceContext {
   remote?: { projectId: string; service: RemoteService }
   plugins: PluginService
   resourceHost: ReturnType<typeof createProjectResourceHost>
+  platformHost: ReturnType<typeof createPlatformHost>
   pluginOperations?: PluginOperations
   store: JsonStateStore
   discovery: HarnessDiscoveryService
@@ -2001,6 +2003,10 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:bind-execution': return context.resourceHost.bindExecution(first)
     case 'plugins:execute': return context.resourceHost.execute(first)
     case 'plugins:cancel-execution': return context.resourceHost.cancelExecution(first)
+    case 'plugins:artifacts': return context.platformHost.handle('artifacts', first)
+    case 'plugins:workflows': return context.platformHost.handle('workflows', first)
+    case 'plugins:connectors': return context.platformHost.handle('connectors', first)
+    case 'plugins:external-config': return context.platformHost.handle('external-config', first)
     case 'plugins:operation': return pluginOperations(context).handle(context.plugins, first)
     case 'plugins:install': return pluginOperations(context).legacyInstall(context.plugins, first)
     case 'plugins:install-extension': return context.plugins.installExtension(first)
@@ -2561,13 +2567,15 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     diagnostic(`[workbench-service] plugin execution disabled: ${errorMessage(error)}`)
     return { hostExe: pluginHostExe, enabled: false, targets: [], platform: process.platform }
   })
-  const resourceHost = createProjectResourceHost(appDataPath, async (id, path) => {
+  const authorizeResourceProject = async (id: string, path: string) => {
     if (!currentResourceProject(id, path)) throw new Error('Project is unavailable')
     await authorizedCwd(context, path, id)
     if (!currentResourceProject(id, path)) throw new Error('Project authorization changed')
-  }, currentResourceProject, pluginHostExe,
+  }
+  const resourceHost = createProjectResourceHost(appDataPath, authorizeResourceProject, currentResourceProject, pluginHostExe,
     (path, signal) => git.status(path, { signal, requireProjectRoot: true }), pluginExecutionConfig)
-  context = { resourceHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
+  const platformHost = createPlatformHost(appDataPath, authorizeResourceProject, resourceHost.session)
+  context = { resourceHost, platformHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -3366,7 +3374,9 @@ After context compaction or a restart, use task-list --json to find your existin
       if (panelReads.has(request.channel) || memoryRead || resourceRead || request.channel === 'plugins:probe'
         || request.channel === 'plugins:review' || request.channel === 'plugins:cancel-review'
         || request.channel === 'plugins:bind-execution' || request.channel === 'plugins:execute'
-        || request.channel === 'plugins:cancel-execution') startBackgroundRequest()
+        || request.channel === 'plugins:cancel-execution'
+        || request.channel === 'plugins:artifacts' || request.channel === 'plugins:workflows'
+        || request.channel === 'plugins:connectors' || request.channel === 'plugins:external-config') startBackgroundRequest()
       else queue = queue.then(() => {
         if (context.shuttingDown) {
           emit({ id: request.id, error: 'Workbench closed before this request started' })
@@ -3414,6 +3424,7 @@ After context compaction or a restart, use task-list --json to find your existin
   }
   context.shuttingDown = true
   context.resourceHost.close()
+  context.platformHost.close()
   const scheduledTaskCleanup = context.windowsScheduledTasks.shutdown()
   recoveryAbort.abort()
   context.acp?.close()

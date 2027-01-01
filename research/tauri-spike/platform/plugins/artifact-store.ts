@@ -22,15 +22,13 @@ import {
 } from '../../contracts/plugins/platform-workflows'
 
 const schema = `
-  CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER);
-  INSERT INTO catalog VALUES(1, 1, 1);
-  CREATE TABLE artifacts(
+  CREATE TABLE IF NOT EXISTS artifacts(
     artifact_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
-  CREATE INDEX artifact_project ON artifacts(project_id, artifact_id);
-  CREATE TABLE artifact_revisions(
+  CREATE INDEX IF NOT EXISTS artifact_project ON artifacts(project_id, artifact_id);
+  CREATE TABLE IF NOT EXISTS artifact_revisions(
     artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
     revision TEXT NOT NULL,
     digest TEXT NOT NULL,
@@ -45,7 +43,7 @@ const schema = `
     created_at TEXT NOT NULL,
     PRIMARY KEY(artifact_id, revision)
   );
-  CREATE TABLE artifact_relations(
+  CREATE TABLE IF NOT EXISTS artifact_relations(
     from_artifact TEXT NOT NULL,
     from_revision TEXT NOT NULL,
     relation TEXT NOT NULL CHECK(relation IN ('derivesFrom','satisfies','verifiedBy','supersedes')),
@@ -55,7 +53,7 @@ const schema = `
     FOREIGN KEY(from_artifact, from_revision) REFERENCES artifact_revisions(artifact_id, revision),
     FOREIGN KEY(to_artifact, to_revision) REFERENCES artifact_revisions(artifact_id, revision)
   );
-  CREATE TABLE artifact_signoffs(
+  CREATE TABLE IF NOT EXISTS artifact_signoffs(
     artifact_id TEXT NOT NULL,
     revision TEXT NOT NULL,
     digest TEXT NOT NULL,
@@ -139,11 +137,22 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
     }
   }
 
-  const empty = () => !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
-  if (empty())
+  const ensureSchema = () => {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='artifacts'").get()) return
     transaction(true, () => {
-      if (empty()) db.exec(schema)
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='artifacts'").get()) return
+      const hasAny = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
+      const hasCatalog = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog'").get()
+      if (!hasAny) {
+        db.exec('CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER)')
+        db.exec('INSERT INTO catalog VALUES(1, 1, 1)')
+        db.exec(schema)
+      } else if (hasCatalog) {
+        db.exec(schema)
+      }
     })
+  }
+  ensureSchema()
 
   function compatible() {
     try {

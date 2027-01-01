@@ -55,7 +55,7 @@ const resources = (
 })
 const trusted = new Set(resources.map((item) => item.digest))
 
-type Authorize = (id: string, path: string) => Promise<void>
+export type Authorize = (id: string, path: string) => Promise<void>
 
 interface AuthRequest {
   projectId: string
@@ -174,7 +174,7 @@ function openExecutionDb(root: string) {
   return db
 }
 
-function executionBindingsFor(root: string, projectId: string, session: string) {
+export function executionBindingsFor(root: string, projectId: string, session: string) {
   const db = openExecutionDb(root)
   try {
     const rows = db.prepare('SELECT target FROM execution_bindings WHERE project = ? AND session = ?').all(projectId, session)
@@ -184,7 +184,7 @@ function executionBindingsFor(root: string, projectId: string, session: string) 
   }
 }
 
-function setExecutionBinding(root: string, projectId: string, targetId: string, session: string, bound: boolean) {
+export function setExecutionBinding(root: string, projectId: string, targetId: string, session: string, bound: boolean) {
   const db = openExecutionDb(root)
   try {
     if (bound) {
@@ -519,6 +519,7 @@ export function createProjectResourceHost(
   }
 
   return {
+    session,
     handle,
     probe,
     review,
