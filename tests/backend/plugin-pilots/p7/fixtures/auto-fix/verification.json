@@ -1,0 +1,20 @@
+[
+  {
+    "ref": "verify-001",
+    "candidate": "v1",
+    "status": "failed",
+    "improved": true,
+    "errorSignature": "ERR_SYNTHETIC_1",
+    "logs": ["synthetic verify v1 failed: ERR_SYNTHETIC_1"],
+    "logDigest": "8032000376718b323ec69e33f2f25e822cade0fc4692a0432bcd5b683863e1a2"
+  },
+  {
+    "ref": "verify-002",
+    "candidate": "v2",
+    "status": "passed",
+    "improved": true,
+    "errorSignature": null,
+    "logs": ["synthetic verify v2 passed"],
+    "logDigest": "40a7ca1fb83dcb2d9dea60e0da549a4a8dc80125f5f352e8a1149b1dc513cf28"
+  }
+]

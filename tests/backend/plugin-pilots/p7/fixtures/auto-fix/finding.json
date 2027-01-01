@@ -1,0 +1,49 @@
+{
+  "findingId": "finding-synthetic-001",
+  "baseline": {
+    "commit": "synthetic-commit-7f3a2c1",
+    "diffDigest": "332d72c3073c54f4d5fff005ea66b2ec4512afa75bc556e2d1848ffac45481f2",
+    "generation": 7
+  },
+  "current": {
+    "commit": "synthetic-commit-7f3a2c1",
+    "diffDigest": "332d72c3073c54f4d5fff005ea66b2ec4512afa75bc556e2d1848ffac45481f2",
+    "generation": 7
+  },
+  "originalFiles": [
+    {
+      "path": "src/synthetic/example.ts",
+      "digest": "d9dfed328faeca74cd103681474e7eda812102ee7164841cb93e599a2df1725c"
+    }
+  ],
+  "allowedPaths": ["src/synthetic/example.ts"],
+  "modelVersion": "virtual-model@1.0.0",
+  "toolVersion": "virtual-tools@1.0.0",
+  "candidates": [
+    {
+      "version": "v1",
+      "diffText": "--- a/src/synthetic/example.ts\n+++ b/src/synthetic/example.ts\n@@ -1 +1 @@\n-export const answer = 1\n+export const answer = 2\n",
+      "touchedPaths": ["src/synthetic/example.ts"]
+    },
+    {
+      "version": "v2",
+      "diffText": "--- a/src/synthetic/example.ts\n+++ b/src/synthetic/example.ts\n@@ -1 +1 @@\n-export const answer = 1\n+export const answer = 3\n",
+      "touchedPaths": ["src/synthetic/example.ts"]
+    }
+  ],
+  "attempts": {
+    "used": 1,
+    "max": 2
+  },
+  "environment": {
+    "modelAvailable": true,
+    "verifierAvailable": true,
+    "offline": false
+  },
+  "trigger": {
+    "source": "review-log",
+    "finderId": "synthetic-finder-1",
+    "triggeredBy": "synthetic-reviewer",
+    "selfTriggered": false
+  }
+}

@@ -1,0 +1,348 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { expect, it } from 'vitest'
+import { parsePackage } from '../../../../research/tauri-spike/contracts/plugins/packages'
+import { openPackages, packageDigest } from '../../../../research/tauri-spike/platform/plugins/packages'
+import {
+  type AutoFixInput,
+  type AutoFixResult,
+  type AutoFixStopReason,
+  autoFixDigest,
+  createAutoFixPilot,
+  evaluateAutoFix,
+  manifest,
+  normalizePatchText,
+  patchDigest,
+  type VerificationRecord,
+} from './auto-fix'
+
+const EXPECTED_PATCH_DIGEST = '32a3bb6882c858f8cb63b2217c225435a5a76ded4425c2c281cbd3790d42593e'
+
+function fixture<T>(name: string): T {
+  return JSON.parse(readFileSync(new URL(`./fixtures/auto-fix/${name}`, import.meta.url), 'utf8')) as T
+}
+
+const finding = fixture<Omit<AutoFixInput, 'verification'>>('finding.json')
+const verification = fixture<VerificationRecord[]>('verification.json')
+
+function makeInput(): AutoFixInput {
+  return {
+    ...structuredClone(finding),
+    verification: structuredClone(verification),
+  }
+}
+
+function expectBlocked(input: AutoFixInput, reason: AutoFixStopReason): AutoFixResult {
+  const snapshot = structuredClone(input)
+  const result = evaluateAutoFix(input)
+  expect(result.stopped).toBe(true)
+  expect(result.stopReason).toBe(reason)
+  expect(result.proposal).toBeNull()
+  expect(result.writebackAllowed).toBe(false)
+  expect(result.originalFiles).toEqual(input.originalFiles)
+  expect(input).toEqual(snapshot)
+  return result
+}
+
+function withTempDatabase(run: (path: string) => void) {
+  const directory = mkdtempSync(join(tmpdir(), 'aio-auto-fix-p7-'))
+  try {
+    run(join(directory, 'packages.sqlite3'))
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+it('parses the strict manifest and keeps contributions inert with empty permissions', () => {
+  const parsed = parsePackage(manifest)
+  expect(parsed.publisher).toBe('aio')
+  expect(parsed.id).toBe('auto-fix')
+  expect(parsed.version).toBe('1.0.0')
+  expect(parsed.hostApi).toBe(1)
+  expect(parsed.contributions.map((item) => [item.id, item.kind])).toEqual([
+    ['propose', 'skill'],
+    ['inspect', 'command'],
+    ['patch-preview', 'panel'],
+  ])
+  for (const contribution of parsed.contributions) {
+    expect(contribution.activation).toBe('manual')
+    expect(contribution.permissions).toEqual([])
+    expect(contribution.requires).toEqual([])
+    expect(contribution.provides).toEqual([])
+    expect(contribution.optional).toEqual([])
+  }
+  expect(autoFixDigest).toBe(packageDigest(manifest))
+})
+
+it('generates a normalized pending-review proposal without commands or write operations', () => {
+  const input = makeInput()
+  const snapshot = structuredClone(input)
+  const result = evaluateAutoFix(input)
+
+  expect(result.stopped).toBe(false)
+  expect(result.stopReason).toBeNull()
+  expect(result.writebackAllowed).toBe(false)
+  expect(input).toEqual(snapshot)
+  expect(result.originalFiles).toEqual(input.originalFiles)
+  expect(result.proposal).not.toBeNull()
+  const proposal = result.proposal
+  if (!proposal) throw Error('expected proposal')
+
+  expect(proposal.schema).toBe('aio.p7.auto-fix.proposal.v1')
+  expect(proposal.findingId).toBe('finding-synthetic-001')
+  expect(proposal.baseline).toEqual(input.baseline)
+  expect(proposal.allowedPaths).toEqual(['src/synthetic/example.ts'])
+  expect(proposal.candidateVersion).toBe('v2')
+  expect(proposal.attempt).toBe(2)
+  expect(proposal.patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+  expect(proposal.patchDigest).toBe(patchDigest(input.candidates[1].diffText))
+  expect(proposal.patchText).toBe(normalizePatchText(input.candidates[1].diffText))
+  expect(proposal.verification).toEqual({
+    ref: 'verify-002',
+    status: 'verified',
+    logDigest: '40a7ca1fb83dcb2d9dea60e0da549a4a8dc80125f5f352e8a1149b1dc513cf28',
+    improved: true,
+  })
+  expect(proposal.stopReason).toBeNull()
+  expect(proposal.writebackAllowed).toBe(false)
+  expect(proposal.originalFiles).toEqual(input.originalFiles)
+  expect(Object.keys(proposal)).not.toContain('command')
+  expect(Object.keys(proposal)).not.toContain('commands')
+  expect(Object.keys(proposal)).not.toContain('operations')
+  expect(Object.keys(result)).not.toContain('operations')
+})
+
+it('blocks candidate paths outside the allowed scope without touching original digests', () => {
+  const input = makeInput()
+  input.candidates[1].touchedPaths = ['src/synthetic/other.ts']
+  expectBlocked(input, 'outside_allowed_paths')
+
+  const headerInput = makeInput()
+  headerInput.candidates[1].diffText = headerInput.candidates[1].diffText.replace('+++ b/src/synthetic/example.ts', '+++ b/src/synthetic/other.ts')
+  expectBlocked(headerInput, 'outside_allowed_paths')
+})
+
+it('blocks commit, diff digest or generation drift from the frozen baseline', () => {
+  for (const field of ['commit', 'diffDigest', 'generation'] as const) {
+    const input = makeInput()
+    if (field === 'generation') {
+      input.current.generation += 1
+    } else {
+      input.current[field] = `${input.current[field]}-changed`
+    }
+    expectBlocked(input, 'baseline_changed')
+  }
+})
+
+it('enforces at most two attempts for the same finding', () => {
+  const allowed = makeInput()
+  expect(evaluateAutoFix(allowed).proposal?.attempt).toBe(2)
+
+  const exhausted = makeInput()
+  exhausted.attempts.used = 2
+  expectBlocked(exhausted, 'attempt_limit')
+
+  const inflatedLimit = makeInput()
+  inflatedLimit.attempts.used = 2
+  inflatedLimit.attempts.max = 5
+  expectBlocked(inflatedLimit, 'attempt_limit')
+})
+
+it('blocks duplicate errors and verification without improvement', () => {
+  const duplicate = makeInput()
+  duplicate.verification[1].errorSignature = 'ERR_SYNTHETIC_1'
+  expectBlocked(duplicate, 'duplicate_error')
+
+  const noImprovement = makeInput()
+  noImprovement.verification[1].status = 'failed'
+  noImprovement.verification[1].improved = false
+  noImprovement.verification[1].errorSignature = 'ERR_SYNTHETIC_2'
+  expectBlocked(noImprovement, 'no_improvement')
+})
+
+it('blocks recursive self-triggering from patch or fix logs', () => {
+  const selfFlagged = makeInput()
+  selfFlagged.trigger.selfTriggered = true
+  expectBlocked(selfFlagged, 'recursive_trigger')
+
+  const patchLog = makeInput()
+  patchLog.trigger = {
+    source: 'patch-log',
+    finderId: 'synthetic-finder-1',
+    triggeredBy: 'synthetic-finder-1',
+    selfTriggered: false,
+  }
+  expectBlocked(patchLog, 'recursive_trigger')
+
+  const selfFinding = makeInput()
+  selfFinding.trigger = {
+    source: 'fix-log',
+    finderId: 'synthetic-finder-1',
+    triggeredBy: 'finding-synthetic-001',
+    selfTriggered: false,
+  }
+  expectBlocked(selfFinding, 'recursive_trigger')
+})
+
+it('blocks revoked authorization immediately with no proposal', () => {
+  const input = makeInput()
+  input.revoked = true
+  expectBlocked(input, 'revoked')
+})
+
+it('marks missing or weak verification, missing models and offline runs as unverified only', () => {
+  const missingRecord = makeInput()
+  missingRecord.verification = []
+  const missingResult = evaluateAutoFix(missingRecord)
+  expect(missingResult.stopped).toBe(false)
+  expect(missingResult.proposal?.verification.status).toBe('unverified')
+  expect(missingResult.proposal?.verification.ref).toBeNull()
+
+  const missingLogs = makeInput()
+  missingLogs.verification[1].logs = []
+  missingLogs.verification[1].logDigest = null
+  const missingLogsResult = evaluateAutoFix(missingLogs)
+  expect(missingLogsResult.stopped).toBe(false)
+  expect(missingLogsResult.proposal?.verification.status).toBe('unverified')
+
+  const missingModel = makeInput()
+  missingModel.environment.modelAvailable = false
+  const missingModelResult = evaluateAutoFix(missingModel)
+  expect(missingModelResult.stopped).toBe(false)
+  expect(missingModelResult.proposal?.verification.status).toBe('unverified')
+  expect(missingModelResult.proposal?.verification.ref).toBe('verify-002')
+
+  const offline = makeInput()
+  offline.environment.offline = true
+  const offlineResult = evaluateAutoFix(offline)
+  expect(offlineResult.stopped).toBe(false)
+  expect(offlineResult.proposal?.verification.status).toBe('unverified')
+
+  const noVerifier = makeInput()
+  noVerifier.environment.verifierAvailable = false
+  const noVerifierResult = evaluateAutoFix(noVerifier)
+  expect(noVerifierResult.stopped).toBe(false)
+  expect(noVerifierResult.proposal?.verification.status).toBe('unverified')
+})
+
+it('reopens persisted records without applying patches or generating new proposals (M4)', () => {
+  const proposal = evaluateAutoFix(makeInput()).proposal
+  if (!proposal) throw Error('expected proposal')
+  const persisted = JSON.parse(JSON.stringify(proposal)) as typeof proposal
+
+  withTempDatabase((path) => {
+    const initial = new DatabaseSync(path)
+    try {
+      const store = openPackages(initial, new Set([autoFixDigest]))
+      store.apply('synthetic-auto-fix-alpha', { bind: [manifest] })
+    } finally {
+      initial.close()
+    }
+
+    const reopened = new DatabaseSync(path)
+    try {
+      const store = openPackages(reopened, new Set([autoFixDigest]))
+      const pilot = createAutoFixPilot(store)
+      const resumed = pilot.resume('synthetic-auto-fix-alpha', [persisted])
+      expect(resumed.applied).toBe(false)
+      expect(resumed.writebackAllowed).toBe(false)
+      expect(resumed.records).toEqual([persisted])
+      expect(resumed.records[0].patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+      expect(() => pilot.resume('synthetic-auto-fix-unbound', [persisted])).toThrow(/not bound/i)
+      expect(pilot.inspect('synthetic-auto-fix-alpha', [persisted])).toEqual([persisted])
+      expect(pilot.patchPreview('synthetic-auto-fix-alpha', evaluateAutoFix(makeInput()))).toMatchObject({
+        findingId: 'finding-synthetic-001',
+        patchDigest: EXPECTED_PATCH_DIGEST,
+        stopReason: null,
+        writebackAllowed: false,
+      })
+    } finally {
+      reopened.close()
+    }
+  })
+})
+
+it('gates every pilot function through real project bindings and preserves A/B isolation after unbind and reopen', () => {
+  withTempDatabase((path) => {
+    const alpha = 'synthetic-auto-fix-alpha'
+    const beta = 'synthetic-auto-fix-beta'
+    const input = makeInput()
+    const persisted = evaluateAutoFix(input).proposal
+    if (!persisted) throw Error('expected proposal')
+
+    const initial = new DatabaseSync(path)
+    try {
+      const store = openPackages(initial, new Set([autoFixDigest]))
+      const pilot = createAutoFixPilot(store)
+      expect(pilot.digest).toBe(autoFixDigest)
+
+      store.apply(alpha, { bind: [manifest] })
+      expect(pilot.propose(alpha, input).proposal?.patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+      expect(pilot.inspect(alpha, [persisted])).toEqual([persisted])
+      expect(pilot.resume(alpha, [persisted]).applied).toBe(false)
+      expect(pilot.patchPreview(alpha, evaluateAutoFix(input)).patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+
+      expect(() => pilot.propose(beta, input)).toThrow(/not bound/i)
+      expect(() => pilot.inspect(beta, [persisted])).toThrow(/not bound/i)
+      expect(() => pilot.resume(beta, [persisted])).toThrow(/not bound/i)
+      expect(() => pilot.patchPreview(beta, evaluateAutoFix(input))).toThrow(/not bound/i)
+
+      store.apply(beta, { bind: [manifest] })
+      expect(pilot.propose(beta, input).proposal?.patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+
+      store.apply(alpha, { unbind: [autoFixDigest] })
+      expect(() => pilot.propose(alpha, input)).toThrow(/not bound/i)
+      expect(() => pilot.inspect(alpha, [persisted])).toThrow(/not bound/i)
+      expect(() => pilot.resume(alpha, [persisted])).toThrow(/not bound/i)
+      expect(() => pilot.patchPreview(alpha, evaluateAutoFix(input))).toThrow(/not bound/i)
+      expect(pilot.propose(beta, input).proposal?.patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+    } finally {
+      initial.close()
+    }
+
+    const reopened = new DatabaseSync(path)
+    try {
+      const store = openPackages(reopened, new Set([autoFixDigest]))
+      const pilot = createAutoFixPilot(store)
+      expect(() => pilot.propose(alpha, input)).toThrow(/not bound/i)
+      expect(pilot.propose(beta, input).proposal?.patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+      store.apply(alpha, { bind: [manifest] })
+      expect(pilot.propose(alpha, input).proposal?.patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+    } finally {
+      reopened.close()
+    }
+  })
+})
+
+it('rejects untrusted digests and same-version different-digest manifests', () => {
+  const alternate = manifest.replace('冻结基线、差异摘要与代次。', '冻结基线、差异摘要与代次（替换）。')
+  expect(alternate).not.toBe(manifest)
+  expect(() => parsePackage(alternate)).not.toThrow()
+  const alternateDigest = packageDigest(alternate)
+  expect(alternateDigest).not.toBe(autoFixDigest)
+
+  withTempDatabase((path) => {
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([autoFixDigest]))
+      expect(() => store.apply('synthetic-auto-fix-untrusted', { bind: [alternate] })).toThrow('Untrusted resource')
+    } finally {
+      db.close()
+    }
+  })
+
+  withTempDatabase((path) => {
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([autoFixDigest, alternateDigest]))
+      const project = 'synthetic-auto-fix-same-version'
+      store.apply(project, { bind: [manifest] })
+      expect(() => store.apply(project, { bind: [alternate] })).toThrow(/Conflicting digest|Version conflict/)
+      expect(store.project(project).packages.map((item) => item.digest)).toEqual([autoFixDigest])
+    } finally {
+      db.close()
+    }
+  })
+})
