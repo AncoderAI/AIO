@@ -183,12 +183,36 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
     }
   }
 
+  function signoffSummary(projectId: string, artifactId: string, revision: string) {
+    const verification = artifacts.verify({ projectId, artifactId, revision })
+    const signoffs = verification.signoffs
+    const validCount = signoffs.filter((item) => item.valid).length
+    return {
+      state: !signoffs.length ? 'unsigned' : verification.valid && validCount === signoffs.length ? 'valid' : 'invalid',
+      count: signoffs.length,
+      validCount,
+    }
+  }
+
   async function handleArtifacts(action: string, rest: PlainInput) {
     switch (action) {
-      case 'list':
-        return artifacts.list(rest as never)
-      case 'get':
-        return artifacts.get(rest as never)
+      case 'list': {
+        const items = artifacts.list(rest as never)
+        return items.map((item) => ({
+          artifactId: item.artifactId,
+          revision: item.revision,
+          digest: item.digest,
+          createdAt: item.createdAt,
+          signoff: signoffSummary(item.projectId, item.artifactId, item.revision),
+        }))
+      }
+      case 'get': {
+        const item = artifacts.get(rest as never)
+        return {
+          ...item,
+          signoff: signoffSummary(item.projectId, item.artifactId, item.revision),
+        }
+      }
       case 'createRevision':
         return artifacts.createRevision(rest as never)
       case 'addRelation':

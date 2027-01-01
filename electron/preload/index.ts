@@ -123,6 +123,8 @@ const api: PrimeWorkApi = {
     mutateCapability: (input, harness) => ipcRenderer.invoke('plugins:mutate-capability', input, harness),
     refresh: (harness) => ipcRenderer.invoke('plugins:refresh', harness),
     readSkillDocument: (path, harness) => ipcRenderer.invoke('plugins:read-skill-document', path, harness),
+    artifacts: (input) => ipcRenderer.invoke('plugins:artifacts', input),
+    workflows: (input) => ipcRenderer.invoke('plugins:workflows', input),
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),

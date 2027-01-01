@@ -341,6 +341,8 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('plugins:mutate-capability', (_event, input, harness) => { requireHarness(harness); return services.plugins.mutateCapability(input) })
   handle('plugins:refresh', (_event, harness) => { requireHarness(harness); return services.plugins.refresh() })
   handle('plugins:read-skill-document', (_event, path, harness) => { requireHarness(harness); return services.plugins.readSkillDocument(path) })
+  handle('plugins:artifacts', () => { throw new Error('Plugin platform session is not bound: platform channels are only available in the Tauri workbench host') })
+  handle('plugins:workflows', () => { throw new Error('Plugin platform session is not bound: platform channels are only available in the Tauri workbench host') })
 
   handle('settings:get', () => services.settings.get())
   handle('settings:update', async (_event, patch) => {

@@ -403,6 +403,98 @@ export interface ProjectResource {
   text?: string
 }
 
+export type PluginArtifactSignoffState = 'unsigned' | 'valid' | 'invalid'
+
+export interface PluginArtifactSignoffSummary {
+  state: PluginArtifactSignoffState
+  count: number
+  validCount: number
+}
+
+export interface PluginArtifactListItem {
+  artifactId: string
+  revision: string
+  digest: string
+  createdAt: string
+  signoff: PluginArtifactSignoffSummary
+}
+
+export interface PluginArtifactDetail extends PluginArtifactListItem {
+  projectId: string
+  content: unknown
+  contentJson: string
+  exportFormats: Array<'json' | 'text'>
+  source: string
+  author: string
+  tool: string
+  environment: string
+  inputs: unknown
+  inputsJson: string
+  classification: string
+}
+
+export interface PluginArtifactVerification {
+  projectId: string
+  artifactId: string
+  revision: string
+  storedDigest: string
+  computedDigest: string | null
+  valid: boolean
+  signoffs: Array<{
+    artifactId: string
+    revision: string
+    digest: string
+    signer: string
+    signedAt: string
+    statement: string
+    valid: boolean
+  }>
+}
+
+export interface PluginArtifactExport {
+  projectId: string
+  artifactId: string
+  revision: string
+  digest: string
+  format: 'json' | 'text'
+  mediaType: 'application/json' | 'text/plain'
+  content: string
+}
+
+export type PluginArtifactInput =
+  | { projectId: string; projectPath: string; action: 'list'; artifactId?: string }
+  | { projectId: string; projectPath: string; action: 'get' | 'verify'; artifactId: string; revision: string }
+  | { projectId: string; projectPath: string; action: 'export'; artifactId: string; revision: string; format: 'json' | 'text' }
+
+export type PluginArtifactResult = PluginArtifactListItem[] | PluginArtifactDetail | PluginArtifactVerification | PluginArtifactExport
+
+export type PluginWorkflowRunState = 'active' | 'paused' | 'cancelled' | 'failed' | 'completed'
+export type PluginWorkflowNodeState = 'waiting' | 'executing' | 'pending_approval' | 'pending_reconcile' | 'succeeded' | 'failed' | 'cancelled' | 'missing_dependency'
+
+export interface PluginWorkflowNodeStatus {
+  nodeId: string
+  state: PluginWorkflowNodeState
+  pluginVersion: string
+  agent: string
+  model: string
+  attempt: number
+}
+
+export interface PluginWorkflowRunStatus {
+  runId: string
+  name: string
+  state: PluginWorkflowRunState
+  createdAt?: string
+  nodes: PluginWorkflowNodeStatus[]
+}
+
+export interface PluginWorkflowInput {
+  projectId: string
+  projectPath: string
+  action: 'status' | 'getView'
+  runId: string
+}
+
 export interface PluginRunMetrics {
   schemaVersion: 1
   status: 'exited' | 'timed_out' | 'revoked' | 'failed'
@@ -1608,6 +1700,8 @@ export interface PrimeWorkApi {
     bindExecution?(input: { projectId: string, projectPath: string, targetId: string, action: 'bind' | 'unbind' }): Promise<{ targetId: string, bound: boolean }>
     execute?(input: { projectId: string, projectPath: string, targetId: string, requestId?: string }): Promise<PluginExecutionResult>
     cancelExecution?(input: { projectId: string, projectPath: string, targetId: string, requestId: string }): Promise<boolean>
+    artifacts?(input: PluginArtifactInput): Promise<PluginArtifactResult>
+    workflows?(input: PluginWorkflowInput): Promise<PluginWorkflowRunStatus>
     resources?(input: {
       projectId: string; projectPath: string; action: 'list' | 'bind' | 'unbind'; id?: string
     }): Promise<ProjectResource[]>
