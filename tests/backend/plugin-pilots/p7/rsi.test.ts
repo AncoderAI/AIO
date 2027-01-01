@@ -329,7 +329,7 @@ it('caps one candidate per manual turn, reuses repeated calls and never auto-con
     try {
       const store = openPackages(db, new Set([rsiDigest]))
       store.apply('synthetic-rsi-alpha', { bind: [manifest] })
-      const pilot = createRsiPilot(store)
+      const pilot = createRsiPilot(store, { db })
       const first = pilot.hypothesize('synthetic-rsi-alpha', makeInput())
       expect(first.reused).toBe(false)
       expect(first.dispatchCount).toBe(1)
@@ -366,6 +366,41 @@ it('caps one candidate per manual turn, reuses repeated calls and never auto-con
       expect(resumed.applied).toBe(false)
       expect(resumed.promoted).toBe(false)
       expect(pilot.inspect('synthetic-rsi-alpha', [first])).toEqual([first])
+
+      store.apply('a', { bind: [manifest] })
+      store.apply('a:b', { bind: [manifest] })
+      const collisionA = makeInput()
+      collisionA.manualTurnId = 'b:c'
+      const collisionB = makeInput()
+      collisionB.manualTurnId = 'c'
+      collisionB.candidate.diffText += '\n+ distinct candidate for project a:b turn c\n'
+      const resultA = pilot.hypothesize('a', collisionA)
+      const resultB = pilot.hypothesize('a:b', collisionB)
+      expect(resultA.reused).toBe(false)
+      expect(resultB.reused).toBe(false)
+      expect(resultA.dispatchCount).toBe(1)
+      expect(resultB.dispatchCount).toBe(1)
+      expect(resultB.candidateDigest).toBe(candidateDigest(collisionB.candidate.diffText))
+      expect(resultB.candidateDigest).not.toBe(resultA.candidateDigest)
+      const draftsA = pilot.resume('a').records
+      const draftsB = pilot.resume('a:b').records
+      expect(draftsA).toHaveLength(1)
+      expect(draftsA[0].manualTurnId).toBe('b:c')
+      expect(draftsA[0].candidateDigest).toBe(resultA.candidateDigest)
+      expect(draftsB).toHaveLength(1)
+      expect(draftsB[0].manualTurnId).toBe('c')
+      expect(draftsB[0].candidateDigest).toBe(resultB.candidateDigest)
+      expect(() => pilot.resume('a:b', draftsA)).toThrow(/another project/i)
+      expect(() => pilot.inspect('a:b', draftsA)).toThrow(/another project/i)
+      expect(() => pilot.resume('a', draftsB)).toThrow(/another project/i)
+      const repeatedA = pilot.hypothesize('a', collisionA)
+      const repeatedB = pilot.hypothesize('a:b', collisionB)
+      expect(repeatedA.reused).toBe(true)
+      expect(repeatedA.dispatchCount).toBe(0)
+      expect(repeatedA.candidateDigest).toBe(resultA.candidateDigest)
+      expect(repeatedB.reused).toBe(true)
+      expect(repeatedB.dispatchCount).toBe(0)
+      expect(repeatedB.candidateDigest).toBe(resultB.candidateDigest)
     } finally {
       db.close()
     }
@@ -376,13 +411,29 @@ it('reopens existing drafts without dispatching or promoting and still gates by 
   withTempDatabase((path) => {
     const alpha = 'synthetic-rsi-reopen-alpha'
     const beta = 'synthetic-rsi-reopen-beta'
-    const first = evaluateRsi(makeInput())
-    const persisted = JSON.parse(JSON.stringify(first)) as RsiResult
+    const expectedDraft = evaluateRsi(makeInput())
 
     const initial = new DatabaseSync(path)
     try {
       const store = openPackages(initial, new Set([rsiDigest]))
       store.apply(alpha, { bind: [manifest] })
+      const pilot = createRsiPilot(store, { db: initial })
+      const first = pilot.hypothesize(alpha, makeInput())
+      expect(first.reused).toBe(false)
+      expect(first.dispatchCount).toBe(1)
+      expect(first.candidateDigest).toBe(expectedDraft.candidateDigest)
+
+      const changed = makeInput()
+      changed.candidate.diffText += '\n+ before close must not redispatch\n'
+      const repeatedBeforeClose = pilot.hypothesize(alpha, changed)
+      expect(repeatedBeforeClose.reused).toBe(true)
+      expect(repeatedBeforeClose.dispatchCount).toBe(0)
+      const ledgerBeforeClose = initial.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(dispatch_count), 0) AS dispatched FROM rsi_dispatch_ledger WHERE project = ?').get(alpha) as {
+        count: number
+        dispatched: number
+      }
+      expect(Number(ledgerBeforeClose.count)).toBe(1)
+      expect(Number(ledgerBeforeClose.dispatched)).toBe(1)
     } finally {
       initial.close()
     }
@@ -390,17 +441,37 @@ it('reopens existing drafts without dispatching or promoting and still gates by 
     const reopened = new DatabaseSync(path)
     try {
       const store = openPackages(reopened, new Set([rsiDigest]))
-      const pilot = createRsiPilot(store)
-      const resumed = pilot.resume(alpha, [persisted])
-      expect(resumed.records).toEqual([persisted])
+      const pilot = createRsiPilot(store, { db: reopened })
+      const resumed = pilot.resume(alpha)
+      expect(resumed.records).toEqual([expectedDraft])
       expect(resumed.dispatchCount).toBe(0)
       expect(resumed.reused).toBe(true)
       expect(resumed.autoContinued).toBe(false)
       expect(resumed.applied).toBe(false)
       expect(resumed.promoted).toBe(false)
-      expect(pilot.inspect(alpha, [persisted])).toEqual([persisted])
-      expect(pilot.candidateCard(alpha, persisted).decision).toBe('pending_review')
-      expect(() => pilot.resume(beta, [persisted])).toThrow(/not bound/i)
+
+      const changed = makeInput()
+      changed.candidate.diffText += '\n+ after reopen must not redispatch\n'
+      changed.humanDecision.requestedDecision = 'approve'
+      const repeated = pilot.hypothesize(alpha, changed)
+      expect(repeated.reused).toBe(true)
+      expect(repeated.dispatchCount).toBe(0)
+      expect(repeated.autoContinued).toBe(false)
+      expect(repeated.applied).toBe(false)
+      expect(repeated.promoted).toBe(false)
+      expect(repeated.candidateDigest).toBe(expectedDraft.candidateDigest)
+      expect(repeated.decision).toBe('pending_review')
+
+      const ledgerAfterReopen = reopened.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(dispatch_count), 0) AS dispatched FROM rsi_dispatch_ledger WHERE project = ?').get(alpha) as {
+        count: number
+        dispatched: number
+      }
+      expect(Number(ledgerAfterReopen.count)).toBe(1)
+      expect(Number(ledgerAfterReopen.dispatched)).toBe(1)
+
+      expect(pilot.inspect(alpha, [expectedDraft])).toEqual([expectedDraft])
+      expect(pilot.candidateCard(alpha, expectedDraft).decision).toBe('pending_review')
+      expect(() => pilot.resume(beta, [expectedDraft])).toThrow(/not bound/i)
     } finally {
       reopened.close()
     }
@@ -415,11 +486,12 @@ it('gates hypothesize, inspect, candidateCard and resume through real A/B projec
     const db = new DatabaseSync(path)
     try {
       const store = openPackages(db, new Set([rsiDigest]))
-      const pilot = createRsiPilot(store)
+      const pilot = createRsiPilot(store, { db })
       expect(pilot.digest).toBe(rsiDigest)
 
       store.apply(alpha, { bind: [manifest] })
-      expect(pilot.hypothesize(alpha, makeInput()).decision).toBe('pending_review')
+      const alphaTurn = pilot.hypothesize(alpha, makeInput())
+      expect(alphaTurn.decision).toBe('pending_review')
       expect(pilot.inspect(alpha, [persisted])).toEqual([persisted])
       expect(pilot.candidateCard(alpha, persisted).candidateDigest).toBe(CANDIDATE_DIGEST)
       expect(pilot.resume(alpha, [persisted]).dispatchCount).toBe(0)
@@ -430,7 +502,26 @@ it('gates hypothesize, inspect, candidateCard and resume through real A/B projec
       expect(() => pilot.resume(beta, [persisted])).toThrow(/not bound/i)
 
       store.apply(beta, { bind: [manifest] })
-      expect(pilot.hypothesize(beta, makeInput()).decision).toBe('pending_review')
+      const betaInput = makeInput()
+      betaInput.manualTurnId = 'synthetic-rsi-turn-beta-1'
+      const betaTurn = pilot.hypothesize(beta, betaInput)
+      expect(betaTurn.decision).toBe('pending_review')
+      expect(betaTurn.reused).toBe(false)
+      expect(betaTurn.dispatchCount).toBe(1)
+      const alphaDrafts = pilot.resume(alpha).records
+      const betaDrafts = pilot.resume(beta).records
+      expect(alphaDrafts).toHaveLength(1)
+      expect(betaDrafts).toHaveLength(1)
+      expect(betaDrafts[0].manualTurnId).toBe('synthetic-rsi-turn-beta-1')
+      expect(() => pilot.inspect(beta, [persisted])).toThrow(/another project/i)
+      expect(() => pilot.candidateCard(beta, persisted)).toThrow(/another project/i)
+      expect(() => pilot.resume(beta, [persisted])).toThrow(/another project/i)
+      expect(() => pilot.inspect(beta, alphaDrafts)).toThrow(/another project/i)
+      expect(() => pilot.candidateCard(beta, alphaDrafts[0])).toThrow(/another project/i)
+      expect(() => pilot.resume(beta, alphaDrafts)).toThrow(/another project/i)
+      expect(() => pilot.inspect(alpha, betaDrafts)).toThrow(/another project/i)
+      expect(() => pilot.candidateCard(alpha, betaDrafts[0])).toThrow(/another project/i)
+      expect(() => pilot.resume(alpha, betaDrafts)).toThrow(/another project/i)
       store.apply(alpha, { unbind: [rsiDigest] })
       expect(() => pilot.hypothesize(alpha, makeInput())).toThrow(/not bound/i)
       expect(() => pilot.inspect(alpha, [persisted])).toThrow(/not bound/i)

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import type { DatabaseSync } from 'node:sqlite'
 import type { openPackages } from '../../../../research/tauri-spike/platform/plugins/packages'
 import { packageDigest } from '../../../../research/tauri-spike/platform/plugins/packages'
 
@@ -407,7 +408,7 @@ export function evaluateRsi(input: RsiInput): RsiResult {
     return freeze('recursive_dependency')
   }
 
-  if (!evaluation || !evaluation.aggregate || !evaluation.contamination) {
+  if (!evaluation?.aggregate || !evaluation?.contamination) {
     return freeze('review_summary_missing', {
       ...base,
       aggregate: null,
@@ -439,7 +440,7 @@ export function evaluateRsi(input: RsiInput): RsiResult {
     return freeze('isolation_unproven')
   }
 
-  if (!aggregate || !aggregate.improved) return freeze('no_improvement')
+  if (!aggregate?.improved) return freeze('no_improvement')
 
   const decision = input.humanDecision
   const author = decision.author
@@ -475,8 +476,127 @@ export function evaluateRsi(input: RsiInput): RsiResult {
 
 export type RsiStore = Pick<ReturnType<typeof openPackages>, 'project'>
 
-export function createRsiPilot(store: RsiStore) {
-  const drafts = new Map<string, RsiResult>()
+export interface RsiPilotOptions {
+  db?: DatabaseSync
+}
+
+const rsiSchema = `
+  CREATE TABLE IF NOT EXISTS rsi_drafts(
+    project TEXT NOT NULL,
+    manual_turn_id TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    record_key TEXT NOT NULL,
+    PRIMARY KEY(project, manual_turn_id)
+  );
+  CREATE TABLE IF NOT EXISTS rsi_dispatch_ledger(
+    project TEXT NOT NULL,
+    manual_turn_id TEXT NOT NULL,
+    dispatch_count INTEGER NOT NULL,
+    PRIMARY KEY(project, manual_turn_id)
+  );
+  CREATE TABLE IF NOT EXISTS rsi_record_claims(
+    record_key TEXT NOT NULL,
+    project TEXT NOT NULL,
+    PRIMARY KEY(record_key, project)
+  );
+`
+
+function rsiRecordKey(record: RsiResult): string {
+  return sha256(canonicalContent(record))
+}
+
+export function createRsiPilot(store: RsiStore, options: RsiPilotOptions = {}) {
+  const db = options.db
+  if (db) db.exec(rsiSchema)
+  const memoryDrafts = new Map<string, Map<string, RsiResult>>()
+  const memoryClaims = new Map<string, Set<string>>()
+
+  function withTransaction<T>(run: () => T): T {
+    if (!db) return run()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = run()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  function ownersOf(key: string): string[] {
+    if (!db) return [...(memoryClaims.get(key) ?? [])]
+    return db
+      .prepare('SELECT project FROM rsi_record_claims WHERE record_key = ?')
+      .all(key)
+      .map((row) => String((row as { project: unknown }).project))
+  }
+
+  function addClaim(key: string, project: string) {
+    if (db) {
+      db.prepare('INSERT OR IGNORE INTO rsi_record_claims(record_key, project) VALUES(?, ?)').run(key, project)
+      return
+    }
+    const owners = memoryClaims.get(key) ?? new Set<string>()
+    owners.add(project)
+    memoryClaims.set(key, owners)
+  }
+
+  function claimRecords(project: string, records: readonly RsiResult[]) {
+    const keys = records.map((record) => rsiRecordKey(record))
+    withTransaction(() => {
+      for (const key of keys) {
+        const owners = ownersOf(key)
+        if (owners.length > 0 && !owners.includes(project)) {
+          throw Error('RSI record belongs to another project')
+        }
+      }
+      for (const key of keys) addClaim(key, project)
+    })
+  }
+
+  function getDraft(project: string, turnId: string): RsiResult | undefined {
+    if (!db) {
+      const stored = memoryDrafts.get(project)?.get(turnId)
+      return stored ? structuredClone(stored) : undefined
+    }
+    const row = db.prepare('SELECT result_json FROM rsi_drafts WHERE project = ? AND manual_turn_id = ?').get(project, turnId) as { result_json?: unknown } | undefined
+    if (!row || typeof row.result_json !== 'string') return undefined
+    return JSON.parse(row.result_json) as RsiResult
+  }
+
+  function loadDrafts(project: string): RsiResult[] {
+    if (!db) {
+      const stored = memoryDrafts.get(project)
+      if (!stored) return []
+      return [...stored.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, value]) => structuredClone(value))
+    }
+    return db
+      .prepare('SELECT result_json FROM rsi_drafts WHERE project = ? ORDER BY manual_turn_id')
+      .all(project)
+      .map((row) => JSON.parse(String((row as { result_json: unknown }).result_json)) as RsiResult)
+  }
+
+  function saveTurn(project: string, turnId: string, result: RsiResult, dispatchCount: number) {
+    const key = rsiRecordKey(result)
+    withTransaction(() => {
+      if (!db) {
+        let projectDrafts = memoryDrafts.get(project)
+        if (!projectDrafts) {
+          projectDrafts = new Map<string, RsiResult>()
+          memoryDrafts.set(project, projectDrafts)
+        }
+        if (projectDrafts.has(turnId)) return
+        projectDrafts.set(turnId, structuredClone(result))
+        addClaim(key, project)
+        return
+      }
+      const inserted = db.prepare('INSERT OR IGNORE INTO rsi_drafts(project, manual_turn_id, result_json, record_key) VALUES(?, ?, ?, ?)').run(project, turnId, JSON.stringify(result), key)
+      if (Number(inserted.changes) === 0) return
+      db.prepare('INSERT OR IGNORE INTO rsi_dispatch_ledger(project, manual_turn_id, dispatch_count) VALUES(?, ?, ?)').run(project, turnId, dispatchCount)
+      db.prepare('INSERT OR IGNORE INTO rsi_record_claims(record_key, project) VALUES(?, ?)').run(key, project)
+    })
+  }
 
   function gate(project: string) {
     const binding = store.project(project).packages.find((item) => {
@@ -497,8 +617,8 @@ export function createRsiPilot(store: RsiStore) {
 
   function hypothesize(project: string, input: RsiInput): RsiTurnResult {
     gate(project)
-    const cacheKey = `${project}:${isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : ''}`
-    const existing = isNonEmptyText(input?.manualTurnId) ? drafts.get(cacheKey) : undefined
+    const turnId = isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : ''
+    const existing = turnId ? getDraft(project, turnId) : undefined
     if (existing) {
       return {
         ...structuredClone(existing),
@@ -510,11 +630,12 @@ export function createRsiPilot(store: RsiStore) {
       }
     }
     const result = evaluateRsi(input)
-    if (isNonEmptyText(input?.manualTurnId)) drafts.set(cacheKey, structuredClone(result))
+    const dispatchCount = result.stopReason === 'invalid_input' ? 0 : 1
+    if (turnId) saveTurn(project, turnId, result, dispatchCount)
     return {
       ...result,
       reused: false,
-      dispatchCount: result.stopReason === 'invalid_input' ? 0 : 1,
+      dispatchCount,
       autoContinued: false,
       promoted: false,
       applied: false,
@@ -523,11 +644,13 @@ export function createRsiPilot(store: RsiStore) {
 
   function inspect(project: string, records: readonly RsiResult[]): RsiResult[] {
     gate(project)
+    claimRecords(project, records)
     return records.map((record) => structuredClone(record))
   }
 
   function candidateCard(project: string, result: RsiResult) {
     gate(project)
+    claimRecords(project, [result])
     return {
       schema: 'aio.p7.rsi.candidate-card.v1' as const,
       manualTurnId: result.manualTurnId,
@@ -547,10 +670,17 @@ export function createRsiPilot(store: RsiStore) {
     }
   }
 
-  function resume(project: string, records: readonly RsiResult[]) {
+  function resume(project: string, records?: readonly RsiResult[]) {
     gate(project)
+    let loaded: RsiResult[]
+    if (records === undefined) {
+      loaded = loadDrafts(project)
+    } else {
+      claimRecords(project, records)
+      loaded = records.map((record) => structuredClone(record))
+    }
     return {
-      records: records.map((record) => structuredClone(record)),
+      records: loaded,
       reused: true as const,
       dispatchCount: 0 as const,
       autoContinued: false as const,
