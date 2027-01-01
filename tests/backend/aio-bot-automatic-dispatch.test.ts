@@ -33,7 +33,7 @@ const agents: BotDispatchAgent[] = [
   { id: 'pi', label: 'PI', ready: true, defaultModel: 'magpie/reliable' },
 ]
 
-async function fixture() {
+async function fixture(catalogAgents = agents) {
   const stored = new Map<string, NamedBotTaskSummary[]>()
   const listModels = vi.fn(async (_agent: string, _cwd: string, _projectId?: string) => [{ id: 'analysis', label: 'Analysis' }])
   const start = vi.fn(async (owner: string, cwd: string, projectId: string | undefined, input: StartNamedBotTaskInput): Promise<NamedBotTaskSummary> => {
@@ -44,7 +44,7 @@ async function fixture() {
   })
   const control = new BotControlService(undefined, {
     directory: '', createWorkspace: vi.fn(),
-    catalog: { listAgents: async () => agents, listModels },
+    catalog: { listAgents: async () => catalogAgents, listModels },
     namedTasks: { start, list: async (id) => stored.get(id) ?? [], get: vi.fn(), wait: vi.fn(), continue: vi.fn(), close: vi.fn() },
   })
   controls.push(control)
@@ -132,6 +132,17 @@ describe('automatic Bot dispatch', () => {
     }))
   })
 
+  it.each([
+    ['The Grok Build worker is unavailable.', 'Agent grok-build is unavailable: The Grok Build worker is unavailable.'],
+    [undefined, 'Agent grok-build is unavailable'],
+  ])('rejects task-start with the available Grok readiness detail (%s)', async (reason, error) => {
+    const { request, start } = await fixture([{ id: 'grok-build', label: 'Grok Build', ready: false, reason }])
+    const response = await request('/v1/tasks', { task: 'check', agent: 'grok-build', prompt: 'inspect' })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ error })
+    expect(start).not.toHaveBeenCalled()
+  })
+
   it('validates the whole batch before starting any row and shares validation with task-start', async () => {
     const { request, start, summarize } = await fixture()
     const valid = { task: 'valid', agent: 'pi', prompt: 'check' }
@@ -140,7 +151,11 @@ describe('automatic Bot dispatch', () => {
       { task: 'invalid', agent: 'codex', model: 'missing-model', prompt: 'invalid model' },
       valid,
     ]) {
-      expect((await request('/v1/task-plans', { tasks: [valid, invalid] })).status).toBe(400)
+      const response = await request('/v1/task-plans', { tasks: [valid, invalid] })
+      expect(response.status).toBe(400)
+      if (invalid.agent === 'claude') {
+        expect(await response.json()).toMatchObject({ error: 'Agent claude is unavailable: Plugin is disabled' })
+      }
     }
     expect((await request('/v1/tasks', { ...valid, model: 'missing-model' })).status).toBe(400)
     expect(start).not.toHaveBeenCalled()

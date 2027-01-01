@@ -234,7 +234,18 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         throw new Error('Wrong named Agent role')
       }
     }
-    if (prompt.includes('TRACK NATIVE RECEIPT')) {
+    if (prompt.includes('OBSERVE GROK PROGRESS')) {
+      let live = JSON.parse(await runCli(['task-start', 'stream', 'grok-build', 'inspect', '--timeout-ms', '500', '--json']))
+      const deadline = Date.now() + 10000
+      while (live.status === 'running' && !live.progress?.text && Date.now() < deadline) {
+        live = JSON.parse(await runCli(['task-wait', 'stream', '--timeout-ms', '500', '--json']))
+      }
+      const listed = JSON.parse(await runCli(['task-list', '--json'])).tasks[0]
+      require('node:fs').writeFileSync('release-grok', '')
+      const done = JSON.parse(await runCli(['task-wait', 'stream', '--json']))
+      const grok = JSON.parse(await runCli(['agent-list', '--json'])).agents.find(agent => agent.id === 'grok-build')
+      text = JSON.stringify({ live, listed, done, grok })
+    } else if (prompt.includes('TRACK NATIVE RECEIPT')) {
       const deadline = Date.now() + 15000
       while (!text && Date.now() < deadline) {
         const [receipt] = JSON.parse(await runCli(['input-list', '--json'])).inputs
@@ -456,6 +467,65 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
+  it('streams Grok task progress through the CLI and preserves worker failures in dispatch and readiness', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-grok-progress-'))
+    const profile = join(root, 'profile')
+    const fixture = join(root, 'grok-fixture.ts')
+    const failure = 'The Grok Build worker is unavailable.'
+    await mkdir(profile)
+    await configureCodex(profile)
+    await writeFile(fixture, `
+      import { existsSync } from 'node:fs'
+      import { join } from 'node:path'
+      import { GrokBuildProvider } from ${JSON.stringify(resolve('research/tauri-spike/cli-plugins/grok-build/client.ts'))}
+      let failed = false
+      GrokBuildProvider.prototype.status = async () => failed
+        ? { status: 'failed', error: ${JSON.stringify(failure)} } : { status: 'logged-in' }
+      GrokBuildProvider.prototype.listModels = async () => [{ id: 'grok-4.7' }]
+      GrokBuildProvider.prototype.run = async turn => {
+        turn.onDelta('streamed ')
+        turn.onDelta('text')
+        turn.onActivity({ type: 'upsert', activity: { id: 't', kind: 'tool', name: 'Read', status: 'running' } })
+        turn.onProgress('waiting')
+        const deadline = Date.now() + 15000
+        while (!existsSync(join(turn.cwd, 'release-grok'))) {
+          if (Date.now() > deadline) throw new Error('Grok fixture was not released')
+          await new Promise(resolve => setTimeout(resolve, 20))
+        }
+        failed = true
+        return { text: 'complete', nativeId: 'grok-session', finalText: 'complete' }
+      }
+    `)
+    const { service } = await buildSidecars(root, [fixture])
+    const child = new WorkbenchProcess(spawn(process.execPath, [service, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(), windowsHide: true,
+    }))
+    try {
+      const [project] = await child.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      const cwd = project.primaryFolder
+      await writeFile(join(cwd, 'app-server'), fakeCodex)
+      const job = await child.request<{ id: string }>('headless:start', {
+        projectId: project.id, cwd, pluginId: 'codex', role: 'bot', botConversationId: 'process-conversation',
+        prompt: 'OBSERVE GROK PROGRESS',
+      })
+      const answer = await waitForJob(child, job.id)
+      expect(answer.status, answer.error).toBe('idle')
+      const { live, listed, done, grok } = JSON.parse(answer.text)
+      const progress = { text: 'streamed text', activity: 'Read (running)', phase: 'waiting' }
+      expect(live).toMatchObject({ status: 'running', timedOut: true, progress })
+      expect(listed).toMatchObject({ status: 'running', progress })
+      expect(live).not.toHaveProperty('lastResult')
+      expect(done).toMatchObject({ status: 'idle', lastResult: 'complete' })
+      expect(done).not.toHaveProperty('progress')
+      expect(grok).toMatchObject({ ready: false, reason: failure })
+      await expect(child.request('headless:start', {
+        projectId: project.id, cwd, pluginId: 'grok-build', prompt: 'inspect',
+      })).rejects.toThrow(failure)
+    } finally {
+      try { await child.close() } finally { await rm(root, { recursive: true, force: true }) }
+    }
+  }, 60_000)
+
   it.each(['reject', 'timeout'])('PB08 reports incomplete persistence when Bot control fails to stop (%s)', async (faultMode) => {
     const root = await mkdtemp(join(tmpdir(), 'pb08-stop-'))
     try {

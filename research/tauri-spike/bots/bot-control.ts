@@ -947,7 +947,10 @@ export class BotControlService {
       const ready = new Map(agents.filter(({ ready }) => ready).map((agent) => [agent.id, agent]))
       for (const { task, agent, replaces } of pending) {
         if (known.has(task)) throw new NamedBotTaskConflict(`Task ${task} already exists in this conversation`)
-        if (!ready.has(agent)) throw new TypeError(`Agent ${agent} is unavailable`)
+        if (!ready.has(agent)) {
+          const reason = agents.find(({ id }) => id === agent)?.reason?.trim()
+          throw new TypeError(`Agent ${agent} is unavailable${reason ? `: ${reason}` : ''}`)
+        }
         if (replaces && !known.has(replaces)) throw new TypeError(`Previous task ${replaces} was not found in this conversation`)
         if (replaces && known.get(replaces)?.status === 'running') {
           throw new NamedBotTaskConflict(`Previous task ${replaces} is still running`)

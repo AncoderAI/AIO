@@ -910,6 +910,17 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
   return next as Partial<AppSettings>
 }
 
+function grokReadinessError(state: GrokBuildStatus): string | undefined {
+  if (state.enabled === false) return 'Provider is disabled'
+  switch (state.status) {
+    case 'logged-in': return undefined
+    case 'failed': return state.error?.trim() || 'Grok Build status check failed'
+    case 'waiting': return 'Grok Build sign-in is in progress'
+    case 'expired': return 'Grok Build sign-in expired. Sign in again in Provider settings before sending'
+    case 'logged-out': return 'Sign in to Grok Build in Provider settings before sending'
+  }
+}
+
 function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disabledFile: string, stop: () => Promise<void>) {
   let login: Promise<unknown> | undefined
   let url: string | undefined
@@ -966,9 +977,12 @@ function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disable
       enabled = next
     }),
     async requireReady() {
-      if (changing || !enabled || (await status()).status !== 'logged-in' || changing || !enabled) {
-        throw new Error('Sign in to Grok Build in Provider settings before sending')
-      }
+      if (changing) throw new Error('Grok Build settings are changing')
+      if (!enabled) throw new Error('Provider is disabled')
+      const state = await status()
+      if (changing) throw new Error('Grok Build settings are changing')
+      const reason = grokReadinessError(login ? { status: 'waiting', enabled } : state)
+      if (reason) throw new Error(reason)
       return process.execPath
     },
   }
@@ -998,9 +1012,9 @@ async function dispatchAgents(context: ServiceContext): Promise<BotDispatchAgent
         : !compatible ? 'Plugin is incompatible' : 'Agent executable is unavailable' } : {}),
     }
   })
-  const grokReady = grok.enabled !== false && grok.status === 'logged-in'
-  agents.push({ id: 'grok-build', label: 'Grok Build', ready: grokReady, defaultModel: 'grok-4.7',
-    ...(!grokReady ? { reason: grok.enabled === false ? 'Provider is disabled' : 'Sign in to Grok Build' } : {}) })
+  const reason = grokReadinessError(grok)
+  agents.push({ id: 'grok-build', label: 'Grok Build', ready: !reason, defaultModel: 'grok-4.7',
+    ...(reason ? { reason } : {}) })
   return agents
 }
 
@@ -2619,6 +2633,8 @@ async function main(): Promise<void> {
   const namedTaskPrompt = (prompt: string, recoveryId?: string, projectOwned = false): string =>
     `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}\n\nYou are the named execution Agent. Execute the assigned work directly. Do not recursively delegate it. Return concise evidence, blockers and any follow-up to the coordinator.${projectOwned ? ' Nested dispatch is unavailable.' : ''}`
   const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
+    const { onDelta, onActivity, onProgress } = turn
+    onProgress(turn.resume ? 'reconnecting' : 'connecting')
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
     const prompt = namedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt)
@@ -2627,7 +2643,7 @@ async function main(): Promise<void> {
       const result = await context.grokBuild.provider.run({
         executable: process.execPath, cwd: workspace, prompt, model: turn.model,
         nativeId: turn.resume, role: 'bot', signal: turn.signal, environment,
-        onNativeSession: turn.onResume, onDelta: () => undefined,
+        onNativeSession: turn.onResume, onDelta, onActivity, onProgress,
       })
       turn.onResume(result.nativeId)
       return { text: result.text, resume: result.nativeId }
@@ -2645,7 +2661,7 @@ async function main(): Promise<void> {
           emit({ event: 'headless:bot-results-changed', payload: null })
         }, { projectId, cwd: workspace }) : undefined,
       executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
-      role: 'bot' as const, signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
+      role: 'bot' as const, signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta, onActivity, onProgress,
     }
     if (turn.nativeCommand) {
       const run = codingCliAdapter(agent).native.run
