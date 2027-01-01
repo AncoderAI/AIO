@@ -783,7 +783,7 @@ fn main() {
                                                 if (result.status !== 'completed' || result.text.trim().replaceAll('\r\n', '\n') !== expectedText) {
                                                     throw new Error(liveProvider + ' headless smoke did not return the expected text: ' + (result.error ?? result.status));
                                                 }
-                                                timings.push(firstTextMs ?? performance.now() - start);
+                                                timings.push(Math.round(firstTextMs ?? performance.now() - start));
                                                 return result.resume;
                                             };
                                             const resume = await liveTurn('Output exactly the following eight lines as plain text, without tools or code fences:\n' + expected, expected);
@@ -1294,7 +1294,9 @@ fn main() {
                         }
                         if (!passed && !detail) detail = 'Workbench did not become ready for ' + expectedFolder;
                         await window.__TAURI__.core.invoke('desktop_ui_ready', { passed, detail, timings });
-                    })()
+                    })().catch((error) => window.__TAURI__.core.invoke('desktop_ui_ready', {
+                        passed: false, detail: 'UI probe failed: ' + String(error), timings: null,
+                    }))
                 "#.replace("LIVE_PROVIDER_NAME", &serde_json::json!(live_provider).to_string())
                   .replace("WORKFLOW_PROBE", if workflow_probe { "true" } else { "false" })
                   .replace("SMOKE_FOLDER_NAME", &serde_json::json!(smoke_folder_name).to_string())
