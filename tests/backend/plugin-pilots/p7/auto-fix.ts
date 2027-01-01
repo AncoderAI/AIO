@@ -112,6 +112,7 @@ export interface AutoFixResult {
   proposal: AutoFixProposal | null
   originalFiles: OriginalFile[]
   writebackAllowed: false
+  project?: string
 }
 
 export interface AutoFixAttemptLedgerEntry {
@@ -203,14 +204,60 @@ interface PatchSection {
   oldHeader: boolean
   newHeader: boolean
   hasHunk: boolean
+  invalid: boolean
+  gitFrom: string | null
+  gitTo: string | null
+  oldPath: string | null
+  newPath: string | null
+  renameFrom: string | null
+  renameTo: string | null
+  copyFrom: string | null
+  copyTo: string | null
 }
 
 function newPatchSection(): PatchSection {
-  return { oldHeader: false, newHeader: false, hasHunk: false }
+  return {
+    oldHeader: false,
+    newHeader: false,
+    hasHunk: false,
+    invalid: false,
+    gitFrom: null,
+    gitTo: null,
+    oldPath: null,
+    newPath: null,
+    renameFrom: null,
+    renameTo: null,
+    copyFrom: null,
+    copyTo: null,
+  }
 }
 
 function completePatchSection(section: PatchSection): boolean {
   return section.oldHeader && section.newHeader && section.hasHunk
+}
+
+function verifyPatchSection(section: PatchSection): boolean {
+  if (!completePatchSection(section) || section.invalid) return false
+  const hasRename = section.renameFrom !== null || section.renameTo !== null
+  const hasCopy = section.copyFrom !== null || section.copyTo !== null
+  if (hasRename && hasCopy) return false
+  if (hasRename) {
+    if (section.renameFrom === null || section.renameTo === null) return false
+    if (section.gitFrom !== null && section.renameFrom !== section.gitFrom) return false
+    if (section.gitTo !== null && section.renameTo !== section.gitTo) return false
+    if (section.oldPath !== null && section.renameFrom !== section.oldPath) return false
+    if (section.newPath !== null && section.renameTo !== section.newPath) return false
+  }
+  if (hasCopy) {
+    if (section.copyFrom === null || section.copyTo === null) return false
+    if (section.gitFrom !== null && section.copyFrom !== section.gitFrom) return false
+    if (section.gitTo !== null && section.copyTo !== section.gitTo) return false
+    if (section.oldPath !== null && section.copyFrom !== section.oldPath) return false
+    if (section.newPath !== null && section.copyTo !== section.newPath) return false
+  }
+  if (section.gitFrom !== null && section.oldPath !== null && section.gitFrom !== section.oldPath) return false
+  if (section.gitTo !== null && section.newPath !== null && section.gitTo !== section.newPath) return false
+  return true
 }
 
 function parseGitHeader(line: string): string[] | null {
@@ -234,26 +281,34 @@ function parseHeaderPath(line: string, prefix: 'a/' | 'b/'): { devNull: boolean;
   return { devNull: false, path }
 }
 
-function parseMetadataLine(line: string): { paths: string[] } | null | undefined {
-  if (/^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$/.test(line)) return { paths: [] }
-  if (/^(?:old|new) mode [0-7]{6}$/.test(line)) return { paths: [] }
-  if (/^(?:new|deleted) file mode [0-7]{6}$/.test(line)) return { paths: [] }
-  if (/^(?:similarity|dissimilarity) index (?:100|[0-9]{1,2})%$/.test(line)) return { paths: [] }
-  const rename = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line)
-  if (rename) {
-    const path = rename[1].trim()
+type PatchMetadata = { kind: 'none' } | { kind: 'renameFrom' | 'renameTo' | 'copyFrom' | 'copyTo'; path: string }
+
+function parseMetadataLine(line: string): PatchMetadata | null | undefined {
+  if (/^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$/.test(line)) return { kind: 'none' }
+  if (/^(?:old|new) mode [0-7]{6}$/.test(line)) return { kind: 'none' }
+  if (/^(?:new|deleted) file mode [0-7]{6}$/.test(line)) return { kind: 'none' }
+  if (/^(?:similarity|dissimilarity) index (?:100|[0-9]{1,2})%$/.test(line)) return { kind: 'none' }
+  const metadata = /^(rename|copy) (from|to) (.+)$/.exec(line)
+  if (metadata) {
+    const path = metadata[3].trim()
     if (!path || path.startsWith('"') || path.endsWith('"')) return null
-    return { paths: [path] }
+    const kind = `${metadata[1]}${metadata[2] === 'from' ? 'From' : 'To'}` as 'renameFrom' | 'renameTo' | 'copyFrom' | 'copyTo'
+    return { kind, path }
   }
   return undefined
 }
 
+interface ParsedPatch {
+  paths: string[]
+  valid: boolean
+}
+
 /**
  * Strict unified diff parser for candidate patches. Requires paired ---/+++ headers,
- * an exact valid @@ hunk and at least one hunk per file section. Extracts every path
- * mentioned by git headers, metadata and file headers so none can bypass scope checks.
+ * an exact non-empty @@ hunk per file, paired rename/copy metadata consistent with the
+ * diff and file headers, and extracts every mentioned path for scope checks.
  */
-function parseUnifiedPatchPaths(diffText: string): string[] | null {
+function parseUnifiedPatch(diffText: string): ParsedPatch | null {
   const text = diffText.replace(/\r\n?/g, '\n')
   if (text.includes('\0')) return null
   const lines = text.split('\n')
@@ -261,25 +316,35 @@ function parseUnifiedPatchPaths(diffText: string): string[] | null {
   if (lines.length === 0) return null
 
   const paths: string[] = []
+  let valid = true
   let section: PatchSection | null = null
   let index = 0
+
+  function closeSection() {
+    if (!section) return false
+    if (!completePatchSection(section)) return false
+    if (!verifyPatchSection(section)) valid = false
+    return true
+  }
 
   while (index < lines.length) {
     const line = lines[index]
 
     if (line.startsWith('diff --git ')) {
-      if (section && !completePatchSection(section)) return null
+      if (section && !closeSection()) return null
       const headerPaths = parseGitHeader(line)
       if (!headerPaths) return null
       paths.push(...headerPaths)
       section = newPatchSection()
+      section.gitFrom = headerPaths[0]
+      section.gitTo = headerPaths[1]
       index += 1
       continue
     }
 
     if (line.startsWith('--- ')) {
       if (section && (section.oldHeader || section.hasHunk)) {
-        if (!completePatchSection(section)) return null
+        if (!closeSection()) return null
         section = newPatchSection()
       }
       if (!section) section = newPatchSection()
@@ -289,8 +354,14 @@ function parseUnifiedPatchPaths(diffText: string): string[] | null {
       if (!oldHeader || !plusLine?.startsWith('+++ ')) return null
       const newHeader = parseHeaderPath(plusLine, 'b/')
       if (!newHeader) return null
-      if (!oldHeader.devNull && oldHeader.path !== null) paths.push(oldHeader.path)
-      if (!newHeader.devNull && newHeader.path !== null) paths.push(newHeader.path)
+      if (!oldHeader.devNull && oldHeader.path !== null) {
+        paths.push(oldHeader.path)
+        section.oldPath = oldHeader.path
+      }
+      if (!newHeader.devNull && newHeader.path !== null) {
+        paths.push(newHeader.path)
+        section.newPath = newHeader.path
+      }
       section.oldHeader = true
       section.newHeader = true
       index += 2
@@ -301,9 +372,12 @@ function parseUnifiedPatchPaths(diffText: string): string[] | null {
 
     if (!section.oldHeader) {
       const metadata = parseMetadataLine(line)
-      if (metadata === undefined) return null
-      if (metadata === null) return null
-      paths.push(...metadata.paths)
+      if (metadata === undefined || metadata === null) return null
+      if (metadata.kind !== 'none') {
+        paths.push(metadata.path)
+        if (section[metadata.kind] !== null) section.invalid = true
+        section[metadata.kind] = metadata.path
+      }
       index += 1
       continue
     }
@@ -314,6 +388,7 @@ function parseUnifiedPatchPaths(diffText: string): string[] | null {
     if (!hunk) return null
     let oldRemaining = hunk[2] === undefined ? 1 : Number(hunk[2])
     let newRemaining = hunk[4] === undefined ? 1 : Number(hunk[4])
+    if (oldRemaining === 0 && newRemaining === 0) return null
     index += 1
     while (oldRemaining > 0 || newRemaining > 0) {
       const body = lines[index]
@@ -342,8 +417,8 @@ function parseUnifiedPatchPaths(diffText: string): string[] | null {
     section.hasHunk = true
   }
 
-  if (!section || !completePatchSection(section)) return null
-  return paths
+  if (!section || !closeSection()) return null
+  return { paths, valid }
 }
 
 function cloneOriginalFiles(originalFiles: unknown): OriginalFile[] {
@@ -430,17 +505,18 @@ export function evaluateAutoFix(input: AutoFixInput): AutoFixResult {
     }
     if (seenVersions.has(candidate.version)) return stop(input, 'invalid_candidate')
     seenVersions.add(candidate.version)
-    const parsedPatchPaths = parseUnifiedPatchPaths(candidate.diffText)
-    if (!parsedPatchPaths) return stop(input, 'invalid_candidate')
+    const parsedPatch = parseUnifiedPatch(candidate.diffText)
+    if (!parsedPatch) return stop(input, 'invalid_candidate')
     if (!Array.isArray(candidate.touchedPaths)) return stop(input, 'outside_allowed_paths')
     const declared = candidate.touchedPaths.map((item) => safeRelativePath(item))
     if (declared.some((item) => item === null)) return stop(input, 'outside_allowed_paths')
-    const paths = [...new Set([...declared, ...parsedPatchPaths])]
+    const paths = [...new Set([...declared, ...parsedPatch.paths])]
     if (paths.length === 0) return stop(input, 'invalid_candidate')
     for (const path of paths) {
       const normalized = safeRelativePath(path)
       if (!normalized || !isAllowedPath(normalized, scopes)) return stop(input, 'outside_allowed_paths')
     }
+    if (!parsedPatch.valid) return stop(input, 'invalid_candidate')
   }
 
   const selected = input.candidates[input.candidates.length - 1]
@@ -528,6 +604,7 @@ const ledgerSchema = `
     attempt INTEGER NOT NULL,
     verification_status TEXT NOT NULL,
     proposal_json TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
     UNIQUE(project, finding_id, candidate_version, patch_digest)
   );
   CREATE TABLE IF NOT EXISTS auto_fix_attempts(
@@ -537,6 +614,7 @@ const ledgerSchema = `
     max_attempts INTEGER NOT NULL,
     last_attempt INTEGER NOT NULL,
     candidate_version TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
     PRIMARY KEY(project, finding_id)
   );
   CREATE TABLE IF NOT EXISTS auto_fix_verifications(
@@ -551,7 +629,8 @@ const ledgerSchema = `
     improved INTEGER,
     error_signature TEXT,
     log_digest TEXT,
-    logs_json TEXT NOT NULL
+    logs_json TEXT NOT NULL,
+    content_digest TEXT NOT NULL
   );
 `
 
@@ -559,8 +638,16 @@ function nullableString(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
 
-export function createAutoFixPilot(store: AutoFixStore, db?: DatabaseSync) {
-  if (db) db.exec(ledgerSchema)
+function ledgerDigest(kind: string, fields: readonly (string | number | null)[]): string {
+  return sha256(JSON.stringify([kind, ...fields]))
+}
+
+function assertLedgerDigest(kind: string, fields: readonly (string | number | null)[], stored: unknown): void {
+  if (nullableString(stored) !== ledgerDigest(kind, fields)) throw Error('Tampered auto-fix ledger')
+}
+
+export function createAutoFixPilot(store: AutoFixStore, db: DatabaseSync) {
+  db.exec(ledgerSchema)
 
   function gate(project: string) {
     const binding = store.project(project).packages.find((item) => {
@@ -580,39 +667,48 @@ export function createAutoFixPilot(store: AutoFixStore, db?: DatabaseSync) {
   }
 
   function persist(project: string, input: AutoFixInput, result: AutoFixResult) {
-    if (!db || !result.proposal) return
+    if (!result.proposal) return
     const proposal = result.proposal
     const maxAttempts = Math.min(MAX_ATTEMPTS, typeof input.attempts.max === 'number' && Number.isFinite(input.attempts.max) ? Math.max(0, Math.floor(input.attempts.max)) : MAX_ATTEMPTS)
+    const proposalJson = JSON.stringify(proposal)
+    const proposalDigest = ledgerDigest('proposals', [project, proposal.findingId, proposal.candidateVersion, proposal.patchDigest, proposal.attempt, proposal.verification.status, proposalJson])
     db.exec('BEGIN IMMEDIATE')
     try {
       db.prepare(`
-        INSERT OR IGNORE INTO auto_fix_proposals(
-          project, finding_id, candidate_version, patch_digest, attempt, verification_status, proposal_json
-        ) VALUES(?, ?, ?, ?, ?, ?, ?)
-      `).run(project, proposal.findingId, proposal.candidateVersion, proposal.patchDigest, proposal.attempt, proposal.verification.status, JSON.stringify(proposal))
+        INSERT INTO auto_fix_proposals(
+          project, finding_id, candidate_version, patch_digest, attempt, verification_status, proposal_json, content_digest
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project, finding_id, candidate_version, patch_digest) DO UPDATE SET
+          attempt = excluded.attempt,
+          verification_status = excluded.verification_status,
+          proposal_json = excluded.proposal_json,
+          content_digest = excluded.content_digest
+      `).run(project, proposal.findingId, proposal.candidateVersion, proposal.patchDigest, proposal.attempt, proposal.verification.status, proposalJson, proposalDigest)
+      const attemptDigest = ledgerDigest('attempts', [project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion])
       db.prepare(`
-        INSERT INTO auto_fix_attempts(project, finding_id, used, max_attempts, last_attempt, candidate_version)
-        VALUES(?, ?, ?, ?, ?, ?)
+        INSERT INTO auto_fix_attempts(project, finding_id, used, max_attempts, last_attempt, candidate_version, content_digest)
+        VALUES(?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(project, finding_id) DO UPDATE SET
           used = MAX(auto_fix_attempts.used, excluded.used),
           max_attempts = excluded.max_attempts,
           last_attempt = excluded.last_attempt,
-          candidate_version = excluded.candidate_version
-      `).run(project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion)
+          candidate_version = excluded.candidate_version,
+          content_digest = excluded.content_digest
+      `).run(project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion, attemptDigest)
 
       const exists = db.prepare(`
         SELECT 1 FROM auto_fix_verifications
         WHERE project=? AND finding_id=? AND IFNULL(ref, '')=? AND candidate_version=?
           AND IFNULL(record_patch_digest, '')=? AND IFNULL(candidate_patch_digest, '')=?
-          AND IFNULL(status, '')=? AND IFNULL(error_signature, '')=?
-          AND IFNULL(log_digest, '')=? AND logs_json=?
+          AND IFNULL(status, '')=? AND IFNULL(improved, '')=?
+          AND IFNULL(error_signature, '')=? AND IFNULL(log_digest, '')=? AND logs_json=?
         LIMIT 1
       `)
       const insert = db.prepare(`
         INSERT INTO auto_fix_verifications(
           project, finding_id, ref, candidate_version, record_patch_digest, candidate_patch_digest,
-          status, improved, error_signature, log_digest, logs_json
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          status, improved, error_signature, log_digest, logs_json, content_digest
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       for (const record of input.verification) {
         if (!record || typeof record !== 'object') continue
@@ -635,12 +731,26 @@ export function createAutoFixPilot(store: AutoFixStore, db?: DatabaseSync) {
           recordPatchDigest ?? '',
           candidatePatchDigest ?? '',
           status ?? '',
+          improved ?? '',
           errorSignature ?? '',
           logDigest ?? '',
           logsJson,
         )
         if (duplicate) continue
-        insert.run(project, proposal.findingId, ref, candidateVersion, recordPatchDigest, candidatePatchDigest, status, improved, errorSignature, logDigest, logsJson)
+        const verificationDigest = ledgerDigest('verifications', [
+          project,
+          proposal.findingId,
+          ref,
+          candidateVersion,
+          recordPatchDigest,
+          candidatePatchDigest,
+          status,
+          improved,
+          errorSignature,
+          logDigest,
+          logsJson,
+        ])
+        insert.run(project, proposal.findingId, ref, candidateVersion, recordPatchDigest, candidatePatchDigest, status, improved, errorSignature, logDigest, logsJson, verificationDigest)
       }
       db.exec('COMMIT')
     } catch (error) {
@@ -650,69 +760,143 @@ export function createAutoFixPilot(store: AutoFixStore, db?: DatabaseSync) {
   }
 
   function readProposals(project: string): AutoFixProposal[] {
-    if (!db) return []
     return db
-      .prepare('SELECT proposal_json FROM auto_fix_proposals WHERE project=? ORDER BY seq')
+      .prepare(`
+      SELECT project, finding_id, candidate_version, patch_digest, attempt,
+             verification_status, proposal_json, content_digest
+      FROM auto_fix_proposals WHERE project=? ORDER BY seq
+    `)
       .all(project)
-      .map((row) => JSON.parse(String(row.proposal_json)) as AutoFixProposal)
+      .map((row) => {
+        const rowProject = String(row.project)
+        const findingId = String(row.finding_id)
+        const candidateVersion = String(row.candidate_version)
+        const patchDigestValue = String(row.patch_digest)
+        const attempt = Number(row.attempt)
+        const verificationStatus = String(row.verification_status)
+        const proposalJson = String(row.proposal_json)
+        assertLedgerDigest('proposals', [rowProject, findingId, candidateVersion, patchDigestValue, attempt, verificationStatus, proposalJson], row.content_digest)
+        let parsed: AutoFixProposal
+        try {
+          parsed = JSON.parse(proposalJson) as AutoFixProposal
+        } catch {
+          throw Error('Tampered auto-fix ledger')
+        }
+        if (
+          !parsed ||
+          parsed.findingId !== findingId ||
+          parsed.candidateVersion !== candidateVersion ||
+          parsed.patchDigest !== patchDigestValue ||
+          parsed.attempt !== attempt ||
+          parsed.verification?.status !== verificationStatus
+        ) {
+          throw Error('Tampered auto-fix ledger')
+        }
+        return parsed
+      })
   }
 
-  function readLedger(project: string): AutoFixLedger {
-    if (!db) return { proposals: [], attempts: [], verifications: [] }
-    const attempts = db
+  function readAttempts(project: string): AutoFixAttemptLedgerEntry[] {
+    return db
       .prepare(`
-      SELECT finding_id, used, max_attempts, last_attempt, candidate_version
+      SELECT project, finding_id, used, max_attempts, last_attempt, candidate_version, content_digest
       FROM auto_fix_attempts WHERE project=? ORDER BY finding_id
     `)
       .all(project)
-      .map((row) => ({
-        findingId: String(row.finding_id),
-        used: Number(row.used),
-        maxAttempts: Number(row.max_attempts),
-        lastAttempt: Number(row.last_attempt),
-        candidateVersion: String(row.candidate_version),
-      }))
-    const verifications = db
+      .map((row) => {
+        const rowProject = String(row.project)
+        const findingId = String(row.finding_id)
+        const used = Number(row.used)
+        const maxAttempts = Number(row.max_attempts)
+        const lastAttempt = Number(row.last_attempt)
+        const candidateVersion = String(row.candidate_version)
+        assertLedgerDigest('attempts', [rowProject, findingId, used, maxAttempts, lastAttempt, candidateVersion], row.content_digest)
+        return { findingId, used, maxAttempts, lastAttempt, candidateVersion }
+      })
+  }
+
+  function readVerifications(project: string): AutoFixVerificationLedgerEntry[] {
+    return db
       .prepare(`
-      SELECT finding_id, ref, candidate_version, record_patch_digest, candidate_patch_digest,
-             status, improved, error_signature, log_digest, logs_json
+      SELECT project, finding_id, ref, candidate_version, record_patch_digest, candidate_patch_digest,
+             status, improved, error_signature, log_digest, logs_json, content_digest
       FROM auto_fix_verifications WHERE project=? ORDER BY seq
     `)
       .all(project)
-      .map((row) => ({
-        findingId: String(row.finding_id),
-        ref: nullableString(row.ref),
-        candidateVersion: String(row.candidate_version),
-        recordPatchDigest: nullableString(row.record_patch_digest),
-        candidatePatchDigest: nullableString(row.candidate_patch_digest),
-        status: nullableString(row.status),
-        improved: row.improved === null ? null : Boolean(row.improved),
-        errorSignature: nullableString(row.error_signature),
-        logDigest: nullableString(row.log_digest),
-        logs: JSON.parse(String(row.logs_json)) as string[],
-      }))
+      .map((row) => {
+        const rowProject = String(row.project)
+        const findingId = String(row.finding_id)
+        const ref = nullableString(row.ref)
+        const candidateVersion = String(row.candidate_version)
+        const recordPatchDigest = nullableString(row.record_patch_digest)
+        const candidatePatchDigest = nullableString(row.candidate_patch_digest)
+        const status = nullableString(row.status)
+        const improvedValue = row.improved === null ? null : Number(row.improved)
+        const errorSignature = nullableString(row.error_signature)
+        const logDigest = nullableString(row.log_digest)
+        const logsJson = String(row.logs_json)
+        assertLedgerDigest(
+          'verifications',
+          [rowProject, findingId, ref, candidateVersion, recordPatchDigest, candidatePatchDigest, status, improvedValue, errorSignature, logDigest, logsJson],
+          row.content_digest,
+        )
+        let logs: string[]
+        try {
+          logs = JSON.parse(logsJson) as string[]
+        } catch {
+          throw Error('Tampered auto-fix ledger')
+        }
+        return {
+          findingId,
+          ref,
+          candidateVersion,
+          recordPatchDigest,
+          candidatePatchDigest,
+          status,
+          improved: improvedValue === null ? null : Boolean(improvedValue),
+          errorSignature,
+          logDigest,
+          logs,
+        }
+      })
+  }
+
+  function loadLedger(project: string): AutoFixLedger {
     return {
-      proposals: readProposals(project).map((record) => structuredClone(record)),
-      attempts,
-      verifications,
+      proposals: readProposals(project),
+      attempts: readAttempts(project),
+      verifications: readVerifications(project),
     }
   }
 
   function propose(project: string, input: AutoFixInput): AutoFixResult {
     gate(project)
-    const result = evaluateAutoFix(input)
-    persist(project, input, result)
-    return result
+    const ledger = loadLedger(project)
+    const findingId = input && typeof input === 'object' && typeof input.findingId === 'string' ? input.findingId : ''
+    const persistedUsed = ledger.attempts.find((item) => item.findingId === findingId)?.used ?? 0
+    const inputUsed = input && typeof input === 'object' && input.attempts && isFiniteInteger(input.attempts.used) ? input.attempts.used : 0
+    const effectiveUsed = Math.max(persistedUsed, inputUsed)
+    const effectiveInput = input && typeof input === 'object' && input.attempts && typeof input.attempts === 'object' ? { ...input, attempts: { ...input.attempts, used: effectiveUsed } } : input
+    const result = evaluateAutoFix(effectiveInput)
+    persist(project, effectiveInput, result)
+    return { ...result, project }
   }
 
-  function inspect(project: string, records?: readonly AutoFixProposal[]): AutoFixProposal[] {
+  function inspect(project: string): AutoFixProposal[] {
     gate(project)
-    if (db) return readProposals(project).map((record) => structuredClone(record))
-    return (records ?? []).map((record) => structuredClone(record))
+    return loadLedger(project).proposals.map((record) => structuredClone(record))
   }
 
   function patchPreview(project: string, result: AutoFixResult) {
     gate(project)
+    if (!result || result.project !== project) throw Error('Auto-fix result is not bound to project')
+    if (result.proposal) {
+      const ledger = loadLedger(project)
+      const owned = ledger.proposals.some(
+        (record) => record.findingId === result.proposal?.findingId && record.candidateVersion === result.proposal?.candidateVersion && record.patchDigest === result.proposal?.patchDigest,
+      )
+      if (!owned) throw Error('Auto-fix result is not persisted for project')
+    }
     return {
       findingId: result.proposal?.findingId ?? null,
       patchDigest: result.proposal?.patchDigest ?? null,
@@ -723,9 +907,9 @@ export function createAutoFixPilot(store: AutoFixStore, db?: DatabaseSync) {
     }
   }
 
-  function resume(project: string, records?: readonly AutoFixProposal[]) {
+  function resume(project: string) {
     gate(project)
-    const persisted = db ? readProposals(project) : (records ?? [])
+    const persisted = loadLedger(project).proposals
     return {
       records: persisted.map((record) => structuredClone(record)),
       applied: false as const,
@@ -735,7 +919,12 @@ export function createAutoFixPilot(store: AutoFixStore, db?: DatabaseSync) {
 
   function ledger(project: string): AutoFixLedger {
     gate(project)
-    return readLedger(project)
+    const loaded = loadLedger(project)
+    return {
+      proposals: loaded.proposals.map((record) => structuredClone(record)),
+      attempts: loaded.attempts,
+      verifications: loaded.verifications,
+    }
   }
 
   return {
