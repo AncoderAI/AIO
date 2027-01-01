@@ -346,7 +346,7 @@ Before starting work, after lengthy operations, and before your final reply, run
   Bash: "$AIO_BOT_NODE" "$AIO_BOT_CLI" input-list --json
   PowerShell: & $env:AIO_BOT_NODE $env:AIO_BOT_CLI input-list --json
 
-For each returned inbox ID, decide from the user's intent:
+For each returned inbox ID, decide from the user's intent. A nativeSteered entry tracks an already delivered message. Match its preview to the original, never execute it twice, and explicitly mark it handled after fulfillment or defer unstarted work:
 - If it clarifies, corrects, or extends the current request, incorporate it into the current work and run input-handled <id> --json with the same shell syntax only after the work addresses it.
 - If it is independent or its relationship is unclear, run input-next-turn <id> --json with the same shell syntax and finish the current request. If this turn completes successfully, AIO starts another turn for it automatically.
 Never replace an unfinished request with a later input. If this turn fails or is interrupted, unhandled inbox entries stay queued for the user. If the input command is unavailable, continue the current request. These inbox decisions do not apply to native messages without an ID.`
@@ -1260,9 +1260,24 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'))
     case 'headless:cancel-start': return context.headlessStarts.cancel(requireId(first, 'headless start request'))
     case 'headless:dispatch-status': return context.headlessCapacity.stats()
-    case 'headless:list-running-jobs': return context.headless.listRunningSummaries(
-      first === undefined ? undefined : requireId(first, 'headless job cursor'),
-    )
+    case 'headless:list-running-jobs': {
+      if (second !== 'sidebar') return context.headless.listRunningSummaries(
+        first === undefined ? undefined : requireId(first, 'headless job cursor'),
+      )
+      // Sidebar-only indicators are not cancellable jobs. Keep them out of active turns and job controls.
+      const bindings = await context.botConversations.activeBindings(context.namedTasks?.activeBotOwners() ?? new Set())
+      const trees = bindings.length ? await context.agentWorktrees.all() : []
+      const page = context.headless.listRunningSummaries()
+      for (const { projectId, cwd, conversationId, pluginId, resume } of bindings) {
+        const tree = trees.find(item => item.projectId === projectId && relative(item.cwd, cwd) === '')
+        if (tree?.trash) continue
+        page.jobs.push({
+          id: 'sidebar:' + conversationId, projectId, ownerProjectId: tree?.ownerProjectId ?? projectId,
+          cwd, pluginId, resume, botConversationId: conversationId, role: 'bot', status: 'running', text: '',
+        })
+      }
+      return page
+    }
     case 'headless:active': {
       const projectId = first === undefined ? undefined : requireId(first, 'project id')
       const jobs: HeadlessJob[] = []
@@ -1332,7 +1347,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       if (cancelled && projectId) await context.headlessRecovery.clearProject(projectId)
       return cancelled
     }
-    case 'headless:steer': return context.headless.steer(first, second, third)
+    case 'headless:steer': return context.headless.steer(first, second, third, fourth)
     case 'headless:offer-bot-input': return context.headless.offerBotInput(first, second, third)
     case 'headless:list-sessions':
       return listProjectHeadlessSessions(context, await projectHistoryScope(context, first))
@@ -2322,7 +2337,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolveBotConversationId: (pluginId, conversationId, cwd, projectId) => botConversations.findConversation(pluginId, conversationId, cwd, projectId),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
-    notifyBotSteered: (id) => context.botControl?.notifySteered(id),
+    notifyBotSteered: (id, inputId, text) => context.botControl?.notifySteered(id, inputId, text),
     prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity, turn) => {
       const projectBot = conversationId === projectBotConversationId(projectId)
       const memory = await prepareProjectMemory(context, projectId, projectBot, turn?.prompt ?? '',

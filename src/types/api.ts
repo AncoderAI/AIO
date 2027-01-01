@@ -1129,6 +1129,7 @@ export interface HeadlessJob {
   requestedBotConversationId?: string
   botConversationId?: string
   handledInputIds?: string[]
+  deferredInputIds?: string[]
   dispatchSummaries?: BotDispatchSummary[]
   error?: string
 }
@@ -1402,10 +1403,10 @@ export interface PrimeWorkApi {
     get(id: string): Promise<HeadlessJob>
     /** Turns that currently own a worktree, including host-side start/settle work. */
     active?(projectId?: string): Promise<HeadlessActiveTurn[]>
-    listRunningJobs?(): Promise<HeadlessJob[]>
+    listRunningJobs?(scope?: 'sidebar'): Promise<HeadlessJob[]>
     dispatchStatus?(): Promise<HeadlessDispatchStatus>
     cancel(id: string): Promise<boolean>
-    steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
+    steer?(id: string, text: string, images?: readonly PromptImage[], inputId?: string): Promise<boolean>
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>

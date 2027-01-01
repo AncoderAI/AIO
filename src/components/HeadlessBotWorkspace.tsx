@@ -666,6 +666,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   } | undefined>(undefined)
   /** Inputs accepted by native steering, grouped by the turn that accepted them. */
   const steeredDeliveries = useRef(new Map<string, Set<string>>())
+
+  // Native delivery alone cannot authorize removing or automatically re-running Bot work.
+  function settleDelivery(entry: QueuedMessage, job?: HeadlessJob): QueuedMessage {
+    const deferred = entry.persistenceId && job?.deferredInputIds?.includes(entry.persistenceId)
+    // A reload preserves uncertainty but loses the in-memory steering flag.
+    if (!entry.steered && !deferred) return entry
+    if (entry.attachmentNames?.length && !entry.images?.length) return entry
+    return { ...entry, steered: false, deliveryUncertain: role === 'bot' && !deferred }
+  }
   const [offerRetryTick, setOfferRetryTick] = useState(0)
   const mounted = useRef(false)
   useEffect(() => {
@@ -923,7 +932,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (projectId) hiddenQueries.get(projectId)?.settled.add(job.id)
     ignoredJobs.current.delete(job.id)
     const succeeded = job.status === 'completed' || job.status === 'idle'
-    const steered = succeeded ? steeredDeliveries.current.get(job.id) : undefined
+    const steered = succeeded && role !== 'bot' ? steeredDeliveries.current.get(job.id) : undefined
     const handled = new Set([...(succeeded ? job.handledInputIds ?? [] : []), ...(steered ?? [])])
     steeredDeliveries.current.delete(job.id)
     if (inputOffers.current?.jobId === job.id) inputOffers.current = undefined
@@ -961,7 +970,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           ? job.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed)
           : undefined,
         queuePaused: Boolean(blocked) || (role === 'bot' ? Boolean(current.queuePaused || interruptedBotTurn(job)) : !succeeded),
-        queued,
+        queued: queued?.map((entry) => settleDelivery(entry, job)),
       }
     })
   })
@@ -1732,10 +1741,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           issuedPrediction.current = undefined
         }
       }
-      // A successful turn owns both the inbox inputs the model reported as
-      // handled and the inputs accepted by the provider's native steering
-      // channel. A failed turn leaves every queued input for the next turn.
-      const steered = succeeded ? steeredDeliveries.current.get(final.id) : undefined
+      // Only explicit handling consumes a Bot input.
+      const steered = succeeded && role !== 'bot' ? steeredDeliveries.current.get(final.id) : undefined
       const handled = new Set([...(succeeded ? final.handledInputIds ?? [] : []), ...(steered ?? [])])
       steeredDeliveries.current.delete(final.id)
       if (inputOffers.current?.jobId === final.id) inputOffers.current = undefined
@@ -1759,8 +1766,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           resume: final.resume ?? current.resume,
           botConversationId: final.botConversationId ?? current.botConversationId,
           error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
-          queued: succeeded ? remaining
-            : remaining?.map((entry) => entry.steered ? { ...entry, steered: false } : entry),
+          queued: remaining?.map((entry) => settleDelivery(entry, final)),
           messages,
         }
       })
@@ -1789,7 +1795,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           draft: fromDraft && scope?.selectedSkills?.length ? (current.draft || scope.draft) : admitted || message.images?.length || uncertain
             ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
           selectedSkills: fromDraft ? (current.selectedSkills?.length ? current.selectedSkills : scope?.selectedSkills) : current.selectedSkills,
-          queued: queued?.map((entry) => entry.steered ? { ...entry, steered: false } : entry),
+          queued: queued?.map((entry) => settleDelivery(entry)),
           messages: admitted ? current.messages : current.messages.slice(0, message.embeddedJobId ? -1 : -2),
           error: withdrewWhileWaiting ? undefined : failure,
           job: undefined,
@@ -1869,20 +1875,35 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       // appending another hidden instruction or modifying the queued text.
       if (scope?.job?.predictionId && issuedPrediction.current?.scope === predictionScope
         && issuedPrediction.current.id === scope.job.predictionId) prediction.begin(scope.job.predictionId)
-      void headless.steer(runningInputJobId, message.text).then((steered) => {
+      // Persist uncertainty before the RPC so settlement or a reload cannot race a late receipt.
+      const markDelivery = (steered: boolean) => {
+        if (key) patch(key, (current) => ({
+          ...current,
+          queued: current.queued?.map((entry) => entry.persistenceId === id ? { ...entry, steered } : entry),
+        }))
+      }
+      if (role === 'bot') markDelivery(true)
+      const request = role === 'bot'
+        ? headless.steer(runningInputJobId, message.text, [], id)
+        : headless.steer(runningInputJobId, message.text)
+      void request.then((steered) => {
         offers.steering.delete(id)
         if (!mounted.current || inputOffers.current?.jobId !== runningInputJobId) return
-        if (!steered) { offers.declined.add(id); offer(message); return }
+        if (!steered) {
+          offers.declined.add(id)
+          if (role === 'bot') markDelivery(false)
+          offer(message)
+          return
+        }
         const delivered = steeredDeliveries.current.get(runningInputJobId) ?? new Set<string>()
         delivered.add(id)
         steeredDeliveries.current.set(runningInputJobId, delivered)
-        if (key) patch(key, (current) => ({
-          ...current,
-          queued: current.queued?.map((entry) => entry.persistenceId === id ? { ...entry, steered: true } : entry),
-        }))
+        if (role !== 'bot') markDelivery(true)
       }, () => {
         offers.steering.delete(id)
         if (!mounted.current || inputOffers.current?.jobId !== runningInputJobId) return
+        // A transport error may hide a successful native delivery.
+        if (role === 'bot') return
         offers.declined.add(id)
         offer(message)
       })

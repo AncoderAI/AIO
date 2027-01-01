@@ -201,6 +201,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     resumed = true
     return send({ id: message.id, result: { thread: { id: threadId } } })
   }
+  if (message.method === 'turn/steer') {
+    return send({ id: message.id, result: { turnId: message.params.expectedTurnId } })
+  }
   if (message.method !== 'turn/start') return
   const turnId = 'turn-' + (++turn)
   send({ id: message.id, result: { turn: { id: turnId } } })
@@ -231,7 +234,16 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         throw new Error('Wrong named Agent role')
       }
     }
-    if (ordinaryTurn) {
+    if (prompt.includes('TRACK NATIVE RECEIPT')) {
+      const deadline = Date.now() + 15000
+      while (!text && Date.now() < deadline) {
+        const [receipt] = JSON.parse(await runCli(['input-list', '--json'])).inputs
+        if (receipt) {
+          await runCli(['input-next-turn', receipt.id, '--json'])
+          text = JSON.stringify(receipt)
+        } else await new Promise(resolve => setTimeout(resolve, 100))
+      }
+    } else if (ordinaryTurn) {
       send({ method: 'error', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', willRetry: false, error: { message: 'subagent-only failure' } } })
       send({ method: 'item/completed', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', item: { id: 'sub-answer', type: 'agentMessage', text: 'SUBAGENT TEXT MUST NOT COMPLETE PARENT' } } })
       send({ method: 'turn/completed', params: { threadId: 'native-subagent-thread', turn: { id: 'native-subagent-turn', status: 'completed' } } })
@@ -808,6 +820,39 @@ describe('named Bot tasks through a restarted workbench process', () => {
       await rm(root, { recursive: true, force: true })
     }
   }, 90_000)
+
+  it('passes the native input ID through the workbench and records CLI deferral', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))
+    const profile = join(root, 'profile')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    let service: WorkbenchProcess | undefined
+    try {
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        env: workbenchEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+
+      const first = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'TRACK NATIVE RECEIPT', role: 'bot', botConversationId: 'process-conversation',
+      })
+      const host = service
+      await vi.waitFor(async () => {
+        expect(await host.request('headless:steer', first.id, 'independent', [], 'tracked-input')).toBe(true)
+      }, { timeout: 15_000, interval: 100 })
+      const result = await waitForJob(host, first.id)
+      expect(result).toMatchObject({ status: 'idle', deferredInputIds: ['tracked-input'] })
+      expect(JSON.parse(result.text)).toEqual({ id: 'tracked-input', preview: 'independent', nativeSteered: true })
+    } finally {
+      await service?.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 60_000)
 
   it('restores the main Bot history and resumes its named Codex child through the bundled CLI', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))

@@ -1401,7 +1401,10 @@ export default function App() {
     const headless = bridge?.headless
     if (!headless || !dualWorkspaceEnabled || !workspaceReady) return
     const jobs = new Map<string, HeadlessJob>()
-    let snapshotPending = Boolean(headless.listRunningJobs || headless.active)
+    let snapshotPending = false
+    const sameIdentity = (a: HeadlessJob, b: HeadlessJob) => a.resume === b.resume && a.botConversationId === b.botConversationId
+      && a.requestedBotConversationId === b.requestedBotConversationId && a.cwd === b.cwd && a.projectId === b.projectId
+      && a.ownerProjectId === b.ownerProjectId && a.pluginId === b.pluginId && a.role === b.role
     const changed = new Set<string>()
     let disposed = false
     let frame: number | undefined
@@ -1416,23 +1419,53 @@ export default function App() {
       if (snapshotPending) changed.add(job.id)
       const before = jobs.get(job.id)
       if (job.status === 'running') {
-        if (before && before.resume === job.resume && before.botConversationId === job.botConversationId) return
+        if (before && sameIdentity(before, job)) return
         const { text: _text, tools: _tools, activities: _activities, dispatchSummaries: _summaries, ...summary } = job
         jobs.set(job.id, { ...summary, text: '' })
       } else if (!jobs.delete(job.id)) return
       publish()
       refreshJobHistory(job)
     })
-    const initial = headless.listRunningJobs
-      ? headless.listRunningJobs()
-      : headless.active?.().then((turns) => turns.flatMap(({ job }) => job ? [job] : []))
-    void initial?.then((running) => {
-      if (disposed) return
-      for (const job of running) if (job.status === 'running' && !changed.has(job.id)) jobs.set(job.id, job)
-      publish()
-    }).catch(() => undefined).finally(() => { snapshotPending = false; changed.clear() })
+    // Named tasks can outlive their parent turn. Reconcile missed events too, without
+    // letting a slow snapshot overwrite a newer start or completion.
+    const reconcile = async () => {
+      if (disposed || snapshotPending) return
+      snapshotPending = true
+      try {
+        const running = headless.listRunningJobs
+          ? await headless.listRunningJobs('sidebar')
+          : (await headless.active?.())?.flatMap(({ job }) => job ? [job] : [])
+        if (disposed || !running) return
+        const live = new Set<string>()
+        for (const job of running) {
+          if (job.status !== 'running' || changed.has(job.id)) continue
+          live.add(job.id)
+          const before = jobs.get(job.id)
+          if (before && sameIdentity(before, job)) continue
+          jobs.set(job.id, job)
+          publish()
+          if (headless.listRunningJobs) refreshJobHistory(job)
+        }
+        for (const [id, job] of jobs) {
+          if (live.has(id) || changed.has(id)) continue
+          jobs.delete(id)
+          publish()
+          refreshJobHistory(job)
+        }
+      } catch {
+        // Preserve live events on transport failure and retry on the next tick.
+      } finally {
+        snapshotPending = false
+        changed.clear()
+      }
+    }
+    void reconcile()
+    const timer = headless.listRunningJobs ? window.setInterval(reconcile, 5000) : undefined
+    window.addEventListener('focus', reconcile)
     return () => {
       disposed = true
+      window.clearInterval(timer)
+      window.removeEventListener('focus', reconcile)
       if (frame !== undefined) window.cancelAnimationFrame(frame)
       unsubscribe()
     }

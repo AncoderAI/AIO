@@ -259,12 +259,12 @@ function domainApi(domain: DesktopDomain): object {
         }
       }
       if (domain === 'headless' && property === 'listRunningJobs') {
-        return async () => {
+        return async (scope?: 'sidebar') => {
           const jobs = new Map<string, HeadlessJob>()
           let cursor: string | undefined
           do {
             const page: { jobs: HeadlessJob[]; next?: string } = await request(
-              'headless:list-running-jobs', cursor === undefined ? [] : [cursor],
+              'headless:list-running-jobs', cursor !== undefined ? [cursor] : scope === 'sidebar' ? [null, scope] : [],
             )
             for (const job of page.jobs) jobs.set(job.id, job)
             if (page.next && page.next === cursor) throw new Error('Invalid headless job cursor')

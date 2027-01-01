@@ -3,7 +3,7 @@ import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promis
 import { dirname, resolve } from 'node:path'
 import type { HeadlessProvider, HeadlessSessionSummary } from '../../../src/types/api'
 import { isRecord } from '../../../electron/main/validation'
-import { PROJECT_BOT_PREFIX } from '../contracts/bot-conversation'
+import { botConversationOwnerId, PROJECT_BOT_PREFIX } from '../contracts/bot-conversation'
 
 interface BotConversationBinding {
   pluginId: HeadlessProvider
@@ -77,6 +77,21 @@ export class BotConversationIndex {
       return undefined
     }
     return this.conversationConflicts(first.conversationId, path, first.projectId) ? undefined : first.conversationId
+  }
+
+  async activeBindings(owners: ReadonlySet<string>) {
+    const bindings = new Map<string, BotConversationBinding>()
+    if (!owners.size) return []
+    await this.load()
+    await this.writes
+    for (const binding of this.state.bindings) {
+      const { projectId, cwd, conversationId } = binding
+      const owner = botConversationOwnerId(projectId, cwd, conversationId)
+      if (!owners.has(owner) || this.conversationConflicts(conversationId, cwd, projectId)) continue
+      // A handoff can leave multiple bindings. Show the conversation only once.
+      bindings.set(owner, binding)
+    }
+    return [...bindings.values()]
   }
 
   async findNative(pluginId: HeadlessProvider, resume: string): Promise<BotConversationBinding | undefined> {

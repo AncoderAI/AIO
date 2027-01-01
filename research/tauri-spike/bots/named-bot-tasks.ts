@@ -835,6 +835,14 @@ export class NamedBotTaskService {
     }
   }
 
+  activeBotOwners(): Set<string> {
+    const owners = new Set<string>()
+    if (this.active.size) for (const task of this.state.tasks) {
+      if (task.status === 'running' && this.active.has(this.key(task.ownerId, task.task))) owners.add(task.ownerId)
+    }
+    return owners
+  }
+
   hasActiveProject(projectId: string): boolean {
     return [...this.admissions.values()].some((project) => project() === projectId)
       || [...this.turns.values()].includes(projectId)

@@ -48,7 +48,7 @@ interface BotSession {
   pairing?: { rootId: string; expires: number; signal: AbortSignal }
   closed: AbortController
   eventReaderActive: boolean
-  inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<(notice: InputNotice) => void>; onHandled(id: string): void }
+  inputs?: { offered: Map<string, string>; native: Map<string, string>; decided: Map<string, string>; waiters: Set<(notice: InputNotice) => void>; onHandled(id: string, deferred?: boolean): void }
   onDispatchSummary?(summary: BotDispatchSummary): void
   withYieldedCapacity?<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T>
 }
@@ -412,7 +412,7 @@ export class BotControlService {
     cwd: string,
     projectId?: string,
     ownerId?: string,
-    inputHandled?: (id: string) => void,
+    inputHandled?: (id: string, deferred?: boolean) => void,
     onDispatchSummary?: (summary: BotDispatchSummary) => void,
     options?: {
       inputsOnly?: boolean
@@ -434,7 +434,7 @@ export class BotControlService {
       attachments: options?.attachments,
       id, ownerId: options?.projectBot && projectId ? projectTaskOwner(projectId, cwd, ownerId ?? id) : ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
-      ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
+      ...(inputHandled ? { inputs: { offered: new Map(), native: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
       onDispatchSummary,
       withYieldedCapacity,
     }
@@ -458,17 +458,21 @@ export class BotControlService {
     const session = this.sessions.get(sessionId)
     const inputs = session?.inputs
     if (!session || !inputs || session.closed.signal.aborted) return false
-    if (inputs.offered.has(id) || inputs.decided.has(id)) return true
-    if (inputs.offered.size + inputs.decided.size >= 32) return false
+    if (inputs.offered.has(id) || inputs.native.has(id) || inputs.decided.has(id)) return true
+    if (inputs.offered.size + inputs.native.size + inputs.decided.size >= 32) return false
     inputs.offered.set(id, text)
     for (const wake of inputs.waiters) wake({ inputPending: true })
     return true
   }
 
-  notifySteered(sessionId: string): void {
+  notifySteered(sessionId: string, id?: string, text?: string): void {
     const session = this.sessions.get(sessionId)
     if (!session?.inputs || session.closed.signal.aborted) return
-    // The provider already owns the input. Only interrupt currently blocked calls.
+    // Track delivery separately so an undecided receipt cannot repeatedly interrupt waits.
+    const { offered, native, decided } = session.inputs
+    if (id && text && !decided.has(id) && !offered.has(id) && native.size + offered.size + decided.size < 32) {
+      native.set(id, text.slice(0, 256))
+    }
     for (const wake of session.inputs.waiters) wake({ inputPending: true, nativeSteered: true })
   }
 
@@ -1262,7 +1266,10 @@ export class BotControlService {
         return json(response, 405, { error: 'Method not allowed' })
       }
       if (url.pathname === '/v1/inputs' && request.method === 'GET') {
-        const inputs = [...(session.inputs?.offered ?? [])].map(([id, text]) => ({ id, text }))
+        const inputs = [
+          ...[...(session.inputs?.offered ?? [])].map(([id, text]) => ({ id, text })),
+          ...[...(session.inputs?.native ?? [])].map(([id, preview]) => ({ id, preview, nativeSteered: true })),
+        ]
         return json(response, 200, { inputs })
       }
       if ((url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn') && request.method === 'POST') {
@@ -1272,9 +1279,11 @@ export class BotControlService {
         const decision = inputs.decided.get(id)
         if (decision === url.pathname) return json(response, 200, { ok: true })
         if (decision) return json(response, 409, { error: 'Bot input already has a decision' })
-        if (!inputs.offered.delete(id)) return json(response, 404, { error: 'Bot input was not offered in this turn' })
+        const native = inputs.native.delete(id)
+        if (!native && !inputs.offered.delete(id)) return json(response, 404, { error: 'Bot input was not offered in this turn' })
         inputs.decided.set(id, url.pathname)
         if (url.pathname === '/v1/inputs/handled') inputs.onHandled(id)
+        else if (native) inputs.onHandled(id, true)
         return json(response, 200, { ok: true })
       }
       if (taskRoute) {
