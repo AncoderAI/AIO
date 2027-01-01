@@ -1,4 +1,8 @@
+import { createHash } from 'node:crypto'
 import type { HeadlessJob, HeadlessStartOptions } from '../../../../src/types/api'
+import { parseWorkflowNodeRef } from '../../contracts/plugins/platform-workflows'
+import type { PluginVersionPin, PluginVersionResolver } from './plugin-version-resolution'
+import type { openWorkflowStore, WorkflowAttemptRef } from './workflow-store'
 import type { WorkflowNodeRef, WorkflowNodeView } from '../../contracts/plugins/platform-workflows'
 import { isHeadlessProvider, officialProviders } from '../../contracts/plugins/providers'
 import type { HeadlessService } from '../../headless/headless-service'
@@ -151,9 +155,12 @@ export function outcomeFromHeadlessJob(job: HeadlessJob): WorkflowDispatchOutcom
 
 export type WorkflowHeadlessDispatcher = (request: WorkflowDispatchRequest, signal?: AbortSignal) => Promise<WorkflowDispatchOutcome>
 
-export function createHeadlessWorkflowDispatcher(headless: Pick<HeadlessService, 'start'>): WorkflowHeadlessDispatcher {
+export function createHeadlessWorkflowDispatcher(headless: Pick<HeadlessService, 'start'>, verifyOwnership = false): WorkflowHeadlessDispatcher {
   return async (request, signal) => {
     const job = await headless.start(toHeadlessStartOptions(request), undefined, signal)
+    if (verifyOwnership && (job.projectId !== request.projectId || job.pluginId !== request.pluginId)) {
+      return { status: 'unknown', reason: 'Workflow job mismatch' }
+    }
     return outcomeFromHeadlessJob(job)
   }
 }
@@ -199,7 +206,8 @@ export interface DispatchWorkflowNodeOptions {
   signal?: AbortSignal
 }
 
-export async function dispatchWorkflowNode(options: DispatchWorkflowNodeOptions): Promise<WorkflowNodeView> {
+export async function dispatchWorkflowNode(options: DispatchWorkflowNodeOptions | ProductionDispatchOptions): Promise<WorkflowNodeView> {
+  if ('production' in options) return dispatchProductionNode(options)
   const { store, dispatcher, input, signal } = options
   const context = parseContext(input)
   parseWorkflowDispatchNode(input)
@@ -231,4 +239,159 @@ export async function dispatchWorkflowNode(options: DispatchWorkflowNodeOptions)
     outcome = { status: 'failed', error: error instanceof Error ? error.message : String(error) }
   }
   return applyWorkflowDispatchOutcome(store, ref, outcome)
+}
+
+type ProductionStore = ReturnType<typeof openWorkflowStore>
+
+export interface WorkflowAuthorization {
+  node: WorkflowNodeView
+  request: WorkflowDispatchRequest
+  inputDigest: string
+  pin: PluginVersionPin
+  continuation: 'initial' | 'restore' | 'migrate'
+}
+
+export interface WorkflowProductionHost {
+  headless: Pick<HeadlessService, 'start' | 'get'>
+  // Read immutable host locks, never a digest supplied by the renderer.
+  pinnedVersion(ref: WorkflowNodeRef): PluginVersionPin | null
+  resolveVersion: PluginVersionResolver
+  // Consume a separate human decision for this exact lock transition.
+  manualContinuation(ref: WorkflowNodeRef, previous: PluginVersionPin): PluginVersionPin | null
+  proveBudget(request: WorkflowDispatchRequest): boolean
+  // Check project/root, live session, permissions, account, model, prompt,
+  // budget and independent approval against host records at every boundary.
+  authorize(context: WorkflowAuthorization): boolean
+}
+
+export interface ProductionDispatchOptions {
+  store: ProductionStore
+  production: WorkflowProductionHost
+  input: WorkflowNodeDispatchInput
+  resumeMissing?: boolean
+  signal?: AbortSignal
+}
+
+function validJobId(id: unknown): id is string {
+  return typeof id === 'string' && id.length <= 256 && id.trim().length > 0
+}
+
+// Expiring the caller's wait never cancels a committed attempt or schedules
+// another start. The original promise still records a late job id.
+async function waitForReceipt(work: Promise<WorkflowNodeView>, fallback: WorkflowNodeView, remaining: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<WorkflowNodeView>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), Math.max(0, remaining))
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function dispatchProductionNode(options: ProductionDispatchOptions): Promise<WorkflowNodeView> {
+  const deadline = performance.now() + 5_000
+  const { store, production: host, input, signal } = options
+  const context = parseContext(input)
+  const ref = parseWorkflowNodeRef({ projectId: context.projectId, runId: input.runId, nodeId: input.nodeId })
+  store.recoverProject({ projectId: ref.projectId })
+  const run = store.getView({ projectId: ref.projectId, runId: ref.runId })
+  const node = run.nodes.find((item) => item.nodeId === ref.nodeId)
+  if (!node || run.state !== 'active') throw Error('Workflow unavailable')
+  if (node.state === 'succeeded') return node
+  const manual = node.state === 'missing_dependency'
+  if (manual !== (options.resumeMissing === true) || (!manual && node.state !== 'waiting' && node.state !== 'pending_approval')) {
+    throw Error('Workflow node cannot dispatch')
+  }
+  const supplied = parseWorkflowDispatchNode(input)
+  if (supplied.agent !== node.agent || supplied.model !== node.model || supplied.pluginVersion !== node.pluginVersion) {
+    throw Error('Workflow node lock mismatch')
+  }
+  if (typeof host.resolveVersion !== 'function') throw Error('Workflow version resolver required')
+  const lock = host.pinnedVersion({ ...ref })
+  if (!lock || lock.version !== node.pluginVersion || typeof lock.digest !== 'string' || !/^[a-f0-9]{64}$/.test(lock.digest)) {
+    throw Error('Workflow version lock unavailable')
+  }
+  const previous = { version: lock.version, digest: lock.digest }
+  if (manual) {
+    const missing = run.events.slice().reverse().find((event) => event.kind === 'node_missing_dependency' && event.nodeId === ref.nodeId)
+    const detail = missing?.detail as { digest?: string } | undefined
+    if (detail?.digest && detail.digest !== previous.digest) throw Error('Workflow version digest changed')
+  }
+  const selected = manual ? host.manualContinuation({ ...ref }, { ...previous }) : previous
+  if (!selected || typeof selected.digest !== 'string' || !/^[a-f0-9]{64}$/.test(selected.digest) ||
+    (selected.version === previous.version && selected.digest !== previous.digest)) {
+    throw Error('Workflow continuation denied')
+  }
+  const pin = { version: selected.version, digest: selected.digest }
+  const continuation = manual ? pin.version === previous.version ? 'restore' : 'migrate' : 'initial'
+  const attempt = node.attempt + 1
+  const request = buildWorkflowDispatchRequest({ ...context, ...ref, attempt, agent: node.agent, model: node.model, pluginVersion: pin.version })
+  if (request.metadata.pluginVersion !== pin.version) throw Error('Invalid workflow version')
+  const inputDigest = createHash('sha256').update(node.inputsJson).digest('hex')
+  const authorize = (current: WorkflowNodeView) => {
+    signal?.throwIfAborted()
+    const budget = request.budget
+    if (budget?.mode === 'strict' && (!budget.steps || !budget.durationMs || !budget.tokens || host.proveBudget(structuredClone(request)) !== true)) {
+      throw Error('Unproven workflow budget')
+    }
+    if (host.authorize(structuredClone({ node: current, request, pin, inputDigest, continuation })) !== true) throw Error('Workflow dispatch denied')
+    if (performance.now() >= deadline) throw Error('Workflow dispatch expired')
+  }
+  authorize(node)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let evidence: PluginVersionPin | null
+  try {
+    evidence = await Promise.race([
+      host.resolveVersion({ ...pin }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('Workflow resolution expired')), Math.max(0, deadline - performance.now()))
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+  const available = evidence?.version === pin.version && evidence.digest === pin.digest
+  const currentLock = host.pinnedVersion({ ...ref })
+  if (currentLock?.version !== previous.version || currentLock.digest !== previous.digest) throw Error('Workflow lock changed')
+  authorize(node)
+  const started = store.beginDispatch(ref, { attempt, pin, available, manual, inputDigest })
+  const operation = { ...ref, attempt }
+  const start = async () => {
+    let result: WorkflowDispatchOutcome
+    try {
+      authorize(started)
+      store.checkDispatch(operation)
+      const dispatch = createHeadlessWorkflowDispatcher(host.headless, true)
+      result = await dispatch(request, signal)
+    } catch {
+      return store.recordJob(operation, null, 'unknown')
+    }
+    return store.recordJob(operation, validJobId(result.jobId) ? result.jobId : null, result.status)
+  }
+  return waitForReceipt(start(), started, deadline - performance.now())
+}
+
+/** Pass the project plus runId/nodeId/attempt from the returned node.
+ * One status lookup, no polling or replay. Host must authorize reads separately. */
+export function refreshWorkflowAttempt(store: ProductionStore, host: WorkflowProductionHost, ref: WorkflowAttemptRef, reconcile = false) {
+  const current = store.dispatchStatus(ref)
+  const manual = reconcile && current.node.state === 'pending_reconcile'
+  if (!manual && current.node.state !== 'executing') return current
+  store.recoverProject({ projectId: ref.projectId })
+  const refreshed = store.dispatchStatus(ref)
+  if (!refreshed.jobId || (!manual && refreshed.node.state !== 'executing')) return refreshed
+  let job: HeadlessJob
+  try {
+    job = host.headless.get(refreshed.jobId)
+  } catch {
+    store.recordJob(ref, refreshed.jobId, 'unknown')
+    return store.dispatchStatus(ref)
+  }
+  const owned = job.id === refreshed.jobId && job.projectId === ref.projectId && job.pluginId === refreshed.node.agent
+  store.recordJob(ref, refreshed.jobId, owned ? outcomeFromHeadlessJob(job).status : 'unknown', manual)
+  return store.dispatchStatus(ref)
 }

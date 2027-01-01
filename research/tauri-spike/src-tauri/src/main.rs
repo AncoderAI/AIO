@@ -556,8 +556,12 @@ fn main() {
     builder
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::DragDrop(event) = event {
-                    handle_folder_drop(window.app_handle(), event);
+                match event {
+                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                        workbench::reset_project_window(window.app_handle());
+                    }
+                    WindowEvent::DragDrop(event) => handle_folder_drop(window.app_handle(), event),
+                    _ => {}
                 }
             }
         })
@@ -571,6 +575,9 @@ fn main() {
         .manage(DesktopService::default())
         .manage(UiSmoke(verify_ui))
         .on_page_load(move |webview, payload| {
+            if webview.label() == "main" && matches!(payload.event(), PageLoadEvent::Started) {
+                workbench::reset_project_window(webview.app_handle());
+            }
             if verify_ui && webview.label() == "main" && matches!(payload.event(), PageLoadEvent::Finished) {
                 let script = r#"
                     (async () => {

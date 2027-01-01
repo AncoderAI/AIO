@@ -2,6 +2,8 @@ import { runHeadlessTask } from '../../src/lib/headless-task'
 import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import { parseProjectArtifactRequest } from './contracts/plugins/project-artifacts'
+import { parseProjectGrantRequest, parseStaticPackageRequest } from './contracts/plugins/static-packages'
 
 interface TauriEvent<T> {
   payload: T
@@ -55,6 +57,11 @@ const domainNames: Record<DesktopDomain, string> = {
 }
 
 const eventMethods = new Map<string, string>([
+  ['plugins.onProjectGrantsInvalidated', 'plugins:project-grants-invalidated'],
+  ['plugins.onStaticPackagesChanged', 'plugins:static-packages-changed'],
+  ['plugins.onStaticPackagesInvalidated', 'plugins:static-packages-invalidated'],
+  ['plugins.onProjectArtifactsChanged', 'plugins:project-artifacts-changed'],
+  ['plugins.onProjectArtifactsInvalidated', 'plugins:project-artifacts-invalidated'],
   ['projects.onTrashProgress', 'projects:trash-progress'],
   ['headless.onEvent', 'headless:event'],
   ['headless.onBotResultsChanged', 'headless:bot-results-changed'],
@@ -79,6 +86,78 @@ function methodName(value: string): string {
 
 function request<T>(channel: string, args: unknown[]): Promise<T> {
   return tauri.core.invoke<T>('desktop_request', { channel, args })
+}
+
+const projectMethods = new Map([
+  ['projectGrants', 'plugins:project-grants'],
+  ['staticPackages', 'plugins:static-packages'],
+  ['projectArtifacts', 'plugins:project-artifacts'],
+])
+const available = new Set<string>()
+
+// The general proxy synthesizes functions for unknown names. Only expose
+// project methods after both the native bridge and sidecar advertise v1.
+async function negotiateProjectMethods() {
+  if (window.location?.origin !== 'http://tauri.localhost') return
+  let timer: number | undefined
+  try {
+    const caps = await Promise.race([
+      request<Record<string, unknown>>('plugins:project-capabilities', []),
+      new Promise<undefined>(resolve => { timer = window.setTimeout(() => resolve(undefined), 5000) }),
+    ])
+    if (caps?.v !== 1 || caps.nativeBridge !== true || caps.projectGrants !== true) return
+    for (const name of projectMethods.keys()) {
+      if (caps[name] === true) available.add(name)
+    }
+  } catch {
+    // Legacy or disconnected hosts have no project capabilities.
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+async function projectCall(channel: string, args: unknown[]) {
+  const requestId = crypto.randomUUID()
+  const failure = (code: string) => ({ ok: false, code, requestId })
+  if (args.length !== 1) return failure('invalid')
+  let input
+  try {
+    input = channel === 'plugins:project-grants' ? parseProjectGrantRequest(args[0])
+      : channel === 'plugins:static-packages' ? parseStaticPackageRequest(args[0])
+      : parseProjectArtifactRequest(args[0])
+  } catch (error) {
+    return failure(error instanceof Error && error.message === 'too_large' ? 'too_large' : 'invalid')
+  }
+  try {
+    if (['request', 'apply', 'export', 'append'].includes(input.action)) {
+      // No token crosses this boundary. Only the native host can attach proof.
+      const result = await request<unknown>('plugins:project-confirm', [channel, input, requestId])
+      if (result !== null) return failure('denied')
+    }
+    const reply = await request<unknown>(channel, [input, requestId])
+    if (!reply || typeof reply !== 'object' || !('ok' in reply)) return failure('unavailable')
+    if (reply.ok === false && 'code' in reply && typeof reply.code === 'string'
+      && 'requestId' in reply && typeof reply.requestId === 'string') {
+      return { ok: false, code: reply.code, requestId: reply.requestId }
+    }
+    if (reply.ok !== true || !('value' in reply) || !reply.value || typeof reply.value !== 'object') {
+      return failure('unavailable')
+    }
+    const { value } = reply
+    if (input.action === 'request' && (!('grantId' in value) || typeof value.grantId !== 'string'
+      || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.grantId) || !('expiresAt' in value)
+      || typeof value.expiresAt !== 'number' || !Number.isSafeInteger(value.expiresAt)
+      || value.expiresAt <= Date.now())) return failure('denied')
+    if (input.action === 'revoke' && (!('revoked' in value) || value.revoked !== true)) return failure('denied')
+    return { ok: true, value }
+  } catch (error) {
+    const code = String(error)
+    const allowed = [
+      'invalid', 'busy', 'denied', 'timeout', 'too_large', 'stale',
+      'conflict', 'integrity', 'read_only', 'unavailable', 'isolated',
+    ]
+    return failure(allowed.includes(code) ? code : 'unavailable')
+  }
 }
 
 const terminalListeners = new Map([
@@ -191,6 +270,10 @@ function domainApi(domain: DesktopDomain): object {
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'plugins') {
+        const channel = projectMethods.get(property)
+        if (channel) return available.has(property) ? (...args: unknown[]) => projectCall(channel, args) : undefined
+      }
       if (domain === 'headless' && property === 'decideProjectApproval') {
         return (...args: unknown[]) => request('headless:decide-project-approval', args).catch(error => {
           // A lost reply may already have consumed the approval. Force a full read.
@@ -331,7 +414,16 @@ function domainApi(domain: DesktopDomain): object {
       const eventName = eventMethods.get(domain + '.' + property)
       if (eventName) {
         return (callback: (payload: unknown) => void) => subscribe(eventName, (payload) => {
-          if (eventName === 'app:open-settings') callback(undefined)
+          if (eventName === 'plugins:static-packages-invalidated') callback(undefined)
+          else if (eventName.startsWith('plugins:')) {
+            if (!payload || typeof payload !== 'object' || !('projectId' in payload)
+              || typeof payload.projectId !== 'string' || !payload.projectId.trim()) return
+            const { projectId } = payload
+            if (eventName === 'plugins:static-packages-changed') {
+              if ('epoch' in payload && typeof payload.epoch === 'number' && Number.isSafeInteger(payload.epoch)
+                && payload.epoch >= 0) callback({ projectId, epoch: payload.epoch })
+            } else callback({ projectId })
+          } else if (eventName === 'app:open-settings') callback(undefined)
           else if (eventName === 'app:install-omp-progress'
             && typeof payload === 'object' && payload !== null && 'phase' in payload) {
             callback((payload as { phase: unknown }).phase)
@@ -355,4 +447,4 @@ Object.defineProperty(window, 'prime', {
   writable: false,
 })
 
-void import('../../src/main')
+void negotiateProjectMethods().then(() => import('../../src/main'))

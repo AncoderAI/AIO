@@ -19,7 +19,150 @@ import {
   parseArtifactRevisionInput,
   parseArtifactRevisionRef,
   parseArtifactSignoffInput,
+  PLATFORM_LIMITS,
+  requireKey,
+  requireText,
+  type ValidatedArtifactRevisionInput,
 } from '../../contracts/plugins/platform-workflows'
+import {
+  parseProjectArtifactDraft,
+  type ProjectArtifactDraft,
+  ProjectArtifactError,
+  type ProjectArtifactReceipt,
+  requireArtifactDigest,
+} from '../../contracts/plugins/project-artifacts'
+
+export interface ArtifactOperation {
+  projectId: string
+  subjectId: string
+  opId: string
+}
+
+// Host-only context. scopeDigest binds the project instance and confirmation context.
+// Never accept the target, subject, author or scope from the renderer.
+export interface ArtifactAppendPlan extends Omit<ArtifactOperation, 'opId'> {
+  planId: string
+  scopeDigest: string
+  author: string
+  draft: ProjectArtifactDraft
+  target:
+    | { kind: 'new'; artifactId: string }
+    | { kind: 'existing'; revision: string; digest: string }
+}
+
+export interface ArtifactAppendConfirmation {
+  baseline: string
+  requestDigest: string
+}
+
+type ReadScope = ArtifactRevisionKey & Pick<ArtifactRevision, 'classification' | 'digest'>
+export interface ArtifactAppendGuard {
+  instanceId?: string
+  canRead: (ref: ReadScope) => boolean
+  reauthorize: () => boolean
+}
+
+const instanceSchema = `
+  CREATE TABLE IF NOT EXISTS artifact_project_instances(
+    project_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    PRIMARY KEY(project_id, instance_id, artifact_id),
+    FOREIGN KEY(artifact_id) REFERENCES artifacts(artifact_id)
+  )
+`
+
+const instanceFilter = ` AND EXISTS (
+  SELECT 1 FROM artifact_project_instances i
+  WHERE i.project_id=a.project_id AND i.instance_id=? AND i.artifact_id=a.artifact_id
+)`
+
+const receiptSchema = `
+  CREATE TABLE IF NOT EXISTS artifact_append_receipts(
+    op_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    artifact_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(artifact_id, revision),
+    FOREIGN KEY(artifact_id, revision) REFERENCES artifact_revisions(artifact_id, revision)
+  )
+`
+
+function denied(): never {
+  throw new ProjectArtifactError('denied')
+}
+
+function conflict(): never {
+  throw new ProjectArtifactError('conflict')
+}
+
+function operationIdentity(input: Omit<ArtifactOperation, 'opId'>) {
+  return {
+    projectId: requireKey(input.projectId, 'projectId', PLATFORM_LIMITS.key),
+    subjectId: requireText(input.subjectId, 'subjectId', 256),
+  }
+}
+
+function prepareAppend(plan: ArtifactAppendPlan) {
+  const identity = operationIdentity(plan)
+  const draft = parseProjectArtifactDraft(plan.draft)
+  const target = plan.target
+  if (target.kind !== 'existing' && target.kind !== 'new') denied()
+  const destination: ArtifactAppendPlan['target'] = target.kind === 'new'
+    ? { kind: target.kind, artifactId: requireKey(target.artifactId, 'artifactId', PLATFORM_LIMITS.key) }
+    : {
+        kind: target.kind,
+        revision: requireKey(target.revision, 'revision', PLATFORM_LIMITS.revision),
+        digest: requireArtifactDigest(target.digest),
+      }
+  const value = parseArtifactRevisionInput({
+    ...draft,
+    artifactId: destination.kind === 'new' ? destination.artifactId : draft.artifactId,
+    projectId: identity.projectId,
+    author: plan.author,
+  })
+  const request = {
+    v: 1, action: 'append', ...identity,
+    planId: requireKey(plan.planId, 'planId', PLATFORM_LIMITS.key),
+    scopeDigest: requireArtifactDigest(plan.scopeDigest),
+    author: value.author, draft, target: destination,
+  }
+  return { identity, value, request, digest: digestOf(value.contentJson) }
+}
+
+type PreparedAppend = ReturnType<typeof prepareAppend>
+
+function confirmation(prepared: PreparedAppend, baseline: string): ArtifactAppendConfirmation {
+  return { baseline, requestDigest: digestOf(canonicalJson({ ...prepared.request, baseline })) }
+}
+
+function checkedRevision(row: Row): ArtifactRevision {
+  try {
+    const item = toRevision(row)
+    if (canonicalJson(item.content) !== item.contentJson || digestOf(item.contentJson) !== item.digest) corrupt()
+    if (canonicalJson(item.inputs) !== item.inputsJson) corrupt()
+    return item
+  } catch {
+    throw new ProjectArtifactError('integrity')
+  }
+}
+
+function matchesRevision(item: ArtifactRevision, value: ValidatedArtifactRevisionInput) {
+  return item.projectId === value.projectId && item.artifactId === value.artifactId && item.revision === value.revision &&
+    item.contentJson === value.contentJson && item.inputsJson === value.inputsJson &&
+    canonicalJson(item.exportFormats) === canonicalJson(value.exportFormats) &&
+    item.source === value.source && item.author === value.author && item.tool === value.tool &&
+    item.environment === value.environment && item.classification === value.classification
+}
+
+function receiptOf(item: ArtifactRevision): ProjectArtifactReceipt {
+  const { artifactId, revision, digest, createdAt } = item
+  return { artifactId, revision, digest, createdAt }
+}
 
 const schema = `
   CREATE TABLE IF NOT EXISTS artifacts(
@@ -28,6 +171,7 @@ const schema = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS artifact_project ON artifacts(project_id, artifact_id);
+  ${instanceSchema};
   CREATE TABLE IF NOT EXISTS artifact_revisions(
     artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
     revision TEXT NOT NULL,
@@ -119,6 +263,7 @@ function toRevision(row: Row): ArtifactRevision {
 
 export interface ArtifactStoreOptions {
   now?: () => string
+  strictCatalog?: boolean
 }
 
 // A dedicated host-owned SQLite database. Callers supply an opened DatabaseSync.
@@ -148,6 +293,12 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
         db.exec('INSERT INTO catalog VALUES(1, 1, 1)')
         db.exec(schema)
       } else if (hasCatalog) {
+        if (options.strictCatalog) {
+          if (!compatible()) throw new ProjectArtifactError('read_only')
+          if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'artifact_*' LIMIT 1").get()) {
+            throw new ProjectArtifactError('integrity')
+          }
+        }
         db.exec(schema)
       }
     })
@@ -158,13 +309,27 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
     try {
       const rows = db.prepare('SELECT format, min_writer, committed FROM catalog').all()
       return rows.length === 1 && rows[0].format === 1 && rows[0].min_writer === 1 && rows[0].committed === 1
-    } catch {
+    } catch (error) {
+      if (options.strictCatalog && !(error instanceof Error && 'errcode' in error && error.errcode === 1)) throw error
       return false
     }
   }
 
   function guard() {
-    if (!compatible()) throw Error('Artifact catalog is read-only')
+    if (!compatible()) {
+      if (options.strictCatalog) throw new ProjectArtifactError('read_only')
+      throw Error('Artifact catalog is read-only')
+    }
+  }
+
+  if (options.strictCatalog) {
+    guard()
+    // Probe only the artifact schema. Other platform domains may be offline.
+    db.prepare(`SELECT a.project_id, a.created_at, r.artifact_id, r.revision, r.digest, r.content_json,
+      r.export_formats, r.source, r.author, r.tool, r.environment, r.inputs_json, r.classification, r.created_at,
+      s.signer, s.signed_at, s.statement, s.digest
+      FROM artifacts a JOIN artifact_revisions r USING (artifact_id)
+      LEFT JOIN artifact_signoffs s USING (artifact_id, revision) LIMIT 0`).all()
   }
 
   function write<T>(fn: () => T) {
@@ -194,9 +359,229 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
     return transaction(false, () => toRevision(requireRevisionRow(key.projectId, key.artifactId, key.revision)))
   }
 
+  function insertRevision(value: ValidatedArtifactRevisionInput, digest: string, createArtifact: boolean) {
+    const createdAt = String(clock())
+    if (createArtifact) db.prepare('INSERT INTO artifacts VALUES(?, ?, ?)').run(value.artifactId, value.projectId, createdAt)
+    db.prepare(`
+      INSERT INTO artifact_revisions
+      (artifact_id, revision, digest, content_json, export_formats, source, author, tool, environment, inputs_json, classification, created_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      value.artifactId,
+      value.revision,
+      digest,
+      value.contentJson,
+      JSON.stringify(value.exportFormats),
+      value.source,
+      value.author,
+      value.tool,
+      value.environment,
+      value.inputsJson,
+      value.classification,
+      createdAt,
+    )
+    return toRevision(requireRevisionRow(value.projectId, value.artifactId, value.revision))
+  }
+
+  function hasInstanceTable() {
+    return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='artifact_project_instances'").get()
+  }
+
+  function scopedRevision(key: ArtifactRevisionKey, canRead: ArtifactAppendGuard['canRead'], instanceId?: string) {
+    if (instanceId !== undefined && !hasInstanceTable()) denied()
+    const row = db.prepare(`
+      SELECT a.project_id, r.* FROM artifact_revisions r JOIN artifacts a ON a.artifact_id=r.artifact_id
+      WHERE a.project_id=? AND r.artifact_id=? AND r.revision=?${instanceId === undefined ? '' : instanceFilter}
+    `).get(key.projectId, key.artifactId, key.revision, ...(instanceId === undefined ? [] : [instanceId]))
+    if (!row || canRead({
+      projectId: key.projectId, artifactId: key.artifactId, revision: key.revision,
+      classification: String(row.classification), digest: String(row.digest),
+    }) !== true) denied()
+    return checkedRevision(row)
+  }
+
+  // Bind the whole destination history, including revisions added through P6.
+  // Only the explicitly authorized base and inputs are exposed to the read guard.
+  function appendBaseline(prepared: PreparedAppend, { canRead, instanceId }: ArtifactAppendGuard) {
+    const { value, request } = prepared
+    const { projectId, artifactId, classification } = value
+    const owner = db.prepare('SELECT project_id FROM artifacts WHERE artifact_id=?').get(artifactId)
+    const hash = createHash('sha256')
+    if (request.target.kind === 'new') {
+      if (instanceId === undefined && owner && owner.project_id !== projectId) denied()
+      if (owner) conflict()
+    } else {
+      if (!owner || owner.project_id !== projectId) denied()
+      const base = scopedRevision({ projectId, artifactId, revision: request.target.revision }, canRead, instanceId)
+      if (base.classification !== classification) denied()
+      if (base.digest !== request.target.digest) conflict()
+      const rows = db.prepare('SELECT * FROM artifact_revisions WHERE artifact_id=? ORDER BY revision')
+      for (const row of rows.iterate(artifactId)) {
+        if (row.classification !== classification) denied()
+        if (row.revision === value.revision) {
+          const existing = checkedRevision({ ...row, project_id: projectId })
+          if (!matchesRevision(existing, value)) conflict()
+          // Even an exact match cannot establish that this operation created it.
+          conflict()
+        }
+        hash.update(canonicalJson(row)).update('\n')
+      }
+    }
+    for (const ref of request.draft.inputs ?? []) {
+      if (ref.projectId !== undefined && ref.projectId !== projectId) denied()
+      const input = scopedRevision({ projectId, artifactId: ref.artifactId, revision: ref.revision }, canRead, instanceId)
+      if (input.classification !== classification) denied()
+      if (input.digest !== ref.digest) conflict()
+      hash.update(canonicalJson(input)).update('\n')
+    }
+    return hash.digest('hex')
+  }
+
+  function readReceipt(operation: ArtifactOperation, expected?: PreparedAppend & { requestDigest: string },
+    visible?: ArtifactAppendGuard['canRead'], instanceId?: string) {
+    const { projectId, subjectId } = operationIdentity(operation)
+    const opId = requireKey(operation.opId, 'opId', PLATFORM_LIMITS.key)
+    const row = db.prepare('SELECT * FROM artifact_append_receipts WHERE op_id=?').get(opId)
+    if (!row) return null
+    if (row.project_id !== projectId || row.subject_id !== subjectId) denied()
+    const mismatch = expected && row.request_digest !== expected.requestDigest
+    if (instanceId === undefined && mismatch) conflict()
+    const item = scopedRevision({ projectId, artifactId: String(row.artifact_id), revision: String(row.revision) },
+      visible ?? (() => true), instanceId)
+    if (mismatch) conflict()
+    if (item.digest !== row.digest || item.createdAt !== row.created_at || (expected && !matchesRevision(item, expected.value))) {
+      throw new ProjectArtifactError('integrity')
+    }
+    return receiptOf(item)
+  }
+
+  function checkAuthorization(reauthorize: ArtifactAppendGuard['reauthorize']) {
+    if (reauthorize() !== true) denied()
+  }
+
   return {
     get readOnly() {
       return !compatible()
+    },
+
+    listScoped(input: ArtifactListInput, access: ArtifactAppendGuard, offset: number, limit: number, snapshot?: string) {
+      const { projectId, artifactId } = parseArtifactListInput(input)
+      return transaction(false, () => {
+        if (!compatible()) throw new ProjectArtifactError('read_only')
+        const { instanceId } = access
+        const rows = instanceId !== undefined && !hasInstanceTable() ? [] : db.prepare(`
+          SELECT r.artifact_id, r.revision, r.digest, r.created_at, r.classification
+          FROM artifact_revisions r JOIN artifacts a ON a.artifact_id=r.artifact_id
+          WHERE a.project_id=? AND (? IS NULL OR r.artifact_id=?)${instanceId === undefined ? '' : instanceFilter} ORDER BY r.artifact_id, r.revision
+        `).iterate(projectId, artifactId ?? null, artifactId ?? null, ...(instanceId === undefined ? [] : [instanceId]))
+        const hash = createHash('sha256')
+        const items: ProjectArtifactReceipt[] = []
+        let count = 0
+        for (const row of rows) {
+          const ref = { projectId, artifactId: String(row.artifact_id), revision: String(row.revision),
+            digest: String(row.digest), classification: String(row.classification) }
+          if (access.canRead(ref) !== true) continue
+          hash.update(canonicalJson(row)).update('\n')
+          if (count++ >= offset && items.length < limit) {
+            items.push({ artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, createdAt: String(row.created_at) })
+          }
+        }
+        if (artifactId && !count) denied()
+        const generation = hash.digest('hex')
+        if (snapshot !== undefined && snapshot !== generation) throw new ProjectArtifactError('stale')
+        checkAuthorization(access.reauthorize)
+        return { items, generation, more: count > offset + items.length }
+      })
+    },
+
+    getScoped(key: ArtifactRevisionKey, access: ArtifactAppendGuard) {
+      return transaction(false, () => {
+        if (!compatible()) throw new ProjectArtifactError('read_only')
+        const item = scopedRevision(parseArtifactRevisionRef(key), access.canRead, access.instanceId)
+        checkAuthorization(access.reauthorize)
+        return item
+      })
+    },
+
+    previewAppend(plan: ArtifactAppendPlan, access: ArtifactAppendGuard) {
+      const prepared = prepareAppend(plan)
+      return transaction(false, () => {
+        if (!compatible()) throw new ProjectArtifactError('read_only')
+        const result = confirmation(prepared, appendBaseline(prepared, access))
+        checkAuthorization(access.reauthorize)
+        const { artifactId, revision, classification, source } = prepared.value
+        return {
+          ...result,
+          planId: prepared.request.planId,
+          digest: prepared.digest,
+          summary: { artifactId, revision, classification, source },
+        }
+      })
+    },
+
+    appendGuarded(plan: ArtifactAppendPlan, confirmed: ArtifactAppendConfirmation, operationId: string, access: ArtifactAppendGuard): ProjectArtifactReceipt {
+      const prepared = prepareAppend(plan)
+      const opId = requireKey(operationId, 'opId', PLATFORM_LIMITS.key)
+      const { value, digest, identity } = prepared
+      const { baseline, requestDigest } = confirmation(prepared, requireArtifactDigest(confirmed.baseline))
+      if (requestDigest !== confirmed.requestDigest) conflict()
+      if (!compatible()) throw new ProjectArtifactError('read_only')
+      return write(() => {
+        const { instanceId } = access
+        if (instanceId !== undefined) db.exec(instanceSchema)
+        db.exec(receiptSchema)
+        const previous = readReceipt({ ...identity, opId }, { ...prepared, requestDigest }, undefined, instanceId)
+        if (previous) {
+          checkAuthorization(access.reauthorize)
+          return previous
+        }
+        if (appendBaseline(prepared, access) !== baseline) throw new ProjectArtifactError('stale')
+        const createArtifact = prepared.request.target.kind === 'new'
+        const item = insertRevision(value, digest, createArtifact)
+        if (createArtifact && instanceId !== undefined) {
+          db.prepare('INSERT INTO artifact_project_instances(project_id, instance_id, artifact_id) VALUES(?, ?, ?)')
+            .run(identity.projectId, instanceId, item.artifactId)
+        }
+        if (!matchesRevision(item, value) || item.digest !== digest) throw new ProjectArtifactError('integrity')
+        const receipt = receiptOf(item)
+        db.prepare(`
+          INSERT INTO artifact_append_receipts
+          (op_id, project_id, subject_id, request_digest, artifact_id, revision, digest, created_at)
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(opId, identity.projectId, identity.subjectId, requestDigest, item.artifactId, item.revision, digest, item.createdAt)
+        guard()
+        checkAuthorization(access.reauthorize)
+        return receipt
+      })
+    },
+
+    appendStatus(operation: ArtifactOperation, reauthorize: ArtifactAppendGuard['reauthorize'],
+      visible?: ArtifactAppendGuard['canRead'], instanceId?: string): ProjectArtifactReceipt {
+      return transaction(false, () => {
+        if (!compatible()) throw new ProjectArtifactError('read_only')
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='artifact_append_receipts'").get()) denied()
+        const receipt = readReceipt(operation, undefined, visible, instanceId)
+        if (!receipt) denied()
+        checkAuthorization(reauthorize)
+        return receipt
+      })
+    },
+
+    exportVerified(input: ArtifactExportInput & { expectedDigest: string }, access: ArtifactAppendGuard): ArtifactExport {
+      const { expectedDigest, ...rest } = input
+      const value = parseArtifactExportInput(rest)
+      const { projectId, artifactId, revision, format } = value
+      return transaction(false, () => {
+        if (!compatible()) throw new ProjectArtifactError('read_only')
+        const item = scopedRevision(value, access.canRead, access.instanceId)
+        if (!item.exportFormats.includes(format)) denied()
+        if (item.digest !== requireArtifactDigest(expectedDigest)) throw new ProjectArtifactError('integrity')
+        const content = format === 'json' ? item.contentJson
+          : typeof item.content === 'string' ? item.content : JSON.stringify(item.content, null, 2)
+        checkAuthorization(access.reauthorize)
+        return { projectId, artifactId, revision, digest: item.digest, format,
+          mediaType: format === 'json' ? 'application/json' : 'text/plain', content }
+      })
     },
 
     createRevision(input: ArtifactRevisionInput): ArtifactRevision {
@@ -216,27 +601,7 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
           if (String(existing.digest) !== digest) throw Error('Artifact revision is immutable: different digest')
           return toRevision(existing as Row)
         }
-        const createdAt = String(clock())
-        if (!artifact) db.prepare('INSERT INTO artifacts VALUES(?, ?, ?)').run(value.artifactId, value.projectId, createdAt)
-        db.prepare(`
-          INSERT INTO artifact_revisions
-          (artifact_id, revision, digest, content_json, export_formats, source, author, tool, environment, inputs_json, classification, created_at)
-          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          value.artifactId,
-          value.revision,
-          digest,
-          value.contentJson,
-          JSON.stringify(value.exportFormats),
-          value.source,
-          value.author,
-          value.tool,
-          value.environment,
-          value.inputsJson,
-          value.classification,
-          createdAt,
-        )
-        return toRevision(requireRevisionRow(value.projectId, value.artifactId, value.revision))
+        return insertRevision(value, digest, !artifact)
       })
     },
 
@@ -321,9 +686,13 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
       })
     },
 
-    verify(input: ArtifactRevisionKey): ArtifactVerification {
+    verify(input: ArtifactRevisionKey, access?: ArtifactAppendGuard): ArtifactVerification {
       const value = parseArtifactRevisionRef(input)
       return transaction(false, () => {
+        if (access) {
+          if (!compatible()) throw new ProjectArtifactError('read_only')
+          scopedRevision(value, access.canRead, access.instanceId)
+        }
         const row = requireRevisionRow(value.projectId, value.artifactId, value.revision)
         let computedDigest: string | null = null
         try {
@@ -352,6 +721,7 @@ export function openArtifactStore(db: DatabaseSync, options: ArtifactStoreOption
             }
             return result
           })
+        if (access) checkAuthorization(access.reauthorize)
         return {
           projectId: value.projectId,
           artifactId: value.artifactId,

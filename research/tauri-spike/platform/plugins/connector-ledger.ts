@@ -12,6 +12,7 @@ import {
   type ConnectorOperationState,
   type ConnectorOperationsInput,
   type ConnectorSender,
+  type ConnectorSendRequest,
   type ConnectorSendResult,
   canonicalJson,
   type ManualRetryConnectorInput,
@@ -99,10 +100,54 @@ function parseStoredJson(value: unknown): unknown {
   }
 }
 
+export interface ConnectorProductionHost {
+  ownsAccount(account: BindConnectorAccountInput): boolean
+  authorizeSetting(change: SetConnectorWritesInput): boolean
+  authorizeScheduler(change: SetSchedulerEnabledInput): boolean
+  hasWriteApproval(account: ConnectorAccount): boolean
+  // Validate current project/session, payload policy and operation-specific approval.
+  // Only the host supplies the vault handle and approved destination.
+  resolveTarget(request: ConnectorSendRequest & { projectId: string }): { secretRef: string; targetId: string } | null
+  verifyManualRetry(previous: ConnectorOperation, newOperationId: string): boolean
+  send(request: Omit<ConnectorSendRequest, 'accountRef'> & { projectId: string; secretRef: string; targetId: string }): Promise<ConnectorSendResult>
+  // Read-only lookup by idempotency key, never a write fallback.
+  lookup?(request: Pick<ConnectorOperation, 'projectId' | 'accountId' | 'connector' | 'operationId' | 'idempotencyKey' | 'payloadDigest'>): Promise<ConnectorSendResult>
+}
+
+async function boundedResult(call: () => Promise<ConnectorSendResult>): Promise<ConnectorSendResult> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const result = await Promise.race([
+      call(),
+      new Promise<ConnectorSendResult>((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'unknown' }), 5_000)
+      }),
+    ])
+    // Do not persist raw proxy responses, diagnostics or credentials.
+    if (result.status === 'confirmed' && typeof result.externalRef === 'string' && /^[\w.:-]{1,256}$/.test(result.externalRef)) {
+      return { status: 'confirmed', externalRef: result.externalRef }
+    }
+    return { status: result.status === 'pending' || result.status === 'failed' ? result.status : 'unknown' }
+  } catch {
+    return { status: 'unknown' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function openConnectorLedger(
   db: DatabaseSync,
-  options: { now?: () => string; sender?: ConnectorSender; reconcile?: (request: Record<string, unknown>) => Promise<ConnectorSendResult> | ConnectorSendResult; id?: () => string } = {},
+  options: {
+    now?: () => string
+    sender?: ConnectorSender
+    reconcile?: (request: Record<string, unknown>) => Promise<ConnectorSendResult> | ConnectorSendResult
+    id?: () => string
+    production?: ConnectorProductionHost
+  } = {},
 ) {
+  const host = options.production
+  let ready = !host
+  const sending = new Set<string>()
   const clock = options.now ?? (() => new Date().toISOString())
   const newId = options.id ?? (() => randomUUID())
   const sender = options.sender
@@ -130,7 +175,7 @@ export function openConnectorLedger(
         db.exec('CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER)')
         db.exec('INSERT INTO catalog VALUES(1, 1, 1)')
         db.exec(schema)
-      } else if (hasCatalog) {
+      } else if (hasCatalog && compatible()) {
         db.exec(schema)
       }
     })
@@ -177,7 +222,7 @@ export function openConnectorLedger(
     return (db.prepare('SELECT * FROM connector_accounts WHERE account_id=?').get(accountId) as Row | undefined) ?? null
   }
 
-  function toAccount(row: Row): ConnectorAccount {
+  function storedAccount(row: Row): ConnectorAccount {
     return {
       accountId: String(row.account_id),
       connector: String(row.connector),
@@ -187,6 +232,14 @@ export function openConnectorLedger(
       state: String(row.state) as ConnectorAccount['state'],
       createdAt: String(row.created_at),
     }
+  }
+
+  function toAccount(row: Row): ConnectorAccount {
+    const account = storedAccount(row)
+    if (host && account.writesEnabled) {
+      account.writesEnabled = account.state === 'active' && host.ownsAccount({ ...account }) === true && host.hasWriteApproval({ ...account }) === true
+    }
+    return account
   }
 
   function toOperation(row: Row, projectId: string): ConnectorOperation {
@@ -230,7 +283,7 @@ export function openConnectorLedger(
   }
 
   function writesAllowed(projectId: string, account: Row): boolean {
-    if (Number(account.writes_enabled) !== 1) return false
+    if (account.project_id !== projectId || !toAccount(account).writesEnabled) return false
     const setting = (scope: string, scopeId: string) => {
       const row = db.prepare('SELECT enabled FROM connector_write_settings WHERE project_id=? AND scope=? AND scope_id=?').get(projectId, scope, scopeId)
       return row ? Number(row.enabled) === 1 : null
@@ -259,15 +312,41 @@ export function openConnectorLedger(
     }
   }
 
-  async function sendAndRecord(row: Row, payload: unknown, payloadJson: string): Promise<ConnectorOperation> {
+  function approvedTarget(request: ConnectorSendRequest, projectId: string) {
+    if (!host) throw Error('Connector host unavailable')
+    const target = host.resolveTarget({ ...request, projectId })
+    if (!target || typeof target.secretRef !== 'string' || typeof target.targetId !== 'string' ||
+      !target.secretRef.trim() || !target.targetId.trim()) throw Error('Connector write denied')
+    return { secretRef: target.secretRef, targetId: target.targetId }
+  }
+
+  async function sendAndRecord(row: Row, payload: unknown, payloadJson: string, approved?: { secretRef: string; targetId: string }): Promise<ConnectorOperation> {
     const operationId = String(row.operation_id)
     const projectId = String(row.project_id)
-    if (!sender) throw Error('Connector sender is not configured')
+    if (!host && !sender) throw Error('Connector sender is not configured')
     let outcome: ConnectorSendResult
+    sending.add(operationId)
     try {
-      outcome = await sender(makeRequest(row, payload, payloadJson, 1))
+      if (host) {
+        const current = accountRow(String(row.account_id))
+        if (!current || current.connector !== row.connector || current.account_ref !== row.account_ref ||
+          current.state !== 'active' || !writesAllowed(projectId, current) || digestOf(payloadJson) !== row.payload_digest) {
+          throw Error('Connector write denied')
+        }
+        const request = makeRequest(row, parseStoredJson(payloadJson), payloadJson, 1)
+        const target = approvedTarget(request, projectId)
+        if (!approved || target.secretRef !== approved.secretRef || target.targetId !== approved.targetId) throw Error('Connector target changed')
+        const { accountRef: _accountRef, ...message } = request
+        outcome = await boundedResult(() => host.send({
+          ...message, payload: parseStoredJson(payloadJson), projectId, secretRef: target.secretRef, targetId: target.targetId,
+        }))
+      } else {
+        outcome = await sender!(makeRequest(row, payload, payloadJson, 1))
+      }
     } catch {
       outcome = { status: 'unknown', result: null }
+    } finally {
+      sending.delete(operationId)
     }
     if (outcome && outcome.status === 'pending') {
       return toOperation(operationRow(operationId) ?? row, projectId)
@@ -302,13 +381,16 @@ export function openConnectorLedger(
     })
   }
 
-  return {
+  const ledger = {
     get readOnly() {
       return !compatible()
     },
 
     bindAccount(input: BindConnectorAccountInput): ConnectorAccount {
       const value = parseBindConnectorAccountInput(input)
+      if (host && (value.writesEnabled === true || host.ownsAccount({ ...value, writesEnabled: false }) !== true)) {
+        throw Error('Connector binding denied')
+      }
       const existing = transaction(false, () => accountRow(value.accountId))
       if (existing) {
         if (String(existing.project_id) !== value.projectId) {
@@ -323,7 +405,7 @@ export function openConnectorLedger(
           value.connector,
           value.projectId,
           value.accountRef,
-          value.writesEnabled === false ? 0 : 1,
+          host || value.writesEnabled === false ? 0 : 1,
           'active',
           at,
         )
@@ -363,6 +445,16 @@ export function openConnectorLedger(
       write(() => {
         const scope = value.accountId ? 'account' : value.connector ? 'connector' : 'global'
         const scopeId = value.accountId ?? value.connector ?? ''
+        if (host) {
+          if (host.authorizeSetting({ ...value }) !== true) throw Error('Connector setting denied')
+          if (value.accountId) {
+            const account = accountRow(value.accountId)
+            if (!account || account.project_id !== value.projectId || account.connector !== value.connector || account.state !== 'active') {
+              throw Error('Connector account mismatch')
+            }
+            db.prepare('UPDATE connector_accounts SET writes_enabled=? WHERE account_id=?').run(value.enabled ? 1 : 0, value.accountId)
+          }
+        }
         db.prepare(`
           INSERT INTO connector_write_settings(project_id, scope, scope_id, enabled, updated_at) VALUES(?, ?, ?, ?, ?)
           ON CONFLICT(project_id, scope, scope_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at
@@ -373,6 +465,7 @@ export function openConnectorLedger(
 
     setSchedulerEnabled(input: SetSchedulerEnabledInput): void {
       const value = parseSetSchedulerEnabledInput(input)
+      if (host && host.authorizeScheduler({ ...value }) !== true) throw Error('Scheduler setting denied')
       write(() => {
         db.prepare(`
           INSERT INTO scheduler_settings(project_id, enabled, updated_at) VALUES(?, ?, ?)
@@ -392,7 +485,8 @@ export function openConnectorLedger(
 
     async startWrite(input: ValidatedConnectorWriteInput | Record<string, unknown>): Promise<ConnectorOperation> {
       const value = parseStartConnectorWriteInput(input)
-      if (!sender) throw Error('Connector sender is not configured')
+      if (!ready) throw Error('Connector startup reconciliation required')
+      if (!sender && !host) throw Error('Connector sender is not configured')
       const account = transaction(false, () => accountRow(value.accountId))
       if (!account) deny(value.projectId, value.accountId, 'cross_account_denied', 'Connector account not found', { accountId: value.accountId })
       if (String(account.project_id) !== value.projectId) {
@@ -402,7 +496,16 @@ export function openConnectorLedger(
         deny(value.projectId, value.accountId, 'write_denied_disabled', 'Connector writes are disabled', { operationId: value.operationId })
       }
       const payloadDigest = digestOf(value.payloadJson)
+      const target = host ? approvedTarget({
+        operationId: value.operationId, accountId: value.accountId, accountRef: String(account.account_ref),
+        connector: String(account.connector), kind: value.kind, idempotencyKey: value.idempotencyKey,
+        payload: parseStoredJson(value.payloadJson), payloadJson: value.payloadJson, payloadDigest, attempt: 1,
+      }, value.projectId) : undefined
       const row = write(() => {
+        if (host) {
+          if (db.prepare("SELECT 1 FROM external_operations WHERE account_id=? AND state IN ('pending','unknown') AND payload_digest=?")
+            .get(value.accountId, payloadDigest)) throw Error('Connector operation requires manual verification')
+        }
         if (operationRow(value.operationId)) throw Error('Connector operation already exists')
         if (db.prepare('SELECT 1 FROM external_operations WHERE idempotency_key=?').get(value.idempotencyKey)) throw Error('Idempotency key already exists')
         const at = String(clock())
@@ -414,7 +517,7 @@ export function openConnectorLedger(
         audit(value.projectId, value.accountId, 'write_pending', { operationId: value.operationId, idempotencyKey: value.idempotencyKey })
         return operationRow(value.operationId) as Row
       })
-      return sendAndRecord(row, value.payload, value.payloadJson)
+      return sendAndRecord(row, value.payload, value.payloadJson, target)
     },
 
     async reconcilePending(input: ReconcileConnectorInput, query?: (request: Record<string, unknown>) => Promise<ConnectorSendResult> | ConnectorSendResult): Promise<ConnectorOperation[]> {
@@ -444,8 +547,18 @@ export function openConnectorLedger(
         const projectId = String(row.project_id)
         const request = makeRequest(row, parseStoredJson(row.payload_json), String(row.payload_json), Math.max(1, Number(row.attempt)))
         let outcome: ConnectorSendResult = { status: 'unknown' }
+        if (sending.has(operationId)) continue
         const check = query ?? reconciler
-        if (check) {
+        if (host) {
+          const lookup = host.lookup
+          const account = accountRow(request.accountId)
+          if (lookup && account?.state === 'active' && account.connector === request.connector && host.ownsAccount(storedAccount(account)) === true) {
+            outcome = await boundedResult(() => lookup.call(host, {
+              projectId, operationId, accountId: request.accountId, connector: request.connector,
+              idempotencyKey: request.idempotencyKey, payloadDigest: request.payloadDigest,
+            }))
+          }
+        } else if (check) {
           try {
             const candidate = await check(request)
             if (candidate && (candidate.status === 'confirmed' || candidate.status === 'failed')) outcome = candidate
@@ -464,6 +577,8 @@ export function openConnectorLedger(
           }
         }
         const next = write(() => {
+          const current = requireOwnedOperation(projectId, operationId)
+          if (current.state !== 'pending') return toOperation(current, projectId)
           const at = String(clock())
           db.prepare('UPDATE external_operations SET state=?, external_ref=?, result_json=?, reconciled_at=? WHERE operation_id=?').run(
             state,
@@ -482,29 +597,36 @@ export function openConnectorLedger(
 
     async manualRetry(input: ManualRetryConnectorInput): Promise<ConnectorOperation> {
       const value = parseManualRetryConnectorInput(input)
+      if (!ready) throw Error('Connector startup reconciliation required')
       const old = requireOwnedOperation(value.projectId, value.operationId)
       if (String(old.state) === 'pending') throw Error('Pending connector operation must be reconciled before retry')
       if (String(old.state) === 'confirmed') throw Error('Confirmed connector operation cannot be retried')
       const newOperationId = value.newOperationId ?? newId()
       const account = accountRow(String(old.account_id))
       if (!account) throw Error('Connector account not found')
-      if (!sender) throw Error('Connector sender is not configured')
+      if (!sender && !host) throw Error('Connector sender is not configured')
       if (String(account.state) !== 'active' || !writesAllowed(value.projectId, account)) {
         deny(value.projectId, String(old.account_id), 'write_denied_disabled', 'Connector writes are disabled', { operationId: value.operationId })
       }
       const at = String(clock())
       const idempotencyKey = 'retry.' + newOperationId
+      const target = host ? approvedTarget(makeRequest(
+        { ...old, operation_id: newOperationId, idempotency_key: idempotencyKey },
+        parseStoredJson(old.payload_json), String(old.payload_json), 1,
+      ), value.projectId) : undefined
       write(() => {
         if (operationRow(newOperationId)) throw Error('Connector operation already exists')
+        if (host && (account.connector !== old.connector || digestOf(String(old.payload_json)) !== old.payload_digest ||
+          host.verifyManualRetry(toOperation(old, value.projectId), newOperationId) !== true)) throw Error('Manual retry denied')
         db.prepare(`
           INSERT INTO external_operations
           (operation_id, account_id, connector, kind, idempotency_key, payload_digest, payload_json, intent_at, attempt, state, external_ref, result_json, reconciled_at)
           VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', NULL, NULL, NULL)
-        `).run(newOperationId, String(old.account_id), String(old.connector), String(old.kind), idempotencyKey, String(old.payload_digest), JSON.stringify(parseStoredJson(old.payload_json)), at)
+        `).run(newOperationId, String(old.account_id), String(old.connector), String(old.kind), idempotencyKey, String(old.payload_digest), String(old.payload_json), at)
         audit(value.projectId, String(old.account_id), 'manual_retry', { operationId: newOperationId, previousOperationId: value.operationId })
       })
       const row = operationRow(newOperationId) as Row
-      return sendAndRecord(row, parseStoredJson(old.payload_json), String(old.payload_json))
+      return sendAndRecord(row, parseStoredJson(old.payload_json), String(old.payload_json), target)
     },
 
     operations(input: ConnectorOperationsInput): ConnectorOperation[] {
@@ -604,4 +726,19 @@ export function openConnectorLedger(
       })
     },
   }
+  async function reconcileStartup(): Promise<boolean> {
+    if (!host) return true
+    if (!compatible()) return false
+    try {
+      const projects = db.prepare(`SELECT DISTINCT a.project_id FROM external_operations o
+        JOIN connector_accounts a ON a.account_id=o.account_id WHERE o.state='pending'`).all()
+      for (const project of projects) await ledger.reconcilePending({ projectId: String(project.project_id) })
+      ready = !db.prepare("SELECT 1 FROM external_operations WHERE state='pending' LIMIT 1").get()
+      return ready
+    } catch {
+      return false
+    }
+  }
+
+  return Object.assign(ledger, { startup: reconcileStartup() })
 }

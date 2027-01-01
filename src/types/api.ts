@@ -3,12 +3,49 @@
  * webview attribute must match the main process's will-attach-webview gate
  * exactly, or webview attach is silently blocked.
  */
+import type { Capability, CapabilityLock } from '../../research/tauri-spike/contracts/plugins/packages'
+import type { ProjectArtifactRequest, ProjectArtifactResponse } from '../../research/tauri-spike/contracts/plugins/project-artifacts'
 import type { HeadlessProvider, TerminalAgent } from '../../research/tauri-spike/contracts/plugins/providers'
+import type { ProjectGrantRequest, ProjectReply, StaticPackageRequest } from '../../research/tauri-spike/contracts/plugins/static-packages'
 import type { CodingActivity, CodingMessage } from './coding'
 import type { ScheduledTaskRecord } from './scheduled-tasks'
 import type { UsageQuery, UsageResult } from './usage'
 
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
+
+export interface ProjectGrantResults {
+  request: { grantId: string; expiresAt: number }
+  revoke: { revoked: true }
+}
+
+type StaticDiff = { bound: string[]; removed: string[]; retained: string[] }
+type StaticIdentity = { sourceId: 'aio'; publisher: string; id: string; version: string; digest: string }
+type StaticDegraded = Array<Capability & { consumer: string }>
+type StaticText<K extends 'panel' | 'command' | 'skill'> = {
+  kind: K; key: string; digest: string; text: string; epoch: number
+}
+
+export interface StaticPackageResults {
+  preview: {
+    planId: string; epoch: number; diff: StaticDiff; repair: boolean
+    locks: CapabilityLock[]; degraded: StaticDegraded; expiresAt: number
+  } & Partial<StaticIdentity & { permissions: never[] }>
+  apply: StaticDiff & { epoch: number }
+  status: { state: 'committed'; epoch: number } | { state: 'unknown' }
+  list: {
+    epoch: number
+    items: Array<StaticIdentity & {
+      handle: string; key: string; kind: 'panel' | 'command' | 'skill'; contributionId: string; degraded: StaticDegraded
+    }>
+    next?: string
+  }
+  openPanel: StaticText<'panel'>
+  runCommand: StaticText<'command'> & { auditId: string }
+  readSkill: StaticText<'skill'>
+}
+
+export type PluginProjectInvalidation = { projectId: string }
+export type StaticPackagesChanged = PluginProjectInvalidation & { epoch: number }
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type WorkspaceView = 'memory' | 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
@@ -1691,6 +1728,14 @@ export interface PrimeWorkApi {
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
+    projectGrants?<R extends ProjectGrantRequest>(input: R): Promise<ProjectReply<ProjectGrantResults[R['action']]>>
+    staticPackages?<R extends StaticPackageRequest>(input: R): Promise<ProjectReply<StaticPackageResults[R['action']]>>
+    projectArtifacts?<R extends ProjectArtifactRequest>(input: R): Promise<ProjectArtifactResponse<R['action']>>
+    onProjectGrantsInvalidated?(callback: (event: PluginProjectInvalidation) => void): () => void
+    onStaticPackagesChanged?(callback: (event: StaticPackagesChanged) => void): () => void
+    onStaticPackagesInvalidated?(callback: () => void): () => void
+    onProjectArtifactsChanged?(callback: (event: PluginProjectInvalidation) => void): () => void
+    onProjectArtifactsInvalidated?(callback: (event: PluginProjectInvalidation) => void): () => void
     cancelReview?(input: { projectId: string, projectPath: string, requestId: string }): Promise<boolean>
     review?(input: { projectId: string, projectPath: string, requestId?: string }): Promise<{
       truncated: boolean
