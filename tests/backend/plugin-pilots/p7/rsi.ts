@@ -309,6 +309,15 @@ function invalidInputResult(manualTurnId = ''): RsiResult {
   }
 }
 
+function sanitizedManualTurnId(input: unknown): string {
+  if (!input || typeof input !== 'object') return ''
+  const value = input as { manualTurnId?: unknown; failureSet?: { holdout?: { sentinel?: unknown } } }
+  if (!isNonEmptyText(value.manualTurnId)) return ''
+  const sentinel = value.failureSet?.holdout?.sentinel
+  if (isNonEmptyText(sentinel) && value.manualTurnId.includes(sentinel)) return ''
+  return value.manualTurnId
+}
+
 function scrubLeakage(result: RsiResult, sentinel: string | undefined): RsiResult {
   if (!isNonEmptyText(sentinel) || !JSON.stringify(result).includes(sentinel)) return result
   const fallback: RsiResult = {
@@ -337,7 +346,7 @@ function scrubLeakage(result: RsiResult, sentinel: string | undefined): RsiResul
  * decisions. Project-bound callers must go through createRsiPilot().
  */
 export function evaluateRsi(input: RsiInput): RsiResult {
-  if (!validateInput(input)) return invalidInputResult(isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : '')
+  if (!validateInput(input)) return invalidInputResult(sanitizedManualTurnId(input))
 
   const frozenProtocolDigest = protocolDigest(input.protocol)
   const computedCandidateDigest = candidateDigest(input.candidate.diffText)
@@ -640,7 +649,7 @@ export function createRsiPilot(store: RsiStore, options: RsiPilotOptions) {
 
   function hypothesize(project: string, input: RsiInput): RsiTurnResult {
     gate(project)
-    const turnId = isNonEmptyText(input?.manualTurnId) ? input.manualTurnId : ''
+    const turnId = sanitizedManualTurnId(input)
     const result = evaluateRsi(input)
     const dispatchCount = result.stopReason === 'invalid_input' ? 0 : 1
     if (turnId && result.manualTurnId === turnId) {

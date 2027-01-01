@@ -495,6 +495,55 @@ it('reopens existing drafts without dispatching or promoting and still gates by 
   })
 })
 
+it('sanitizes holdout sentinel from invalid manual turn ids and skips persistence', () => {
+  const sentinelInput = makeInput()
+  sentinelInput.manualTurnId = `turn-${HOLDOUT_SENTINEL}`
+  sentinelInput.protocol = { ...sentinelInput.protocol, budget: 0 }
+  const direct = evaluateRsi(sentinelInput)
+  expect(direct.stopReason).toBe('invalid_input')
+  expect(direct.decision).toBe('frozen_rejected')
+  expect(direct.manualTurnId).toBe('')
+  expect(JSON.stringify(direct)).not.toContain(HOLDOUT_SENTINEL)
+
+  withTempDatabase((path) => {
+    const project = 'synthetic-rsi-invalid-sentinel'
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([rsiDigest]))
+      store.apply(project, { bind: [manifest] })
+      const pilot = createRsiPilot(store, { db })
+      const turn = pilot.hypothesize(project, sentinelInput)
+      expect(turn.stopReason).toBe('invalid_input')
+      expect(turn.dispatchCount).toBe(0)
+      expect(turn.manualTurnId).toBe('')
+      expect(JSON.stringify(turn)).not.toContain(HOLDOUT_SENTINEL)
+      expect(db.prepare('SELECT * FROM rsi_drafts WHERE project = ?').all(project)).toEqual([])
+      expect(db.prepare('SELECT * FROM rsi_dispatch_ledger WHERE project = ?').all(project)).toEqual([])
+
+      const normalInvalid = makeInput()
+      normalInvalid.manualTurnId = 'synthetic-rsi-invalid-normal-turn'
+      normalInvalid.protocol = { ...normalInvalid.protocol, threshold: -1 }
+      const directNormal = evaluateRsi(normalInvalid)
+      expect(directNormal.stopReason).toBe('invalid_input')
+      expect(directNormal.manualTurnId).toBe('synthetic-rsi-invalid-normal-turn')
+      const normalTurn = pilot.hypothesize(project, normalInvalid)
+      expect(normalTurn.stopReason).toBe('invalid_input')
+      expect(normalTurn.reused).toBe(false)
+      expect(normalTurn.dispatchCount).toBe(0)
+      expect(normalTurn.manualTurnId).toBe('synthetic-rsi-invalid-normal-turn')
+      const persisted = pilot.resume(project).records
+      expect(persisted).toHaveLength(1)
+      expect(persisted[0].manualTurnId).toBe('synthetic-rsi-invalid-normal-turn')
+      const repeatNormal = pilot.hypothesize(project, normalInvalid)
+      expect(repeatNormal.reused).toBe(true)
+      expect(repeatNormal.dispatchCount).toBe(0)
+      expect(repeatNormal.stopReason).toBe('invalid_input')
+    } finally {
+      db.close()
+    }
+  })
+})
+
 it('binds persisted draft digests to project, manual turn and row content', () => {
   withTempDatabase((path) => {
     const alpha = 'synthetic-rsi-bound-alpha'
