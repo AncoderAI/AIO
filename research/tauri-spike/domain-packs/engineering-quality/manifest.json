@@ -1,0 +1,38 @@
+{
+  "publisher": "aio",
+  "id": "engineering-quality",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "traceability",
+      "kind": "skill",
+      "entry": "冻结需求与设计、测试工作产品及基线，逐条列出 satisfies/verifiedBy 关系、断链、受影响项与复核建议，仅供人工复核差距。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "inspect",
+      "kind": "command",
+      "entry": "查看工程与质量复核说明：区分生成用例与实际通过、需求覆盖与代码覆盖，不生成正式评级、安全认证或放行结论。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "gap-matrix",
+      "kind": "panel",
+      "entry": "只读核对表：工作产品 ID、关系边、缺口与断链、影响范围、复核建议与签核适用性。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}
