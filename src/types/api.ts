@@ -6,7 +6,6 @@
 import type { Capability, CapabilityLock } from '../../research/tauri-spike/contracts/plugins/packages'
 import type { ProjectArtifactRequest, ProjectArtifactResponse } from '../../research/tauri-spike/contracts/plugins/project-artifacts'
 import type { HeadlessProvider, TerminalAgent } from '../../research/tauri-spike/contracts/plugins/providers'
-import type { ProjectGrantRequest, ProjectReply, StaticPackageRequest } from '../../research/tauri-spike/contracts/plugins/static-packages'
 import type { GrantedScope, ProjectGrantRequest, ProjectReply, StaticPackageRequest } from '../../research/tauri-spike/contracts/plugins/static-packages'
 import type { CodingActivity, CodingMessage } from './coding'
 import type { ScheduledTaskRecord } from './scheduled-tasks'
