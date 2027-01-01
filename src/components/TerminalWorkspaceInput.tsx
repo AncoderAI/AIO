@@ -196,19 +196,19 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
       }}
     />
     {sending ? <div className="terminal-workspace-input__status" role="status">
-      <span>{t(cancelling ? 'dualWorkspace.terminal.cancelling' : 'dualWorkspace.terminal.waitingToSend')}</span>
+      <span title={t(cancelling ? 'dualWorkspace.terminal.cancelling' : 'dualWorkspace.terminal.waitingToSend')}>{t(cancelling ? 'dualWorkspace.terminal.cancelling' : 'dualWorkspace.terminal.waitingToSend')}</span>
       {canCancelSubmission ? <button type="button" disabled={cancelling} onClick={() => {
         inFlight.current.get(submissionTarget)?.abort()
         updateSendingTargets()
       }}>{t('common.cancel')}</button> : null}
     </div> : notSent || cancelled || uncertain ? <div className="terminal-workspace-input__status" role="status">
-      {cancelled ? <span>{t('dualWorkspace.terminal.submissionCancelled')}</span>
+      {cancelled ? <span title={t('dualWorkspace.terminal.submissionCancelled')}>{t('dualWorkspace.terminal.submissionCancelled')}</span>
         : <details className="terminal-workspace-input__diagnostic">
-          <summary>{t(uncertain ? 'dualWorkspace.terminal.submissionUnknown' : 'dualWorkspace.terminal.notSent')}</summary>
+          <summary title={t(uncertain ? 'dualWorkspace.terminal.submissionUnknown' : 'dualWorkspace.terminal.notSent')}>{t(uncertain ? 'dualWorkspace.terminal.submissionUnknown' : 'dualWorkspace.terminal.notSent')}</summary>
           <p>{error}</p>
         </details>}
       {uncertain ? <button type="button" onClick={() => setTargetError(submissionTarget, '')}>{t('dualWorkspace.terminal.confirmChecked')}</button> : null}
-    </div> : error ? <p className="terminal-workspace-input__error" role="alert">{error}</p> : null}
+    </div> : error ? <p className="terminal-workspace-input__error composer-notice" role="alert" title={error}>{error.replace(/\s+/g, ' ')}</p> : null}
     <div className="terminal-workspace-input__controls">
       <MenuSelect
         compact

@@ -1,3 +1,4 @@
+import { ComposerNotice } from './ComposerNotice'
 import { type OverviewAction, ProjectBotOverviewView } from './ProjectBotOverviewView'
 import { PROVIDER_NAMES } from '@/lib/headless-provider-names'
 import { ProjectDependencyGraph, type ProjectDependencyTask } from './ProjectDependencyGraph'
@@ -2474,48 +2475,47 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
     </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
-      {scope?.recoveryWarning && <p className="headless-bot-workspace__hint" role="status">{scope.recoveryWarning}</p>}
-      {onRecoverWorktree && <p className="headless-bot-workspace__hint" role="status">
-        {t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend')}
-      </p>}
       {skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
       <SelectedSkillChips skills={scope?.selectedSkills ?? []} locale={locale} onRemove={(index) => {
         if (key) patch(key, (current) => ({ ...current, selectedSkills: current.selectedSkills?.filter((_, itemIndex) => itemIndex !== index) }))
         onDraftContentChange?.(Boolean(scope?.draft.trim() || scope?.images?.length || (scope?.selectedSkills?.length ?? 0) > 1))
       }} />
-      {scope?.handoffConflict && (handoffRequest || handoff?.awaitingFirstTurn) ? <p role="status">{locale === 'zh-CN'
-        ? '已有交接正在处理，请在交接完成后再选择其他 Agent。'
-        : 'A handoff is already pending. Wait for it to finish before selecting another Agent.'}</p> : null}
-      {handoffRequest ? <p className="headless-bot-workspace__hint" role="status">
-        {handoffProviders?.includes(handoffRequest.target)
-          ? locale === 'zh-CN'
-            ? `将在当前轮次结束后交接给 ${agentName(handoffRequest.target)}。`
-            : `Handoff to ${agentName(handoffRequest.target)} is queued for the next turn.`
-          : locale === 'zh-CN'
-            ? `等待 ${agentName(handoffRequest.target)} 恢复后交接，待发送输入会留在队列中。`
-            : `Waiting for ${agentName(handoffRequest.target)} to become available. Pending input stays queued.`}
-      </p> : handoff ? <p className="headless-bot-workspace__hint" role="status">
-        {locale === 'zh-CN'
-          ? `${switchingProvider ? '正在交接给' : '已交接给'} ${agentName(handoff.target)}。`
-          : `${switchingProvider ? 'Handing off to' : 'Handed off to'} ${agentName(handoff.target)}.`}
-      </p> : null}
-      {running && scope.job?.pluginId === 'omp' && !scope.job.text.trim() ? <p className="headless-bot-workspace__hint" aria-live="polite">
-        {locale === 'zh-CN' ? 'OMP 正在执行，尚未返回正文。' : 'OMP is running. No text response yet.'}
-        {scope.job.tools?.length ? (locale === 'zh-CN'
-          ? ` 最近调用：${scope.job.tools.at(-1)?.name}`
-          : ` Latest tool: ${scope.job.tools.at(-1)?.name}`) : null}
-      </p> : null}
-      {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
-      {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
-      {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
-      {preparationError ? <p className="headless-bot-workspace__error" role="alert">{preparationError}</p> : null}
-      {!preparing && !preparationError && (!projectId || !cwd) ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
-      {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">
-        {role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}
-        {unavailableDetail ? `（${unavailableDetail}）` : ''}
-        {locale === 'zh-CN' ? '输入会保留在队列中，恢复后自动发送。' : 'Your input stays queued and sends when the agent is available again.'}
-      </p> : null}
-      {!canContinue ? <p className="headless-bot-workspace__hint">{locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'}</p> : null}
+      <ComposerNotice
+        errorClass="headless-bot-workspace__error"
+        hintClass="headless-bot-workspace__hint"
+        errors={[actionError?.key === key && actionError?.message, scope?.error !== CLAUDE_TURN_TIMEOUT_MESSAGE && scope?.error, preparationError]}
+        hints={[
+          scope?.recoveryWarning,
+          scope?.handoffConflict && (handoffRequest || handoff?.awaitingFirstTurn) && (locale === 'zh-CN'
+            ? '已有交接正在处理，请在交接完成后再选择其他 Agent。'
+            : 'A handoff is already pending. Wait for it to finish before selecting another Agent.'),
+          !preparing && !preparationError && (!projectId || !cwd) && (role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject),
+          !available && choice !== 'none' && [
+            role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable,
+            unavailableDetail ? `（${unavailableDetail}）` : '',
+            locale === 'zh-CN' ? '输入会保留在队列中，恢复后自动发送。' : 'Your input stays queued and sends when the agent is available again.',
+          ].join(''),
+          !canContinue && (locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'),
+          onRecoverWorktree && t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend'),
+          scope?.waitingForWorktree && t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree'),
+          running && scope.job?.pluginId === 'omp' && !scope.job.text.trim() && [
+            locale === 'zh-CN' ? 'OMP 正在执行，尚未返回正文。' : 'OMP is running. No text response yet.',
+            scope.job.tools?.length ? (locale === 'zh-CN'
+              ? ` 最近调用：${scope.job.tools.at(-1)?.name}`
+              : ` Latest tool: ${scope.job.tools.at(-1)?.name}`) : '',
+          ].join(''),
+          handoffRequest ? handoffProviders?.includes(handoffRequest.target)
+            ? locale === 'zh-CN'
+              ? `将在当前轮次结束后交接给 ${agentName(handoffRequest.target)}。`
+              : `Handoff to ${agentName(handoffRequest.target)} is queued for the next turn.`
+            : locale === 'zh-CN'
+              ? `等待 ${agentName(handoffRequest.target)} 恢复后交接，待发送输入会留在队列中。`
+              : `Waiting for ${agentName(handoffRequest.target)} to become available. Pending input stays queued.`
+            : handoff && (locale === 'zh-CN'
+              ? `${switchingProvider ? '正在交接给' : '已交接给'} ${agentName(handoff.target)}。`
+              : `${switchingProvider ? 'Handing off to' : 'Handed off to'} ${agentName(handoff.target)}.`),
+        ]}
+      />
       {scope?.images?.length ? <div className="headless-image-strip" aria-label={t('composer.attachments.aria')}>
         {scope.images.map((image) => <ImagePreview key={image.id} image={image} onRemove={() => {
           if (!composing.current) onDraftContentChange?.(Boolean(scope.draft.trim() || scope.selectedSkills?.length || scope.images?.some((item) => item.id !== image.id)))

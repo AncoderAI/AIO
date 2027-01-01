@@ -3,6 +3,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ComposerNotice } from '../../src/components/ComposerNotice'
+import { readFileSync } from 'node:fs'
 import { Composer } from '../../src/components/Composer'
 import type { GitWorktree } from '../../src/types/api'
 
@@ -61,6 +63,22 @@ describe('composer long-run send intercept', () => {
   afterEach(() => {
     act(() => root.unmount())
     container.remove()
+  })
+
+  it('keeps errors first and all notice text available in a narrow composer', async () => {
+    const error = 'Failed\r\n' + 'x'.repeat(500)
+    await act(async () => root.render(<div style={{ width: 120 }}>
+      <style>{readFileSync('src/styles/composer.css', 'utf8')}</style>
+      <ComposerNotice errorClass="composer-attachment-error" hintClass="field-help" errors={[error, error]} hints={['Hint']} />
+    </div>))
+    const notice = container.querySelector<HTMLElement>('[role="alert"]')!
+    expect(notice.title).toBe(error + '\nHint')
+    expect(notice.textContent).toBe(error.replace('\r\n', ' ') + ' · Hint')
+    const style = getComputedStyle(notice)
+    expect(style.whiteSpace).toBe('nowrap')
+    expect(style.overflow).toBe('hidden')
+    expect(style.textOverflow).toBe('ellipsis')
+    expect(style.minWidth).toBe('0px')
   })
 
   it('opens the long-run panel instead of sending when the draft asks to start a long-run', async () => {

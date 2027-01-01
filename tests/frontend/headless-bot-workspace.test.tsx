@@ -322,7 +322,17 @@ describe('HeadlessBotWorkspace', () => {
     expect(moved.prompt).toContain('Codex progress')
     expect(moved.prompt).toContain('/handoff omp continue with the fix')
     expect(moved.prompt).not.toContain('Queued for later')
-    expect(container.textContent).toContain('OMP is running. No text response yet.')
+    const tool = 'bash\r\n' + 'x'.repeat(500)
+    await act(async () => pending.get('job-omp-1')!.update?.({
+      id: 'job-omp-1', pluginId: 'omp', status: 'running', text: '', tools: [{ id: 'tool', name: tool, status: 'running' }],
+    }))
+    const notices = input.form!.querySelectorAll<HTMLElement>('[role="status"], [role="alert"]')
+    expect(notices).toHaveLength(1)
+    expect(notices[0].classList.contains('composer-notice')).toBe(true)
+    expect(notices[0].textContent).toMatch(/^OMP is running. No text response yet. Latest tool: bash x/)
+    expect(notices[0].textContent).not.toMatch(/[\r\n]/)
+    expect(notices[0].title).toContain(tool)
+    expect(notices[0].title).toContain('Handed off to OMP')
     expect(container.querySelector('[data-testid="headless-bot-input"]')).toBe(input)
     expect(input.value).toBe('Unsent draft')
     expect(container.textContent).not.toContain('[AIO Bot handoff]')
@@ -815,7 +825,7 @@ describe('HeadlessBotWorkspace', () => {
     run.mockImplementation(succeed)
     await act(async () => vi.advanceTimersByTimeAsync(1_000))
     expect(run.mock.calls.length).toBe(attempts + 1)
-    expect(container.querySelector('[role="status"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('OMP is running. No text response yet.')
   })
 
   it('distinguishes a starting session worktree from a running turn', async () => {
@@ -828,7 +838,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="status"]')?.textContent).toContain('Preparing this session worktree')
     await act(async () => vi.advanceTimersByTimeAsync(2_000))
     expect(run).toHaveBeenCalledTimes(2)
-    expect(container.querySelector('[role="status"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('OMP is running. No text response yet.')
   })
 
   it.each([

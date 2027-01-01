@@ -1,3 +1,4 @@
+import { ComposerNotice } from './ComposerNotice'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Plus } from 'lucide-react'
@@ -504,8 +505,8 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, skil
         </div>
       </div>
       <form className="coding-cli-composer" onSubmit={submit}>
-        {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
-        {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
+        <ComposerNotice errorClass="coding-cli-panel__error" hintClass="coding-cli-composer__hint"
+          errors={[requestError]} hints={[!cwd && copy.noProject]} />
         {onSendToTerminal && skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
         <textarea ref={promptRef} value={prompt} onChange={(event) => {
           setPrompt(event.target.value)
