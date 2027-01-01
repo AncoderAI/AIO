@@ -1,0 +1,598 @@
+import { createHash, randomUUID } from 'node:crypto'
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import {
+  type BindConnectorAccountInput,
+  type ConnectorAccount,
+  type ConnectorAuditEvent,
+  type ConnectorAuditInput,
+  type ConnectorAuditKind,
+  type ConnectorLedgerExport,
+  type ConnectorOperation,
+  type ConnectorOperationRef,
+  type ConnectorOperationState,
+  type ConnectorOperationsInput,
+  type ConnectorSender,
+  type ConnectorSendResult,
+  canonicalJson,
+  type ManualRetryConnectorInput,
+  parseBindConnectorAccountInput,
+  parseConnectorAccountListInput,
+  parseConnectorAuditInput,
+  parseConnectorExportInput,
+  parseConnectorOperationRef,
+  parseConnectorOperationsInput,
+  parseManualRetryConnectorInput,
+  parseReconcileConnectorInput,
+  parseSetConnectorWritesInput,
+  parseSetSchedulerEnabledInput,
+  parseStartConnectorWriteInput,
+  parseUnbindConnectorAccountInput,
+  type ReconcileConnectorInput,
+  type SetConnectorWritesInput,
+  type SetSchedulerEnabledInput,
+  type UnbindConnectorAccountInput,
+  type ValidatedConnectorWriteInput,
+} from '../../contracts/plugins/platform-workflows'
+
+const schema = `
+  CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER);
+  INSERT INTO catalog VALUES(1, 1, 1);
+  CREATE TABLE connector_accounts(
+    account_id TEXT PRIMARY KEY,
+    connector TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    account_ref TEXT NOT NULL,
+    writes_enabled INTEGER NOT NULL CHECK(writes_enabled IN (0, 1)),
+    state TEXT NOT NULL CHECK(state IN ('active','revoked')),
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX connector_account_project ON connector_accounts(project_id, account_id);
+  CREATE TABLE external_operations(
+    operation_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES connector_accounts(account_id),
+    connector TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    payload_digest TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    intent_at TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK(state IN ('pending','confirmed','failed','unknown')),
+    external_ref TEXT,
+    result_json TEXT,
+    reconciled_at TEXT
+  );
+  CREATE INDEX external_operation_account ON external_operations(account_id, state);
+  CREATE TABLE connector_audit(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    account_id TEXT,
+    kind TEXT NOT NULL,
+    at TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+  );
+  CREATE TABLE connector_write_settings(
+    project_id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('global','connector','account')),
+    scope_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, scope, scope_id)
+  );
+  CREATE TABLE scheduler_settings(
+    project_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+    updated_at TEXT NOT NULL
+  );
+`
+
+type Row = Record<string, unknown>
+
+function digestOf(canonical: string) {
+  return createHash('sha256').update(canonical, 'utf8').digest('hex')
+}
+
+function parseStoredJson(value: unknown): unknown {
+  if (value === null || value === undefined) return null
+  try {
+    return JSON.parse(String(value))
+  } catch {
+    throw Error('Corrupt connector ledger')
+  }
+}
+
+export function openConnectorLedger(
+  db: DatabaseSync,
+  options: { now?: () => string; sender?: ConnectorSender; reconcile?: (request: Record<string, unknown>) => Promise<ConnectorSendResult> | ConnectorSendResult; id?: () => string } = {},
+) {
+  const clock = options.now ?? (() => new Date().toISOString())
+  const newId = options.id ?? (() => randomUUID())
+  const sender = options.sender
+  const reconciler = options.reconcile
+
+  function transaction<T>(write: boolean, fn: () => T): T {
+    db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
+    try {
+      const result = fn()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  const empty = () => !db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()
+  if (empty())
+    transaction(true, () => {
+      if (empty()) db.exec(schema)
+    })
+
+  function compatible() {
+    try {
+      const rows = db.prepare('SELECT format, min_writer, committed FROM catalog').all()
+      return rows.length === 1 && rows[0].format === 1 && rows[0].min_writer === 1 && rows[0].committed === 1
+    } catch {
+      return false
+    }
+  }
+
+  function guard() {
+    if (!compatible()) throw Error('Connector catalog is read-only')
+  }
+
+  function write<T>(fn: () => T) {
+    guard()
+    return transaction(true, () => {
+      guard()
+      return fn()
+    })
+  }
+
+  function audit(projectId: string, accountId: string | null, kind: ConnectorAuditKind, detail: unknown) {
+    const detailJson = canonicalJson(detail)
+    if (utf8BytesSafe(detailJson) > 8 * 1024) throw Error('Connector audit detail is too large')
+    db.prepare('INSERT INTO connector_audit(project_id, account_id, kind, at, detail_json) VALUES(?, ?, ?, ?, ?)').run(projectId, accountId, kind, String(clock()), detailJson)
+  }
+
+  function utf8BytesSafe(value: string) {
+    return Buffer.byteLength(value, 'utf8')
+  }
+
+  function deny(projectId: string, accountId: string | null, kind: ConnectorAuditKind, message: string, detail: unknown): never {
+    write(() => audit(projectId, accountId, kind, detail))
+    throw Error(message)
+  }
+
+  function accountRow(accountId: string): Row | null {
+    return (db.prepare('SELECT * FROM connector_accounts WHERE account_id=?').get(accountId) as Row | undefined) ?? null
+  }
+
+  function toAccount(row: Row): ConnectorAccount {
+    return {
+      accountId: String(row.account_id),
+      connector: String(row.connector),
+      projectId: String(row.project_id),
+      accountRef: String(row.account_ref),
+      writesEnabled: Number(row.writes_enabled) === 1,
+      state: String(row.state) as ConnectorAccount['state'],
+      createdAt: String(row.created_at),
+    }
+  }
+
+  function toOperation(row: Row, projectId: string): ConnectorOperation {
+    return {
+      operationId: String(row.operation_id),
+      accountId: String(row.account_id),
+      connector: String(row.connector),
+      projectId,
+      kind: String(row.kind),
+      idempotencyKey: String(row.idempotency_key),
+      payloadDigest: String(row.payload_digest),
+      intentAt: String(row.intent_at),
+      attempt: Number(row.attempt),
+      state: String(row.state) as ConnectorOperationState,
+      externalRef: row.external_ref === null ? null : String(row.external_ref),
+      result: parseStoredJson(row.result_json),
+      resultJson: row.result_json === null ? null : String(row.result_json),
+      reconciledAt: row.reconciled_at === null ? null : String(row.reconciled_at),
+    }
+  }
+
+  function operationRow(operationId: string): Row | null {
+    return (
+      (db
+        .prepare(`
+      SELECT o.*, a.project_id AS project_id, a.account_ref AS account_ref
+      FROM external_operations o JOIN connector_accounts a ON a.account_id = o.account_id
+      WHERE o.operation_id=?
+    `)
+        .get(operationId) as Row | undefined) ?? null
+    )
+  }
+
+  function requireOwnedOperation(projectId: string, operationId: string): Row {
+    const row = operationRow(operationId)
+    if (!row) throw Error('Connector operation not found')
+    if (String(row.project_id) !== projectId) {
+      deny(projectId, String(row.account_id), 'cross_project_denied', 'Cross-project connector access denied', { operationId })
+    }
+    return row
+  }
+
+  function writesAllowed(projectId: string, account: Row): boolean {
+    if (Number(account.writes_enabled) !== 1) return false
+    const setting = (scope: string, scopeId: string) => {
+      const row = db.prepare('SELECT enabled FROM connector_write_settings WHERE project_id=? AND scope=? AND scope_id=?').get(projectId, scope, scopeId)
+      return row ? Number(row.enabled) === 1 : null
+    }
+    const accountSetting = setting('account', String(account.account_id))
+    if (accountSetting === false) return false
+    const connectorSetting = setting('connector', String(account.connector))
+    if (connectorSetting === false) return false
+    const globalSetting = setting('global', '')
+    if (globalSetting === false) return false
+    return true
+  }
+
+  function makeRequest(row: Row, payload: unknown, payloadJson: string, attempt: number) {
+    return {
+      operationId: String(row.operation_id),
+      accountId: String(row.account_id),
+      connector: String(row.connector),
+      accountRef: String(row.account_ref),
+      kind: String(row.kind),
+      idempotencyKey: String(row.idempotency_key),
+      payload,
+      payloadJson,
+      payloadDigest: String(row.payload_digest),
+      attempt,
+    }
+  }
+
+  async function sendAndRecord(row: Row, payload: unknown, payloadJson: string): Promise<ConnectorOperation> {
+    const operationId = String(row.operation_id)
+    const projectId = String(row.project_id)
+    if (!sender) throw Error('Connector sender is not configured')
+    let outcome: ConnectorSendResult
+    try {
+      outcome = await sender(makeRequest(row, payload, payloadJson, 1))
+    } catch {
+      outcome = { status: 'unknown', result: null }
+    }
+    if (outcome && outcome.status === 'pending') {
+      return toOperation(operationRow(operationId) ?? row, projectId)
+    }
+    const status: ConnectorOperationState = outcome?.status === 'confirmed' ? 'confirmed' : outcome?.status === 'failed' ? 'failed' : 'unknown'
+    if (status === 'confirmed' && (!outcome.externalRef || typeof outcome.externalRef !== 'string')) {
+      // A confirmed result needs a reversible external reference.
+      return finalize(row, 'unknown', null, outcome?.result ?? null, 'write_unknown')
+    }
+    return finalize(row, status, outcome?.externalRef ?? null, outcome?.result ?? null, status === 'confirmed' ? 'write_confirmed' : status === 'failed' ? 'write_failed' : 'write_unknown')
+  }
+
+  function finalize(row: Row, state: ConnectorOperationState, externalRef: string | null, result: unknown, auditKind: ConnectorAuditKind): ConnectorOperation {
+    const operationId = String(row.operation_id)
+    const projectId = String(row.project_id)
+    let resultJson: string | null = null
+    if (result !== null && result !== undefined) {
+      try {
+        resultJson = canonicalJson(result)
+      } catch {
+        resultJson = null
+      }
+    }
+    return write(() => {
+      const at = String(clock())
+      db.prepare(`
+        UPDATE external_operations SET state=?, attempt=?, external_ref=?, result_json=?, reconciled_at=?
+        WHERE operation_id=?
+      `).run(state, Math.max(1, Number(row.attempt)), externalRef, resultJson, state === 'confirmed' || state === 'failed' || state === 'unknown' ? at : null, operationId)
+      audit(projectId, String(row.account_id), auditKind, { operationId })
+      return toOperation(operationRow(operationId) ?? row, projectId)
+    })
+  }
+
+  return {
+    get readOnly() {
+      return !compatible()
+    },
+
+    bindAccount(input: BindConnectorAccountInput): ConnectorAccount {
+      const value = parseBindConnectorAccountInput(input)
+      const existing = transaction(false, () => accountRow(value.accountId))
+      if (existing) {
+        if (String(existing.project_id) !== value.projectId) {
+          deny(value.projectId, value.accountId, 'cross_project_denied', 'Cross-project connector account access denied', { accountId: value.accountId })
+        }
+        throw Error('Connector account already exists')
+      }
+      return write(() => {
+        const at = String(clock())
+        db.prepare('INSERT INTO connector_accounts VALUES(?, ?, ?, ?, ?, ?, ?)').run(
+          value.accountId,
+          value.connector,
+          value.projectId,
+          value.accountRef,
+          value.writesEnabled === false ? 0 : 1,
+          'active',
+          at,
+        )
+        audit(value.projectId, value.accountId, 'account_bound', { connector: value.connector })
+        return toAccount(accountRow(value.accountId) as Row)
+      })
+    },
+
+    unbindAccount(input: UnbindConnectorAccountInput): ConnectorAccount {
+      const value = parseUnbindConnectorAccountInput(input)
+      const row = transaction(false, () => accountRow(value.accountId))
+      if (!row) throw Error('Connector account not found')
+      if (String(row.project_id) !== value.projectId) {
+        deny(value.projectId, value.accountId, 'cross_project_denied', 'Cross-project connector account access denied', { accountId: value.accountId })
+      }
+      return write(() => {
+        db.prepare('UPDATE connector_accounts SET state=?, writes_enabled=0 WHERE account_id=?').run('revoked', value.accountId)
+        audit(value.projectId, value.accountId, 'account_unbound', { accountId: value.accountId })
+        return toAccount(accountRow(value.accountId) as Row)
+      })
+    },
+
+    accounts(input: { projectId: string }): ConnectorAccount[] {
+      const value = parseConnectorAccountListInput(input)
+      return transaction(false, () => (db.prepare('SELECT * FROM connector_accounts WHERE project_id=? ORDER BY account_id').all(value.projectId) as Row[]).map(toAccount))
+    },
+
+    setWritesEnabled(input: SetConnectorWritesInput): void {
+      const value = parseSetConnectorWritesInput(input)
+      if (value.accountId) {
+        const row = transaction(false, () => accountRow(value.accountId as string))
+        if (!row) deny(value.projectId, value.accountId, 'cross_account_denied', 'Connector account not found', { accountId: value.accountId })
+        if (String(row.project_id) !== value.projectId) {
+          deny(value.projectId, value.accountId, 'cross_project_denied', 'Cross-project connector account access denied', { accountId: value.accountId })
+        }
+      }
+      write(() => {
+        const scope = value.accountId ? 'account' : value.connector ? 'connector' : 'global'
+        const scopeId = value.accountId ?? value.connector ?? ''
+        db.prepare(`
+          INSERT INTO connector_write_settings(project_id, scope, scope_id, enabled, updated_at) VALUES(?, ?, ?, ?, ?)
+          ON CONFLICT(project_id, scope, scope_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at
+        `).run(value.projectId, scope, scopeId, value.enabled ? 1 : 0, String(clock()))
+        audit(value.projectId, value.accountId ?? null, 'writes_setting_changed', { scope, scopeId, enabled: value.enabled })
+      })
+    },
+
+    setSchedulerEnabled(input: SetSchedulerEnabledInput): void {
+      const value = parseSetSchedulerEnabledInput(input)
+      write(() => {
+        db.prepare(`
+          INSERT INTO scheduler_settings(project_id, enabled, updated_at) VALUES(?, ?, ?)
+          ON CONFLICT(project_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at
+        `).run(value.projectId, value.enabled ? 1 : 0, String(clock()))
+        audit(value.projectId, null, 'writes_setting_changed', { setting: 'scheduler_enabled', enabled: value.enabled })
+      })
+    },
+
+    schedulerEnabled(input: { projectId: string }): boolean {
+      const value = parseConnectorAccountListInput(input)
+      return transaction(false, () => {
+        const row = db.prepare('SELECT enabled FROM scheduler_settings WHERE project_id=?').get(value.projectId)
+        return row ? Number(row.enabled) === 1 : true
+      })
+    },
+
+    async startWrite(input: ValidatedConnectorWriteInput | Record<string, unknown>): Promise<ConnectorOperation> {
+      const value = parseStartConnectorWriteInput(input)
+      if (!sender) throw Error('Connector sender is not configured')
+      const account = transaction(false, () => accountRow(value.accountId))
+      if (!account) deny(value.projectId, value.accountId, 'cross_account_denied', 'Connector account not found', { accountId: value.accountId })
+      if (String(account.project_id) !== value.projectId) {
+        deny(value.projectId, value.accountId, 'cross_project_denied', 'Cross-project connector account access denied', { accountId: value.accountId })
+      }
+      if (String(account.state) !== 'active' || !writesAllowed(value.projectId, account)) {
+        deny(value.projectId, value.accountId, 'write_denied_disabled', 'Connector writes are disabled', { operationId: value.operationId })
+      }
+      const payloadDigest = digestOf(value.payloadJson)
+      const row = write(() => {
+        if (operationRow(value.operationId)) throw Error('Connector operation already exists')
+        if (db.prepare('SELECT 1 FROM external_operations WHERE idempotency_key=?').get(value.idempotencyKey)) throw Error('Idempotency key already exists')
+        const at = String(clock())
+        db.prepare(`
+          INSERT INTO external_operations
+          (operation_id, account_id, connector, kind, idempotency_key, payload_digest, payload_json, intent_at, attempt, state, external_ref, result_json, reconciled_at)
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', NULL, NULL, NULL)
+        `).run(value.operationId, value.accountId, String(account.connector), value.kind, value.idempotencyKey, payloadDigest, value.payloadJson, at)
+        audit(value.projectId, value.accountId, 'write_pending', { operationId: value.operationId, idempotencyKey: value.idempotencyKey })
+        return operationRow(value.operationId) as Row
+      })
+      return sendAndRecord(row, value.payload, value.payloadJson)
+    },
+
+    async reconcilePending(input: ReconcileConnectorInput, query?: (request: Record<string, unknown>) => Promise<ConnectorSendResult> | ConnectorSendResult): Promise<ConnectorOperation[]> {
+      const value = parseReconcileConnectorInput(input)
+      if (value.accountId) {
+        const account = transaction(false, () => accountRow(value.accountId as string))
+        if (!account) deny(value.projectId, value.accountId, 'cross_account_denied', 'Connector account not found', { accountId: value.accountId })
+        if (String(account.project_id) !== value.projectId) {
+          deny(value.projectId, value.accountId, 'cross_project_denied', 'Cross-project connector account access denied', { accountId: value.accountId })
+        }
+      }
+      const rows = transaction(false, () => {
+        const params: SQLInputValue[] = [value.projectId]
+        let sql = `SELECT o.*, a.project_id AS project_id, a.account_ref AS account_ref
+          FROM external_operations o JOIN connector_accounts a ON a.account_id=o.account_id
+          WHERE a.project_id=? AND o.state='pending'`
+        if (value.accountId) {
+          sql += ' AND o.account_id=?'
+          params.push(value.accountId)
+        }
+        sql += ' ORDER BY o.intent_at, o.operation_id'
+        return db.prepare(sql).all(...params) as Row[]
+      })
+      const updated: ConnectorOperation[] = []
+      for (const row of rows) {
+        const operationId = String(row.operation_id)
+        const projectId = String(row.project_id)
+        const request = makeRequest(row, parseStoredJson(row.payload_json), String(row.payload_json), Math.max(1, Number(row.attempt)))
+        let outcome: ConnectorSendResult = { status: 'unknown' }
+        const check = query ?? reconciler
+        if (check) {
+          try {
+            const candidate = await check(request)
+            if (candidate && (candidate.status === 'confirmed' || candidate.status === 'failed')) outcome = candidate
+          } catch {
+            outcome = { status: 'unknown' }
+          }
+        }
+        if (outcome.status === 'confirmed' && (!outcome.externalRef || typeof outcome.externalRef !== 'string')) outcome = { status: 'unknown' }
+        const state: ConnectorOperationState = outcome.status === 'confirmed' ? 'confirmed' : outcome.status === 'failed' ? 'failed' : 'unknown'
+        let resultJson: string | null = null
+        if (outcome.result !== undefined && outcome.result !== null) {
+          try {
+            resultJson = canonicalJson(outcome.result)
+          } catch {
+            resultJson = null
+          }
+        }
+        const next = write(() => {
+          const at = String(clock())
+          db.prepare('UPDATE external_operations SET state=?, external_ref=?, result_json=?, reconciled_at=? WHERE operation_id=?').run(
+            state,
+            state === 'confirmed' ? (outcome.externalRef ?? null) : null,
+            resultJson,
+            at,
+            operationId,
+          )
+          audit(projectId, String(row.account_id), state === 'confirmed' ? 'reconcile_confirmed' : state === 'failed' ? 'reconcile_failed' : 'reconcile_unknown', { operationId })
+          return toOperation(operationRow(operationId) as Row, projectId)
+        })
+        updated.push(next)
+      }
+      return updated
+    },
+
+    async manualRetry(input: ManualRetryConnectorInput): Promise<ConnectorOperation> {
+      const value = parseManualRetryConnectorInput(input)
+      const old = requireOwnedOperation(value.projectId, value.operationId)
+      if (String(old.state) === 'pending') throw Error('Pending connector operation must be reconciled before retry')
+      if (String(old.state) === 'confirmed') throw Error('Confirmed connector operation cannot be retried')
+      const newOperationId = value.newOperationId ?? newId()
+      const account = accountRow(String(old.account_id))
+      if (!account) throw Error('Connector account not found')
+      if (!sender) throw Error('Connector sender is not configured')
+      if (String(account.state) !== 'active' || !writesAllowed(value.projectId, account)) {
+        deny(value.projectId, String(old.account_id), 'write_denied_disabled', 'Connector writes are disabled', { operationId: value.operationId })
+      }
+      const at = String(clock())
+      const idempotencyKey = 'retry.' + newOperationId
+      write(() => {
+        if (operationRow(newOperationId)) throw Error('Connector operation already exists')
+        db.prepare(`
+          INSERT INTO external_operations
+          (operation_id, account_id, connector, kind, idempotency_key, payload_digest, payload_json, intent_at, attempt, state, external_ref, result_json, reconciled_at)
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', NULL, NULL, NULL)
+        `).run(newOperationId, String(old.account_id), String(old.connector), String(old.kind), idempotencyKey, String(old.payload_digest), JSON.stringify(parseStoredJson(old.payload_json)), at)
+        audit(value.projectId, String(old.account_id), 'manual_retry', { operationId: newOperationId, previousOperationId: value.operationId })
+      })
+      const row = operationRow(newOperationId) as Row
+      return sendAndRecord(row, parseStoredJson(old.payload_json), String(old.payload_json))
+    },
+
+    operations(input: ConnectorOperationsInput): ConnectorOperation[] {
+      const value = parseConnectorOperationsInput(input)
+      if (value.accountId) {
+        const account = transaction(false, () => accountRow(value.accountId as string))
+        if (!account) throw Error('Connector account not found')
+        if (String(account.project_id) !== value.projectId) {
+          deny(value.projectId, value.accountId, 'cross_project_denied', 'Cross-project connector account access denied', { accountId: value.accountId })
+        }
+      }
+      return transaction(false, () => {
+        const params: SQLInputValue[] = [value.projectId]
+        let sql = `SELECT o.*, a.project_id AS project_id FROM external_operations o JOIN connector_accounts a ON a.account_id=o.account_id WHERE a.project_id=?`
+        if (value.accountId) {
+          sql += ' AND o.account_id=?'
+          params.push(value.accountId)
+        }
+        if (value.state) {
+          sql += ' AND o.state=?'
+          params.push(value.state)
+        }
+        sql += ' ORDER BY o.intent_at, o.operation_id'
+        return (db.prepare(sql).all(...params) as Row[]).map((row) => toOperation(row, value.projectId))
+      })
+    },
+
+    getOperation(input: ConnectorOperationRef): ConnectorOperation {
+      const value = parseConnectorOperationRef(input)
+      const row = requireOwnedOperation(value.projectId, value.operationId)
+      return toOperation(row, value.projectId)
+    },
+
+    auditLog(input: ConnectorAuditInput): ConnectorAuditEvent[] {
+      const value = parseConnectorAuditInput(input)
+      return transaction(false, () => {
+        const params: SQLInputValue[] = [value.projectId]
+        let sql = 'SELECT * FROM connector_audit WHERE project_id=?'
+        if (value.accountId) {
+          sql += ' AND account_id=?'
+          params.push(value.accountId)
+        }
+        sql += ' ORDER BY id'
+        return (db.prepare(sql).all(...params) as Row[]).map((row) => ({
+          projectId: String(row.project_id),
+          accountId: row.account_id === null ? null : String(row.account_id),
+          kind: String(row.kind) as ConnectorAuditKind,
+          at: String(row.at),
+          detail: parseStoredJson(row.detail_json),
+        }))
+      })
+    },
+
+    exportLedger(input: { projectId: string }): ConnectorLedgerExport {
+      const value = parseConnectorExportInput(input)
+      return transaction(false, () => {
+        const accounts = (db.prepare('SELECT * FROM connector_accounts WHERE project_id=? ORDER BY account_id').all(value.projectId) as Row[]).map(toAccount)
+        const operations = (
+          db
+            .prepare(`
+          SELECT o.*, a.project_id AS project_id FROM external_operations o JOIN connector_accounts a ON a.account_id=o.account_id
+          WHERE a.project_id=? ORDER BY o.intent_at, o.operation_id
+        `)
+            .all(value.projectId) as Row[]
+        ).map((row) => toOperation(row, value.projectId))
+        const auditEvents = (db.prepare('SELECT * FROM connector_audit WHERE project_id=? ORDER BY id').all(value.projectId) as Row[]).map((row) => ({
+          projectId: String(row.project_id),
+          accountId: row.account_id === null ? null : String(row.account_id),
+          kind: String(row.kind) as ConnectorAuditKind,
+          at: String(row.at),
+          detail: parseStoredJson(row.detail_json),
+        }))
+        const settingsRows = db.prepare('SELECT scope, scope_id, enabled FROM connector_write_settings WHERE project_id=?').all(value.projectId) as Row[]
+        const connectorScoped: Record<string, boolean> = {}
+        const accountScoped: Record<string, boolean> = {}
+        let globalEnabled = true
+        for (const row of settingsRows) {
+          const enabled = Number(row.enabled) === 1
+          if (String(row.scope) === 'global') globalEnabled = enabled
+          else if (String(row.scope) === 'connector') connectorScoped[String(row.scope_id)] = enabled
+          else if (String(row.scope) === 'account') accountScoped[String(row.scope_id)] = enabled
+        }
+        const schedulerRow = db.prepare('SELECT enabled FROM scheduler_settings WHERE project_id=?').get(value.projectId)
+        return {
+          projectId: value.projectId,
+          exportedAt: String(clock()),
+          accounts,
+          operations,
+          audit: auditEvents,
+          settings: {
+            schedulerEnabled: schedulerRow ? Number(schedulerRow.enabled) === 1 : true,
+            connectorWritesEnabled: globalEnabled,
+            connectorScoped,
+            accountScoped,
+          },
+        }
+      })
+    },
+  }
+}

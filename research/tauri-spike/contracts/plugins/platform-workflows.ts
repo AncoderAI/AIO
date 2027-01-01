@@ -566,3 +566,442 @@ export function parseWorkflowReleaseExpiredInput(input: unknown): WorkflowReleas
   if (value.now !== undefined) result.now = requireText(value.now, 'now', 64)
   return result
 }
+
+// Connector ledger and external config contracts (P6c).
+export const CONNECTOR_ACCOUNT_STATES = Object.freeze(['active', 'revoked'] as const)
+export type ConnectorAccountState = (typeof CONNECTOR_ACCOUNT_STATES)[number]
+
+export const CONNECTOR_OPERATION_STATES = Object.freeze(['pending', 'confirmed', 'failed', 'unknown'] as const)
+export type ConnectorOperationState = (typeof CONNECTOR_OPERATION_STATES)[number]
+
+export const CONNECTOR_AUDIT_KINDS = Object.freeze([
+  'account_bound',
+  'account_unbound',
+  'writes_setting_changed',
+  'write_denied_disabled',
+  'cross_project_denied',
+  'cross_account_denied',
+  'write_pending',
+  'write_confirmed',
+  'write_failed',
+  'write_unknown',
+  'manual_retry',
+  'reconcile_confirmed',
+  'reconcile_failed',
+  'reconcile_unknown',
+  'user_takeover',
+] as const)
+export type ConnectorAuditKind = (typeof CONNECTOR_AUDIT_KINDS)[number]
+
+export const EXTERNAL_CONFIG_CONFLICT_TYPES = Object.freeze(['user_modified', 'user_removed', 'type_mismatch', 'third_party_preserved', 'concurrent_modification', 'user_takeover'] as const)
+export type ExternalConfigConflictType = (typeof EXTERNAL_CONFIG_CONFLICT_TYPES)[number]
+
+export const EXTERNAL_CONFIG_FORMATS = Object.freeze(['json'] as const)
+export type ExternalConfigFormat = (typeof EXTERNAL_CONFIG_FORMATS)[number]
+
+export const EXTERNAL_CONFIG_MODES = Object.freeze(['upgrade', 'restore', 'uninstall'] as const)
+export type ExternalConfigMode = (typeof EXTERNAL_CONFIG_MODES)[number]
+
+export interface ConnectorAccount {
+  accountId: string
+  connector: string
+  projectId: string
+  accountRef: string
+  writesEnabled: boolean
+  state: ConnectorAccountState
+  createdAt: string
+}
+
+export interface BindConnectorAccountInput {
+  projectId: string
+  accountId: string
+  connector: string
+  accountRef: string
+  writesEnabled?: boolean
+}
+
+export interface UnbindConnectorAccountInput {
+  projectId: string
+  accountId: string
+}
+
+export interface SetConnectorWritesInput {
+  projectId: string
+  enabled: boolean
+  connector?: string
+  accountId?: string
+}
+
+export interface SetSchedulerEnabledInput {
+  projectId: string
+  enabled: boolean
+}
+
+export interface ConnectorAccountListInput {
+  projectId: string
+}
+
+export interface ConnectorWritePayload {
+  projectId: string
+  accountId: string
+  operationId: string
+  kind: string
+  idempotencyKey: string
+  payload: unknown
+}
+
+export interface ValidatedConnectorWriteInput extends ConnectorWritePayload {
+  payloadJson: string
+}
+
+export interface ReconcileConnectorInput {
+  projectId: string
+  accountId?: string
+}
+
+export interface ManualRetryConnectorInput {
+  projectId: string
+  operationId: string
+  newOperationId?: string
+}
+
+export interface ConnectorOperationsInput {
+  projectId: string
+  accountId?: string
+  state?: ConnectorOperationState
+}
+
+export interface ConnectorOperationRef {
+  projectId: string
+  operationId: string
+}
+
+export interface ConnectorAuditInput {
+  projectId: string
+  accountId?: string
+}
+
+export interface ConnectorOperation {
+  operationId: string
+  accountId: string
+  connector: string
+  projectId: string
+  kind: string
+  idempotencyKey: string
+  payloadDigest: string
+  intentAt: string
+  attempt: number
+  state: ConnectorOperationState
+  externalRef: string | null
+  result: unknown
+  resultJson: string | null
+  reconciledAt: string | null
+}
+
+export interface ConnectorAuditEvent {
+  projectId: string
+  accountId: string | null
+  kind: ConnectorAuditKind
+  at: string
+  detail: unknown
+}
+
+export interface ConnectorLedgerExport {
+  projectId: string
+  exportedAt: string
+  accounts: ConnectorAccount[]
+  operations: ConnectorOperation[]
+  audit: ConnectorAuditEvent[]
+  settings: {
+    schedulerEnabled: boolean
+    connectorWritesEnabled: boolean
+    connectorScoped: Record<string, boolean>
+    accountScoped: Record<string, boolean>
+  }
+}
+
+export interface ExternalConfigPlanInput {
+  projectId: string
+  resourceId: string
+  targetPath: string
+  format: ExternalConfigFormat
+  base: unknown
+  installed: unknown
+  observed: unknown
+}
+
+export interface ExternalConfigApplyInput extends ExternalConfigPlanInput {
+  observedDigest: string
+  allowedRoots: string[]
+  userTakeover?: boolean
+  mode?: ExternalConfigMode
+}
+
+export interface ExternalConfigRestoreInput extends ExternalConfigApplyInput {
+  mode?: 'restore'
+}
+
+export interface ExternalConfigConflict {
+  path: string
+  type: ExternalConfigConflictType
+  base: unknown
+  installed: unknown
+  observed: unknown
+  message: string
+}
+
+export interface ExternalConfigPlan {
+  applicable: Array<{ path: string; action: 'set' | 'delete'; value?: unknown }>
+  conflicts: ExternalConfigConflict[]
+  merged: Record<string, unknown>
+  baseDigest: string
+  installedDigest: string
+  observedDigest: string
+}
+
+export interface ExternalConfigResource {
+  resourceId: string
+  targetPath: string
+  format: ExternalConfigFormat
+  baseDigest: string
+  baseJson: string
+  installedDigest: string
+  installedJson: string
+  lastWrittenDigest: string | null
+  userTakeover: boolean
+}
+
+export interface ExternalConfigApplyResult {
+  projectId: string
+  resourceId: string
+  status: 'applied' | 'unchanged' | 'conflict' | 'takeover'
+  applied: boolean
+  plan: ExternalConfigPlan
+  resource: ExternalConfigResource
+  conflicts: ExternalConfigConflict[]
+}
+
+function requireBoolean(value: unknown, field: string): boolean {
+  if (typeof value !== 'boolean') fail(field)
+  return value
+}
+
+function requireHexDigest(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) fail(field)
+  return value
+}
+
+function requireFormat(value: unknown): ExternalConfigFormat {
+  if (!EXTERNAL_CONFIG_FORMATS.includes(value as ExternalConfigFormat)) fail('format')
+  return value as ExternalConfigFormat
+}
+
+function requireMode(value: unknown): ExternalConfigMode {
+  if (!EXTERNAL_CONFIG_MODES.includes(value as ExternalConfigMode)) fail('mode')
+  return value as ExternalConfigMode
+}
+
+function parseJsonObjectField(value: unknown, field: string, maxBytes: number): unknown {
+  let json: string
+  try {
+    json = canonicalJson(value)
+  } catch {
+    fail(field)
+  }
+  if (utf8Bytes(json) > maxBytes) fail(field + '.length')
+  if (!json.startsWith('{')) fail(field)
+  return value
+}
+
+function parseAllowedRoots(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > 16) fail('allowedRoots')
+  return value.map((item, index) => requireText(item, 'allowedRoots.' + index, 1_024))
+}
+
+function parseTargetPath(value: unknown): string {
+  return requireText(value, 'targetPath', 1_024)
+}
+
+function parseResourceId(value: unknown): string {
+  return requireKey(value, 'resourceId', PLATFORM_LIMITS.key)
+}
+
+export function parseBindConnectorAccountInput(input: unknown): BindConnectorAccountInput {
+  const value = exact(input, 'connector account bind input', ['projectId', 'accountId', 'connector', 'accountRef'], ['writesEnabled'])
+  const result: BindConnectorAccountInput = {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    accountId: requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key),
+    connector: requireKey(value.connector, 'connector', PLATFORM_LIMITS.key),
+    accountRef: requireText(value.accountRef, 'accountRef', 512),
+  }
+  if (value.writesEnabled !== undefined) result.writesEnabled = requireBoolean(value.writesEnabled, 'writesEnabled')
+  return result
+}
+
+export function parseUnbindConnectorAccountInput(input: unknown): UnbindConnectorAccountInput {
+  const value = exact(input, 'connector account unbind input', ['projectId', 'accountId'])
+  return {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    accountId: requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key),
+  }
+}
+
+export function parseSetConnectorWritesInput(input: unknown): SetConnectorWritesInput {
+  const value = exact(input, 'connector writes input', ['projectId', 'enabled'], ['connector', 'accountId'])
+  const result: SetConnectorWritesInput = {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    enabled: requireBoolean(value.enabled, 'enabled'),
+  }
+  if (value.connector !== undefined) result.connector = requireKey(value.connector, 'connector', PLATFORM_LIMITS.key)
+  if (value.accountId !== undefined) {
+    if (typeof value.accountId !== 'string' || !value.accountId) fail('accountId')
+    const accountId = requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key)
+    if (!result.connector) fail('accountId')
+    result.accountId = accountId
+  }
+  return result
+}
+
+export function parseSetSchedulerEnabledInput(input: unknown): SetSchedulerEnabledInput {
+  const value = exact(input, 'scheduler enabled input', ['projectId', 'enabled'])
+  return {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    enabled: requireBoolean(value.enabled, 'enabled'),
+  }
+}
+
+export function parseConnectorAccountListInput(input: unknown): ConnectorAccountListInput {
+  const value = exact(input, 'connector account list input', ['projectId'])
+  return { projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key) }
+}
+
+export function parseStartConnectorWriteInput(input: unknown): ValidatedConnectorWriteInput {
+  const value = exact(input, 'connector write input', ['projectId', 'accountId', 'operationId', 'kind', 'idempotencyKey', 'payload'])
+  const payloadJson = requireJson(value.payload, 'payload', PLATFORM_LIMITS.contentBytes)
+  return {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    accountId: requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key),
+    operationId: requireKey(value.operationId, 'operationId', PLATFORM_LIMITS.key),
+    kind: requireKey(value.kind, 'kind', 128),
+    idempotencyKey: requireKey(value.idempotencyKey, 'idempotencyKey', 128),
+    payload: value.payload,
+    payloadJson,
+  }
+}
+
+export function parseReconcileConnectorInput(input: unknown): ReconcileConnectorInput {
+  const value = exact(input, 'connector reconcile input', ['projectId'], ['accountId'])
+  const result: ReconcileConnectorInput = { projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key) }
+  if (value.accountId !== undefined) result.accountId = requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key)
+  return result
+}
+
+export function parseManualRetryConnectorInput(input: unknown): ManualRetryConnectorInput {
+  const value = exact(input, 'connector manual retry input', ['projectId', 'operationId'], ['newOperationId'])
+  const result: ManualRetryConnectorInput = {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    operationId: requireKey(value.operationId, 'operationId', PLATFORM_LIMITS.key),
+  }
+  if (value.newOperationId !== undefined) result.newOperationId = requireKey(value.newOperationId, 'newOperationId', PLATFORM_LIMITS.key)
+  return result
+}
+
+export function parseConnectorOperationsInput(input: unknown): ConnectorOperationsInput {
+  const value = exact(input, 'connector operations input', ['projectId'], ['accountId', 'state'])
+  const result: ConnectorOperationsInput = { projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key) }
+  if (value.accountId !== undefined) result.accountId = requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key)
+  if (value.state !== undefined) {
+    if (!CONNECTOR_OPERATION_STATES.includes(value.state as ConnectorOperationState)) fail('state')
+    result.state = value.state as ConnectorOperationState
+  }
+  return result
+}
+
+export function parseConnectorOperationRef(input: unknown): ConnectorOperationRef {
+  const value = exact(input, 'connector operation reference', ['projectId', 'operationId'])
+  return {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    operationId: requireKey(value.operationId, 'operationId', PLATFORM_LIMITS.key),
+  }
+}
+
+export function parseConnectorAuditInput(input: unknown): ConnectorAuditInput {
+  const value = exact(input, 'connector audit input', ['projectId'], ['accountId'])
+  const result: ConnectorAuditInput = { projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key) }
+  if (value.accountId !== undefined) result.accountId = requireKey(value.accountId, 'accountId', PLATFORM_LIMITS.key)
+  return result
+}
+
+export function parseConnectorExportInput(input: unknown): ConnectorAccountListInput {
+  return parseConnectorAccountListInput(input)
+}
+
+export function parseExternalConfigPlanInput(input: unknown): ExternalConfigPlanInput {
+  const value = exact(input, 'external config plan input', ['projectId', 'resourceId', 'targetPath', 'format', 'base', 'installed', 'observed'])
+  return {
+    projectId: requireKey(value.projectId, 'projectId', PLATFORM_LIMITS.key),
+    resourceId: parseResourceId(value.resourceId),
+    targetPath: parseTargetPath(value.targetPath),
+    format: requireFormat(value.format),
+    base: parseJsonObjectField(value.base, 'base', PLATFORM_LIMITS.contentBytes),
+    installed: parseJsonObjectField(value.installed, 'installed', PLATFORM_LIMITS.contentBytes),
+    observed: parseJsonObjectField(value.observed, 'observed', PLATFORM_LIMITS.contentBytes),
+  }
+}
+
+export function parseExternalConfigApplyInput(input: unknown): ExternalConfigApplyInput {
+  const value = exact(
+    input,
+    'external config apply input',
+    ['projectId', 'resourceId', 'targetPath', 'format', 'base', 'installed', 'observed', 'observedDigest', 'allowedRoots'],
+    ['userTakeover', 'mode'],
+  )
+  const result: ExternalConfigApplyInput = {
+    ...parseExternalConfigPlanInput({
+      projectId: value.projectId,
+      resourceId: value.resourceId,
+      targetPath: value.targetPath,
+      format: value.format,
+      base: value.base,
+      installed: value.installed,
+      observed: value.observed,
+    }),
+    observedDigest: requireHexDigest(value.observedDigest, 'observedDigest'),
+    allowedRoots: parseAllowedRoots(value.allowedRoots),
+  }
+  if (value.userTakeover !== undefined) result.userTakeover = requireBoolean(value.userTakeover, 'userTakeover')
+  if (value.mode !== undefined) result.mode = requireMode(value.mode)
+  return result
+}
+
+export function parseExternalConfigRestoreInput(input: unknown): ExternalConfigRestoreInput {
+  const value = exact(
+    input,
+    'external config restore input',
+    ['projectId', 'resourceId', 'targetPath', 'format', 'base', 'installed', 'observed', 'observedDigest', 'allowedRoots'],
+    ['userTakeover', 'mode'],
+  )
+  if (value.mode !== undefined && value.mode !== 'restore') fail('mode')
+  return { ...parseExternalConfigApplyInput(value), mode: 'restore' }
+}
+
+export interface ConnectorSendRequest {
+  operationId: string
+  accountId: string
+  connector: string
+  accountRef: string
+  kind: string
+  idempotencyKey: string
+  payload: unknown
+  payloadJson: string
+  payloadDigest: string
+  attempt: number
+}
+
+export interface ConnectorSendResult {
+  status: 'confirmed' | 'failed' | 'unknown' | 'pending'
+  externalRef?: string | null
+  result?: unknown
+}
+
+export type ConnectorSender = (request: ConnectorSendRequest) => ConnectorSendResult | Promise<ConnectorSendResult>
