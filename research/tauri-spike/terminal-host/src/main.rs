@@ -19,6 +19,8 @@ use windows_sys::Win32::{
 
 #[cfg(windows)]
 mod plugin_probe;
+#[cfg(windows)]
+mod plugin_review;
 
 fn usage() -> ! {
     eprintln!("Usage: aio-terminal-host.exe <program> [args...]");
@@ -61,6 +63,15 @@ fn create_kill_on_close_job() -> io::Result<HANDLE> {
 fn run() -> Result<i32, String> {
     let mut args = env::args_os().skip(1);
     let program = args.next().unwrap_or_else(|| usage());
+
+    if program == plugin_review::MODE || program == plugin_review::CHILD {
+        if args.next().is_some() {
+            usage();
+        }
+        return plugin_review::run(program == plugin_review::CHILD)
+            .map(|()| 0)
+            .map_err(|error| format!("Plugin review failed: {error}"));
+    }
 
     if program == plugin_probe::MODE || program == plugin_probe::CHILD {
         if args.next().is_some() {

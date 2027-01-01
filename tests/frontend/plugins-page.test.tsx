@@ -9,6 +9,25 @@ import type { PrimeWorkApi, SkillRecord } from '../../src/types/api'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
+vi.mock('../../src/main', () => ({}))
+
+it('exposes review cancellation only on Windows and forwards its request ID', async () => {
+  const invoke = vi.fn().mockResolvedValue(true)
+  vi.stubGlobal('window', { __TAURI__: { core: { invoke } } })
+  vi.stubGlobal('navigator', { platform: 'Linux' })
+  try {
+    await import('../../research/tauri-spike/workbench-renderer')
+    expect(window.prime.plugins.cancelReview).toBeUndefined()
+    expect(window.prime.plugins.review).toBeUndefined()
+    vi.stubGlobal('navigator', { platform: 'Win32' })
+    const input = { projectId: 'a', projectPath: '/repo', requestId: crypto.randomUUID() }
+    await expect(window.prime.plugins.cancelReview?.(input)).resolves.toBe(true)
+    expect(invoke).toHaveBeenCalledWith('desktop_request', { channel: 'plugins:cancel-review', args: [input] })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 const askUser: SkillRecord = {
   id: 'gooeypi-ask-user', name: 'Ask user', description: 'Ask focused questions.',
   kind: 'extension', location: 'system', enabled: true,
@@ -30,9 +49,9 @@ describe('PluginsPage bundled capability controls', () => {
 
   const guide = { id: 'guide', title: 'Guide', version: '1.0.0', bound: false, text: '<button>Run</button>' }
   type Resources = NonNullable<PrimeWorkApi['plugins']['resources']>
-  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false, probe?: PrimeWorkApi['plugins']['probe']) => act(async () => {
+  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false, probe?: PrimeWorkApi['plugins']['probe'], review?: PrimeWorkApi['plugins']['review'], cancelReview?: PrimeWorkApi['plugins']['cancelReview']) => act(async () => {
     root.render(<I18nProvider preference={zh ? 'zh-CN' : 'en'}>
-      <PluginsPage probe={probe} resources={resources} projectId={projectId} activeProjectPath={path}
+      <PluginsPage review={review} cancelReview={cancelReview} probe={probe} resources={resources} projectId={projectId} activeProjectPath={path}
         harness="omp" skills={[]} warnings={[]} loading={false}
         askUserEnabled browserEnabled onSetAskUserEnabled={vi.fn()} onSetBrowserEnabled={vi.fn()}
         onOpenExternal={vi.fn()} onRefresh={vi.fn()} onInstall={vi.fn()} onInstallExtension={vi.fn()}
@@ -70,6 +89,74 @@ describe('PluginsPage bundled capability controls', () => {
     await act(async () => button('Unbind').click())
     await act(async () => finish({ ok: true }))
     expect(container.textContent).not.toContain('Restricted process started and stopped')
+  })
+
+  it('runs review only for the bound checklist and clears results on unbind', async () => {
+    const review = vi.fn().mockResolvedValue({
+      truncated: true, files: [{ path: '中文.spec.ts', additions: 500, deletions: 0, flags: 12 }],
+    })
+    await renderResources(async ({ action }) => [{ ...guide, id: 'review-checklist', bound: action === 'bind' }],
+      'a', '/repo', false, undefined, review)
+    expect(container.textContent).not.toContain('Review Git changes')
+    await act(async () => button('Bind to project').click())
+    expect(review).not.toHaveBeenCalled()
+    await act(async () => button('Review Git changes').click())
+    expect(review).toHaveBeenCalledWith({ projectId: 'a', projectPath: '/repo', requestId: expect.stringMatching(/^[\da-f-]{36}$/i) })
+    for (const label of ['中文.spec.ts', 'Large change', 'Test file', 'Only part']) {
+      expect(container.textContent).toContain(label)
+    }
+    await act(async () => button('Unbind').click())
+    expect(container.textContent).not.toContain('中文.spec.ts')
+  })
+
+  const checklist = { ...guide, id: 'review-checklist', bound: true }
+
+  it('keeps checks and unbind available and ignores stale reviews after rebinding', async () => {
+    const resources: Resources = async ({ action }) => [{ ...checklist, bound: action !== 'unbind' }, guide]
+    let finish!: (value: unknown) => void
+    const review = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue({ truncated: false, files: [{ path: 'new.png', additions: 0, deletions: 0, flags: 0 }] })
+    const cancel = vi.fn().mockRejectedValue(new Error('already stopped'))
+    await renderResources(resources, 'a', '/repo', false, async () => ({ ok: true }), review, cancel)
+    await act(async () => button('Review Git changes').click())
+    expect(button('Review Git changes').disabled).toBe(true)
+    expect(button('Review Git changes').closest('section')?.querySelector('button')?.disabled).toBe(true)
+    expect(container.querySelector<HTMLButtonElement>('.plugin-header button')?.disabled).toBe(true)
+    expect(button('Bind to project').disabled).toBe(true)
+    await act(async () => button('Check plugin process').click())
+    expect(container.textContent).toContain('Restricted process started and stopped')
+    await act(async () => button('Unbind').click())
+    expect(cancel).toHaveBeenCalledWith(review.mock.calls[0][0])
+    await act(async () => button('Bind to project').click())
+    await act(async () => button('Review Git changes').click())
+    expect(review.mock.calls[1][0].requestId).not.toBe(review.mock.calls[0][0].requestId)
+    await act(async () => finish({ truncated: false, files: [] }))
+    expect(container.querySelector('li code')?.parentElement?.textContent).toContain('new.png 0/0')
+    expect(container.textContent).toContain('unavailable counts')
+    await act(async () => root.render(null))
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels only the pending request on path change and unmount', async () => {
+    const review = vi.fn().mockImplementation(() => new Promise(() => {}))
+    const cancel = vi.fn().mockResolvedValue(true)
+    const resources = async () => [checklist]
+    for (const path of ['/repo', '/next']) {
+      await renderResources(resources, 'a', path, false, undefined, review, cancel)
+      await act(async () => button('Review Git changes').click())
+    }
+    expect(cancel.mock.calls).toEqual([review.mock.calls[0]])
+    await act(async () => root.render(null))
+    expect(cancel.mock.calls).toEqual(review.mock.calls)
+  })
+
+  it.each([false, true])('shows localized review failures and count limits (zh=%s)', async zh => {
+    const review = vi.fn().mockRejectedValue(new Error('busy'))
+    await renderResources(async () => [checklist], 'a', '/repo', zh, undefined, review)
+    await act(async () => button(zh ? '审查 Git 变更' : 'Review Git changes').click())
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(zh ? '插件进程' : 'plugin process')
+    expect(container.textContent).toContain(zh ? '行数不可用' : 'unavailable counts')
+    expect(container.querySelector<HTMLButtonElement>('.plugin-header button')?.disabled).toBe(false)
   })
 
   it('only shows bound project resources as literal text and hides them on unbind', async () => {

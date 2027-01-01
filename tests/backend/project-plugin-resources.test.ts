@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -7,6 +8,7 @@ import { PassThrough } from 'node:stream'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { createProjectResourceHost, projectResources } from '../../research/tauri-spike/platform/plugins/project-resources'
 import * as rpc from '../../research/tauri-spike/platform/plugins/resource-rpc'
+import type { GitStatus } from '../../src/types/api'
 
 async function setup() {
   const root = await mkdtemp(join(tmpdir(), 'aio-resources-'))
@@ -28,10 +30,10 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-async function setupHost(exe?: string) {
+async function setupHost(exe?: string, gitStatus?: (path: string) => Promise<GitStatus>) {
   const { root, authorize, run } = await setup()
   const current = vi.fn((_id: string, _path: string) => true)
-  const host = createProjectResourceHost(root, authorize, current, exe)
+  const host = createProjectResourceHost(root, authorize, current, exe, gitStatus)
   onTestFinished(() => host.close())
   const request = (id: string, args = {}) => host.handle({
     projectId: id, projectPath: join(root, id), action: 'list', ...args,
@@ -58,8 +60,8 @@ vi.mock('node:child_process', async importOriginal => ({
 
 const exe = 'C:\\Program Files\\AIO\\aio.exe'
 
-async function probeFixture(path = exe) {
-  const fixture = await setupHost(path)
+async function probeFixture(path = exe, gitStatus?: (path: string) => Promise<GitStatus>) {
+  const fixture = await setupHost(path, gitStatus)
   const input = { projectId: 'a', projectPath: join(fixture.root, 'a') }
   const started = deferred<void>()
   const child = Object.assign(new EventEmitter(), {
@@ -77,6 +79,292 @@ async function probeFixture(path = exe) {
   }
   return { ...fixture, child, input, started: started.promise, finish }
 }
+
+function change(path = 'a', additions = 0, deletions = 0) {
+  return { path, additions, deletions, staged: false, status: 'M' }
+}
+
+async function reviewFixture(files = [change()], truncated = false) {
+  const status: GitStatus = { isRepo: true, files, truncated }
+  const gitStatus = vi.fn(async (_path: string) => status)
+  const fixture = await probeFixture(exe, gitStatus)
+  return { ...fixture, gitStatus, status }
+}
+
+it('requires host configuration, exact project identity, authorization and a bound review checklist', async () => {
+  const { host, input, request, authorize, gitStatus } = await reviewFixture()
+  await expect((await setupHost(exe)).host.review(input)).rejects.toThrow('unavailable')
+  for (const requestId of [undefined, null, 1, '', 'invalid', `${randomUUID()} `]) {
+    await expect(host.review({ ...input, requestId })).rejects.toThrow()
+  }
+  await expect(host.probe({ ...input, requestId: randomUUID() })).rejects.toThrow()
+  await expect(request('a', { requestId: randomUUID() })).rejects.toThrow()
+  for (const patch of [{ files: [] }, { args: [] }, { exe }, { id: undefined }, { action: 'review' }, { [Symbol()]: 1 }]) {
+    await expect(host.review({ ...input, ...patch })).rejects.toThrow()
+  }
+  expect(authorize).not.toHaveBeenCalled()
+  authorize.mockRejectedValueOnce(Error('denied'))
+  await expect(host.review(input)).rejects.toThrow('denied')
+  await request('a', { action: 'bind', id: 'handoff-checklist' })
+  await request('b', bindReview)
+  await expect(host.review(input)).rejects.toThrow('bound')
+  expect(gitStatus).not.toHaveBeenCalled()
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it('cancels only the exact pending authorization and isolates subsequent and legacy reviews', async () => {
+  const { host, input, authorize, request, gitStatus } = await reviewFixture()
+  await request('a', bindReview)
+  const gate = deferred<void>()
+  authorize.mockImplementation(() => gate.promise)
+  const first = { ...input, requestId: randomUUID() }
+  const pending = host.review(first)
+  for (const patch of [{ projectId: 'b' }, { projectPath: `${input.projectPath}/` }, { requestId: randomUUID() },
+    { requestId: 'invalid' }, { action: 'cancel' }]) {
+    expect(host.cancelReview({ ...first, ...patch })).toBe(false)
+  }
+  expect(host.cancelReview(input)).toBe(false)
+  expect(host.cancelReview(first)).toBe(true)
+  expect(host.cancelReview(first)).toBe(false)
+  await expect(pending).rejects.toThrow('revoked')
+  const next = { ...input, requestId: randomUUID() }
+  const replacement = host.review(next)
+  expect(host.cancelReview(first)).toBe(false)
+  expect(host.cancelReview(next)).toBe(true)
+  await expect(replacement).rejects.toThrow('revoked')
+  const legacy = host.review(input)
+  expect(host.cancelReview(input)).toBe(false)
+  expect(host.cancelReview(next)).toBe(false)
+  host.reset()
+  await expect(legacy).rejects.toThrow('revoked')
+  gate.resolve()
+  await gate.promise
+  expect(gitStatus).not.toHaveBeenCalled()
+})
+
+it('discards late Git data after explicit cancellation', async () => {
+  const { host, input, request, gitStatus, status } = await reviewFixture()
+  await request('a', bindReview)
+  const gate = deferred<GitStatus>()
+  const reading = deferred<void>()
+  gitStatus.mockImplementationOnce(() => {
+    reading.resolve()
+    return gate.promise
+  })
+  const identity = { ...input, requestId: randomUUID() }
+  const pending = host.review(identity)
+  await reading.promise
+  expect(host.cancelReview(identity)).toBe(true)
+  await expect(pending).rejects.toThrow('revoked')
+  gate.resolve(status)
+  await request('a')
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it.runIf(process.platform === 'win32')('cancels the matching running review by EOF', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const { host, input, request, started, child, finish } = await reviewFixture()
+  await request('a', bindReview)
+  const identity = { ...input, requestId: randomUUID() }
+  const pending = host.review(identity)
+  await started
+  expect(host.cancelReview({ ...input, requestId: randomUUID() })).toBe(false)
+  expect(child.stdin.writableEnded).toBe(false)
+  expect(host.cancelReview(identity)).toBe(true)
+  expect(child.stdin.writableEnded).toBe(true)
+  expect(child.kill).not.toHaveBeenCalled()
+  expect(host.cancelReview(identity)).toBe(false)
+  await expect(host.review(input)).rejects.toThrow('busy')
+  vi.advanceTimersByTime(19_000)
+  await expect(pending).rejects.toThrow('revoked')
+  await finish()
+
+  const next = await startReview()
+  child.emit('error', Error('late error'))
+  vi.advanceTimersByTime(1_000)
+  expect(child.kill).not.toHaveBeenCalled()
+  expect(next.child.kill).not.toHaveBeenCalled()
+  next.child.stdout.write('REVIEW 0\n')
+  await next.finish()
+  await expect(next.pending).resolves.toMatchObject({ files: [{ flags: 0 }] })
+})
+
+it.each(['authorization', 'Git status'])('expires pending review %s and ignores late results', async phase => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const { host, input, request, authorize, gitStatus, status } = await reviewFixture()
+  await request('a', bindReview)
+  const gate = deferred<void>()
+  const reading = deferred<void>()
+  if (phase === 'authorization') authorize.mockImplementationOnce(() => gate.promise)
+  else gitStatus.mockImplementationOnce(async () => {
+    reading.resolve()
+    await gate.promise
+    return status
+  })
+  const pending = host.review(input)
+  if (phase === 'Git status') await reading.promise
+  await expect(host.review(input)).rejects.toThrow('busy')
+  vi.advanceTimersByTime(5000)
+  await expect(pending).rejects.toThrow('timed out')
+  gate.resolve()
+  await request('a')
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it('discards revoked or stale Git results before starting review', async () => {
+  const { host, input, request, gitStatus, current, status } = await reviewFixture()
+  await request('a', bindReview)
+  const gate = deferred<GitStatus>()
+  const reading = deferred<void>()
+  gitStatus.mockImplementationOnce(() => {
+    reading.resolve()
+    return gate.promise
+  })
+  const pending = host.review(input)
+  await reading.promise
+  await expect(host.review(input)).rejects.toThrow('busy')
+  await request('a', { ...bindReview, action: 'unbind' })
+  await expect(pending).rejects.toThrow('revoked')
+  gate.resolve(status)
+  await request('a', bindReview)
+  gitStatus.mockImplementationOnce(async () => {
+    current.mockReturnValue(false)
+    return status
+  })
+  await expect(host.review(input)).rejects.toThrow('authorization')
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it.runIf(process.platform === 'win32')('rejects invalid Git status, counts and paths before spawn', async () => {
+  const { host, request, input, gitStatus, status } = await reviewFixture()
+  await request('a', bindReview)
+  for (const patch of [{ isRepo: false }, { error: 'failed' }, ...[
+    change(''), change('x\0y'), change('\ud800'), change('a', -1), change('b', 0, 2147483648),
+    change('c', 0.5), change('d', NaN),
+  ].map(file => ({ files: [file] }))]) {
+    gitStatus.mockResolvedValueOnce({ ...status, ...patch })
+    await expect(host.review(input)).rejects.toThrow()
+  }
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+async function startReview(files = [change()], truncated = false) {
+  const fixture = await reviewFixture(files, truncated)
+  await fixture.request('a', bindReview)
+  const pending = fixture.host.review(fixture.input)
+  await fixture.started
+  return { ...fixture, pending }
+}
+
+it.skipIf(process.platform !== 'win32').each(['hung', 'exited', 'throw'] as const)(
+  'waits for review supervisor close and recovers after EOF (%s)', async state => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { host, input, child, pending, finish } = await startReview()
+    if (state === 'throw') {
+      child.stdin.end = () => { throw Error('broken pipe') }
+      child.kill.mockImplementation(() => { throw Error('already gone') })
+    }
+    host.revokeProject('a')
+    if (state !== 'throw') expect(child.stdin.writableEnded).toBe(true)
+    vi.advanceTimersByTime(250)
+    await expect(pending).rejects.toThrow('revoked')
+    if (state === 'exited') child.emit('exit', 1, null)
+    vi.advanceTimersByTime(20_000 - 250 - 1)
+    expect(child.kill).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(child.kill).toHaveBeenCalledTimes(state === 'exited' ? 0 : 1)
+    child.emit('error', Error('late error'))
+    await expect(host.review(input)).rejects.toThrow('busy')
+    await finish(1)
+
+    const next = await startReview()
+    child.emit('close', 1, null)
+    child.stdin.emit('error', Error('late pipe error'))
+    await expect(host.review(input)).rejects.toThrow('busy')
+    next.child.stdout.write('REVIEW 1\n')
+    await next.finish()
+    await expect(next.pending).resolves.toMatchObject({ files: [{ flags: 1 }] })
+    expect(next.child.kill).not.toHaveBeenCalled()
+  },
+)
+
+it.runIf(process.platform === 'win32')('writes only host rows and keeps stdin open through the exact review reply', async () => {
+  const path = '目录/\t\n.ts'
+  const { host, input, gitStatus, child, pending, finish } = await startReview([change(path, 2147483647, 3), change()])
+  expect(gitStatus).toHaveBeenCalledWith(input.projectPath, expect.any(AbortSignal))
+  expect(spawn).toHaveBeenCalledWith(exe, ['--aio-plugin-review-v1'], {
+    shell: false, windowsHide: true, stdio: 'pipe',
+  })
+  expect(child.stdin.read().toString()).toBe(`2147483647\t3\t${Buffer.from(path).toString('hex')}\n0\t0\t61\n\n`)
+  host.revokeProject('b')
+  child.stdout.write('REV')
+  child.stdout.write('IEW f')
+  child.stdout.write('0\n')
+  expect(child.stdin.writableEnded).toBe(false)
+  await expect(host.review(input)).rejects.toThrow('busy')
+  await finish()
+  await expect(pending).resolves.toEqual({ truncated: false, files: [
+    { path, additions: 2147483647, deletions: 3, flags: 15 },
+    { path: 'a', additions: 0, deletions: 0, flags: 0 },
+  ] })
+})
+
+it.runIf(process.platform === 'win32')('preserves complete rows, upstream truncation and the final LF at both limits', async () => {
+  const exact = `${'界'.repeat(10921)}ab`
+  for (const [files, upstream, count, size, truncated] of [
+    [[], false, 0, 1, false], [[], true, 0, 1, true],
+    [[change(exact)], false, 1, 65536, false],
+    [[change(`${exact}a`), change()], false, 0, 1, true],
+    [[change(), change(exact)], false, 1, 8, true],
+    [Array.from({ length: 201 }, () => change()), false, 200, 1401, true],
+  ] as const) {
+    const { child, pending, finish } = await startReview([...files], upstream)
+    const body: Buffer = child.stdin.read()
+    expect(body.length).toBe(size)
+    expect(body.toString().endsWith(count ? '\n\n' : '\n')).toBe(true)
+    child.stdout.write(`REVIEW ${'4'.repeat(count)}\n`)
+    await finish()
+    const result = await pending
+    expect(result.files).toHaveLength(count)
+    expect(result.truncated).toBe(truncated)
+  }
+})
+
+it.skipIf(process.platform !== 'win32').each([
+  'REVIEW A\n', 'REVIEW 0\r\n', 'REVIEW 00\n', 'REVIEW \n', 'REVIEW 1', 'REVIEW 1\nextra',
+  'REVIEW á\n', 'review 0\n', 'stderr', 'error', 'exit', 'stale', 'overflow',
+])('fails closed on review fault %j', async fault => {
+  const { child, current, pending, finish } = await startReview()
+  if (fault === 'overflow') child.stdout.write(Buffer.alloc(65536))
+  else child.stdout.write(Buffer.from(fault.includes(' ') ? fault : 'REVIEW 1\n', 'latin1'))
+  if (fault === 'stderr') child.stderr.write('unexpected')
+  if (fault === 'error') child.stdin.emit('error', Error('broken pipe'))
+  if (fault === 'stale') current.mockReturnValue(false)
+  await finish(fault === 'exit' ? 1 : 0)
+  await expect(pending).rejects.toThrow()
+})
+
+it.skipIf(process.platform !== 'win32').each(['timeout', 'revokeProject', 'reset', 'unbind', 'close'] as const)(
+  'cancels review by EOF and holds the slot until close on %s', async action => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { host, request, child, pending, finish, input } = await startReview()
+    if (action === 'timeout') vi.advanceTimersByTime(5000)
+    else if (action === 'unbind') await request('a', { ...bindReview, action })
+    else host[action]('a')
+    expect(child.stdin.writableEnded).toBe(true)
+    vi.advanceTimersByTime(250)
+    await expect(pending).rejects.toThrow(action === 'timeout' ? 'timed out' : 'revoked')
+    if (action === 'timeout' || action === 'reset') await expect(host.review(input)).rejects.toThrow('busy')
+    expect(spawn).toHaveBeenCalledTimes(1)
+    expect(child.kill).not.toHaveBeenCalled()
+    child.stdout.write('REVIEW 0\n')
+    await finish()
+  },
+)
 
 it('rejects caller controls, missing configuration, denied, stale and unbound probes', async () => {
   const { host, input, request, current, authorize } = await probeFixture()

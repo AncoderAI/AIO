@@ -38,6 +38,8 @@ function SkillIcon({ skill }: { skill: SkillRecord }) {
 }
 
 interface PluginsPageProps {
+  cancelReview?: PrimeWorkApi['plugins']['cancelReview']
+  review?: PrimeWorkApi['plugins']['review']
   probe?: PrimeWorkApi['plugins']['probe']
   resources?: PrimeWorkApi['plugins']['resources']
   projectId?: string
@@ -61,8 +63,9 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ probe, resources, projectId, operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ review, cancelReview, probe, resources, projectId, operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
   const { t } = useI18n()
+  const [reviewing, setReviewing] = useState(false)
   const packages = usePackageOperations(operation, activeProjectPath, onRefresh)
   const onMutateCapability = onMutateCapabilityProp ?? (async () => ({ ok: false, output: t('page.plugins.capabilityUnavailable') }))
   const [tab, setTab] = useState<DirectoryTab>('plugins')
@@ -223,14 +226,15 @@ export function PluginsPage({ probe, resources, projectId, operation, cliSetting
         <header className="plugin-header">
           <div><span className="eyebrow">{t('page.plugins.eyebrow', { name: HARNESS_SHORT_NAMES[harness] })}</span><h1>{t('page.plugins.title', { name: HARNESS_SHORT_NAMES[harness] })}</h1><p>{t('page.plugins.subtitle')}</p></div>
           <div>
-            <button type="button" className="button" onClick={() => { packages.reload(); void onRefresh() }}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.plugins.refresh')}</button>
+            <button type="button" className="button" disabled={reviewing} onClick={() => { packages.reload(); void onRefresh() }}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.plugins.refresh')}</button>
             <button type="button" className="button" onClick={() => setFilter('installed')}><Settings2 size={13}/> {t('page.plugins.manage')}</button>
             <button type="button" className="button button--primary" onClick={openAdd}><Plus size={14}/> {t('common.add')}</button>
           </div>
         </header>
         {resources && projectId?.trim() && activeProjectPath?.trim() ? (
           <ProjectResources key={JSON.stringify([projectId, activeProjectPath])}
-            resources={resources} probe={probe} projectId={projectId} projectPath={activeProjectPath}/>
+            resources={resources} probe={probe} review={review} cancelReview={cancelReview}
+            onReviewingChange={setReviewing} projectId={projectId} projectPath={activeProjectPath}/>
         ) : null}
         <div className="directory-tabs">
           <button type="button" className={tab === 'plugins' ? 'is-active' : ''} onClick={() => setTab('plugins')}>{t('nav.capabilities')}</button>

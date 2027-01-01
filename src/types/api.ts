@@ -1571,6 +1571,11 @@ export interface PrimeWorkApi {
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
+    cancelReview?(input: { projectId: string, projectPath: string, requestId: string }): Promise<boolean>
+    review?(input: { projectId: string, projectPath: string, requestId?: string }): Promise<{
+      truncated: boolean
+      files: Array<{ path: string, additions: number, deletions: number, flags: number }>
+    }>
     probe?(input: { projectId: string, projectPath: string }): Promise<{ ok: true }>
     resources?(input: {
       projectId: string; projectPath: string; action: 'list' | 'bind' | 'unbind'; id?: string

@@ -310,7 +310,7 @@ function domainApi(domain: DesktopDomain): object {
       if (domain === 'app' && property === 'onOpenFolder') {
         return (callback: () => void) => subscribe('app:open-folder', callback, true)
       }
-      if (domain === 'plugins' && property === 'probe' && !/^Win/i.test(navigator.platform)) return undefined
+      if (domain === 'plugins' && (property === 'probe' || property === 'review' || property === 'cancelReview') && !/^Win/i.test(navigator.platform)) return undefined
       if (domain === 'app' && property === 'readPasteText') {
         return /^Win/i.test(navigator.platform) ? () => tauri.core.invoke<string>('desktop_paste_text') : undefined
       }

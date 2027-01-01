@@ -1990,6 +1990,8 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:import-skills': return importSkills(first, aioSkillRoot())
     case 'plugins:set-skill-enabled': return setAioSkillEnabled(context.plugins, first, second, third)
     case 'plugins:refresh': return context.plugins.refresh()
+    case 'plugins:review': return context.resourceHost.review(first)
+    case 'plugins:cancel-review': return context.resourceHost.cancelReview(first)
     case 'plugins:probe': return context.resourceHost.probe(first)
     case 'plugins:resources': return context.resourceHost.handle(first)
     case 'plugins:operation': return pluginOperations(context).handle(context.plugins, first)
@@ -2546,7 +2548,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     if (!currentResourceProject(id, path)) throw new Error('Project is unavailable')
     await authorizedCwd(context, path, id)
     if (!currentResourceProject(id, path)) throw new Error('Project authorization changed')
-  }, currentResourceProject, process.platform === 'win32' ? resolve(__dirname, 'aio-terminal-host.exe') : undefined)
+  }, currentResourceProject, process.platform === 'win32' ? resolve(__dirname, 'aio-terminal-host.exe') : undefined,
+    (path, signal) => git.status(path, { signal, requireProjectRoot: true }))
   context = { resourceHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
@@ -3342,7 +3345,8 @@ After context compaction or a restart, use task-list --json to find your existin
       // A delayed resource read must not serialize unbind or project removal behind it.
       const resourceRead = request.channel === 'plugins:resources'
         && isRecord(request.args[0]) && request.args[0].action === 'list'
-      if (panelReads.has(request.channel) || memoryRead || resourceRead || request.channel === 'plugins:probe') startBackgroundRequest()
+      if (panelReads.has(request.channel) || memoryRead || resourceRead || request.channel === 'plugins:probe'
+        || request.channel === 'plugins:review' || request.channel === 'plugins:cancel-review') startBackgroundRequest()
       else queue = queue.then(() => {
         if (context.shuttingDown) {
           emit({ id: request.id, error: 'Workbench closed before this request started' })

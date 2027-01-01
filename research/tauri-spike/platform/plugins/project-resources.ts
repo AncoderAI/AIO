@@ -1,10 +1,11 @@
 import { randomInt, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { ProjectResource } from '../../../../src/types/api'
+import type { GitStatus, ProjectResource } from '../../../../src/types/api'
 import { openPackages, packageDigest } from './packages'
 import { runPluginProbe } from './plugin-probe'
 import { createResourceRpc } from './resource-rpc'
+import { runPluginReview } from './review-runner'
 
 // The host owns both the payload and its identity. No code, paths or permissions from the renderer.
 const resources = ([
@@ -25,26 +26,40 @@ const trusted = new Set(resources.map(item => item.digest))
 
 type Authorize = (id: string, path: string) => Promise<void>
 
-function parseRequest(input: unknown, probe = false) {
+function withDeadline<T>(work: Promise<T>, message: string) {
+  return new Promise<T>((resolve, reject) => {
+    const deadline = setTimeout(() => reject(Error(message)), 5000)
+    work.then(resolve, reject).finally(() => clearTimeout(deadline))
+  })
+}
+
+function parseRequest(input: unknown, kind: 'resource' | 'probe' | 'review' = 'resource') {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Invalid resource request')
   const prototype = Object.getPrototypeOf(input)
   if (prototype !== null && prototype !== Object.prototype) throw new TypeError('Invalid resource request')
   const field = (key: string) => Object.getOwnPropertyDescriptor(input, key)?.value as unknown
   const projectId = field('projectId')
   const projectPath = field('projectPath')
-  const keys = probe ? ['projectId', 'projectPath'] : ['projectId', 'projectPath', 'action', 'id']
+  const keys = ['projectId', 'projectPath']
+  if (kind === 'resource') keys.push('action', 'id')
+  if (kind === 'review') keys.push('requestId')
   if (Reflect.ownKeys(input).some(key => typeof key !== 'string' || !keys.includes(key))) {
     throw new TypeError('Invalid resource request')
   }
-  const action = probe ? 'list' : field('action')
+  const requestId = field('requestId')
+  if (Object.hasOwn(input, 'requestId') && (typeof requestId !== 'string'
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId))) {
+    throw new TypeError('Invalid review request ID')
+  }
+  const action = kind === 'resource' ? field('action') : 'list'
   const id = field('id')
   const target = resources.find(item => item.id === id)
   if (typeof projectId !== 'string' || !projectId.trim() || projectId.length > 256
-    || typeof projectPath !== 'string' || !projectPath || (probe && !projectPath.trim())
+    || typeof projectPath !== 'string' || !projectPath || (kind !== 'resource' && !projectPath.trim())
     || (action === 'list' ? id !== undefined : !target || (action !== 'bind' && action !== 'unbind'))) {
     throw new TypeError('Invalid resource request')
   }
-  return { projectId, projectPath, action, target }
+  return { projectId, projectPath, action, target, requestId: typeof requestId === 'string' ? requestId : undefined }
 }
 
 function bindingsFor(root: string, { projectId, action, target }: ReturnType<typeof parseRequest>) {
@@ -64,6 +79,7 @@ function bindingsFor(root: string, { projectId, action, target }: ReturnType<typ
 export function createProjectResourceHost(
   root: string, authorize: Authorize, current: (id: string, path: string) => boolean,
   probeExe?: string,
+  gitStatus?: (path: string, signal: AbortSignal) => Promise<GitStatus>,
 ) {
   const rpc = createResourceRpc(async ({ id }, signal) => {
     signal.throwIfAborted()
@@ -71,11 +87,11 @@ export function createProjectResourceHost(
     if (!resource) throw Error('Unknown resource')
     return resource.text
   })
-  const pending = new Set<{ projectId: string, cancel: () => void }>()
+  const pending = new Set<{ request: ReturnType<typeof parseRequest>, cancel: () => void }>()
   let closed = false
 
   function revokeProject(id: string) {
-    for (const request of pending) if (request.projectId === id) request.cancel()
+    for (const active of pending) if (active.request.projectId === id) active.cancel()
   }
 
   function reset() {
@@ -85,12 +101,13 @@ export function createProjectResourceHost(
   async function authorized<T>(
     request: ReturnType<typeof parseRequest>,
     perform: (bindings: Set<string>, allowed: () => boolean, channels: Set<() => void>) => Promise<T>,
+    authorizationTimeout?: string,
   ): Promise<T> {
     if (closed) throw Error('Resource host closed')
     const { projectId, projectPath } = request
     let rejectAuthorization: (error: Error) => void
     const channels = new Set<() => void>()
-    const active = { projectId, cancel }
+    const active = { request, cancel }
     function cancel() {
       pending.delete(active)
       for (const revoke of channels) revoke()
@@ -102,16 +119,17 @@ export function createProjectResourceHost(
 
     // Register before authorization so a late approval cannot resurrect an old request.
     try {
-      await new Promise<void>((resolve, reject) => {
+      const approval = new Promise<void>((resolve, reject) => {
         rejectAuthorization = reject
         pending.add(active)
         authorize(projectId, projectPath).then(resolve, reject)
       })
+      await (authorizationTimeout ? withDeadline(approval, authorizationTimeout) : approval)
       if (!allowed()) throw Error('Project authorization changed')
       const bindings = bindingsFor(root, request)
       if (request.action === 'unbind') {
         for (const other of pending) {
-          if (other !== active && other.projectId === projectId) other.cancel()
+          if (other !== active && other.request.projectId === projectId) other.cancel()
         }
       }
 
@@ -147,7 +165,7 @@ export function createProjectResourceHost(
 
   let probing = false
   async function probe(input: unknown) {
-    const request = parseRequest(input, true)
+    const request = parseRequest(input, 'probe')
     if (!probeExe) throw Error('Plugin probe unavailable')
     if (probing) throw Error('Plugin probe busy')
     probing = true
@@ -165,12 +183,56 @@ export function createProjectResourceHost(
     }
   }
 
+  function cancelReview(input: unknown) {
+    let identity: ReturnType<typeof parseRequest>
+    try {
+      identity = parseRequest(input, 'review')
+    } catch {
+      return false
+    }
+    if (!identity.requestId) return false
+    for (const { request, cancel } of pending) {
+      if (request.requestId === identity.requestId && request.projectId === identity.projectId
+        && request.projectPath === identity.projectPath) {
+        cancel()
+        return true
+      }
+    }
+    return false
+  }
+
+  let reviewing = false
+  async function review(input: unknown) {
+    const request = parseRequest(input, 'review')
+    if (!probeExe || !gitStatus) throw Error('Plugin review unavailable')
+    if (reviewing) throw Error('Plugin review busy')
+    reviewing = true
+    try {
+      return await authorized(request, async (bindings, allowed, channels) => {
+        if (!resources.some(item => item.id === 'review-checklist' && bindings.has(item.digest))) {
+          throw Error('Review checklist not bound')
+        }
+        const controller = new AbortController()
+        channels.add(() => controller.abort())
+        const reading = new Promise<GitStatus>((resolve, reject) => {
+          channels.add(() => reject(Error('Plugin review revoked')))
+          gitStatus(request.projectPath, controller.signal).then(resolve, reject)
+        })
+        const status = await withDeadline(reading, 'Git status timed out')
+        if (!allowed()) throw Error('Project authorization changed')
+        return runPluginReview(probeExe, status, controller.signal)
+      }, 'Review authorization timed out')
+    } finally {
+      reviewing = false
+    }
+  }
+
   function close() {
     closed = true
     reset()
   }
 
-  return { handle, probe, revokeProject, reset, close }
+  return { handle, probe, review, cancelReview, revokeProject, reset, close }
 }
 
 export function projectResources(root: string, input: unknown, authorize: Authorize): Promise<ProjectResource[]> {

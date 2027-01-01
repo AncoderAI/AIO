@@ -1,3 +1,4 @@
+use crate::plugin_review;
 use aio_terminal_host::{Outcome, PluginJob, ProjectScope};
 use std::{
     env, fs,
@@ -25,7 +26,7 @@ use windows_sys::Win32::{
 
 pub const MODE: &str = "--aio-plugin-probe-v1";
 pub const CHILD: &str = "--aio-plugin-probe-child-v1";
-const LIMIT: Duration = Duration::from_secs(15);
+pub const LIMIT: Duration = Duration::from_secs(15);
 const IMAGE: &str = "probe.exe";
 const LOCK: &str = "running.lock";
 
@@ -33,7 +34,7 @@ fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
 }
 
-fn hold_lock() -> io::Result<()> {
+pub fn require_container() -> io::Result<()> {
     // Direct invocation outside the sandbox must not lock a caller's file.
     let mut raw = null_mut();
     unsafe {
@@ -55,6 +56,11 @@ fn hold_lock() -> io::Result<()> {
             return Err(io::Error::other("expected AppContainer"));
         }
     }
+    Ok(())
+}
+
+fn hold_lock() -> io::Result<()> {
+    require_container()?;
     let file = fs::File::open(env::current_exe()?.with_file_name(LOCK))?;
     file.lock()?;
     thread::sleep(LIMIT);
@@ -171,7 +177,7 @@ impl Scratch {
     }
 
     fn clean(&self) -> io::Result<()> {
-        for name in [LOCK, IMAGE] {
+        for name in [plugin_review::INPUT, LOCK, IMAGE] {
             if let Err(e) = fs::remove_file(self.0.join(name)) {
                 if e.kind() != io::ErrorKind::NotFound {
                     return Err(e);
@@ -182,7 +188,17 @@ impl Scratch {
     }
 }
 
-fn launch(dir: &Path, sid: &Sid, job: &PluginJob) -> io::Result<(OwnedHandle, OwnedHandle)> {
+fn launch(
+    dir: &Path,
+    sid: &Sid,
+    job: &PluginJob,
+    output: Option<io::PipeWriter>,
+) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let child = if output.is_some() {
+        plugin_review::CHILD
+    } else {
+        CHILD
+    };
     let handle = job.handle().as_raw_handle();
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid.0,
@@ -190,7 +206,7 @@ fn launch(dir: &Path, sid: &Sid, job: &PluginJob) -> io::Result<(OwnedHandle, Ow
     };
     let exe = wide(dir.join(IMAGE));
     let cwd = wide(dir);
-    let mut args = wide(format!("{IMAGE} {CHILD}"));
+    let mut args = wide(format!("{IMAGE} {child}"));
     let mut root = [0u16; 261];
     let n = unsafe {
         windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW(
@@ -223,14 +239,27 @@ fn launch(dir: &Path, sid: &Sid, job: &PluginJob) -> io::Result<(OwnedHandle, Ow
     let mut info = PROCESS_INFORMATION::default();
     let mut bytes = 0;
     unsafe {
-        InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes);
+        // Only the review pipe writer may cross the process boundary.
+        let writer = output
+            .as_ref()
+            .map_or(null_mut(), AsRawHandle::as_raw_handle);
+        let count = 2 + u32::from(output.is_some());
+        if output.is_some() {
+            use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+            if SetHandleInformation(writer, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdOutput = writer;
+        }
+        InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes);
         if bytes == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
         startup.lpAttributeList = list;
-        if InitializeProcThreadAttributeList(list, 2, 0, &mut bytes) == 0 {
+        if InitializeProcThreadAttributeList(list, count, 0, &mut bytes) == 0 {
             return Err(io::Error::last_os_error());
         }
         let ok = UpdateProcThreadAttribute(
@@ -251,12 +280,22 @@ fn launch(dir: &Path, sid: &Sid, job: &PluginJob) -> io::Result<(OwnedHandle, Ow
                 null_mut(),
                 null(),
             ) != 0
+            && (output.is_none()
+                || UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    from_ref(&writer).cast(),
+                    size_of_val(&writer),
+                    null_mut(),
+                    null(),
+                ) != 0)
             && CreateProcessW(
                 exe.as_ptr(),
                 args.as_mut_ptr(),
                 null(),
                 null(),
-                0,
+                i32::from(output.is_some()),
                 EXTENDED_STARTUPINFO_PRESENT
                     | CREATE_NO_WINDOW
                     | CREATE_SUSPENDED
@@ -286,7 +325,7 @@ fn publish(line: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-type Input = Receiver<io::Result<usize>>;
+pub type Input = Receiver<io::Result<usize>>;
 
 fn cancelled(input: &Input, wait: Duration) -> io::Result<bool> {
     match input.recv_timeout(wait) {
@@ -332,17 +371,31 @@ fn monitor(
     }
 }
 
-fn supervise(dir: &Scratch, sid: &Sid, input: &Input, deadline: Instant) -> io::Result<()> {
+fn supervise(
+    dir: &Scratch,
+    sid: &Sid,
+    input: &Input,
+    deadline: Instant,
+    review: Option<&plugin_review::Request>,
+) -> io::Result<Vec<u8>> {
     let text = sid.text()?;
     let scope = ProjectScope::new(&text)?;
     io::copy(
         &mut fs::File::open(env::current_exe()?)?,
         &mut dir.create(IMAGE, &text, "GRGX")?,
     )?;
-    drop(dir.create(LOCK, &text, "GR")?);
-    let lock = fs::File::open(dir.0.join(LOCK))?;
+    let (reader, writer, lock) = if let Some(request) = review {
+        dir.create(plugin_review::INPUT, &text, "GR")?
+            .write_all(&request.bytes)?;
+        let (reader, writer) = io::pipe()?;
+        (Some(reader), Some(writer), None)
+    } else {
+        drop(dir.create(LOCK, &text, "GR")?);
+        (None, None, Some(fs::File::open(dir.0.join(LOCK))?))
+    };
     if cancelled(input, Duration::ZERO)? {
-        return scope.close();
+        scope.close()?;
+        return stopped(review);
     }
     // TerminateJobObject is asynchronous. Reserve time for the process to
     // signal and release its mapped image before deleting the scratch files.
@@ -351,7 +404,7 @@ fn supervise(dir: &Scratch, sid: &Sid, input: &Input, deadline: Instant) -> io::
         128 << 20,
         run_deadline.saturating_duration_since(Instant::now()),
     )?;
-    let (root, primary) = launch(&dir.0, sid, &job)?;
+    let (root, primary) = launch(&dir.0, sid, &job, writer)?;
     // Even cancellation during CreateProcess must reap the suspended root.
     let mut registration = None;
     let result = (|| {
@@ -363,7 +416,20 @@ fn supervise(dir: &Scratch, sid: &Sid, input: &Input, deadline: Instant) -> io::
             }
         }
         registration = Some(scope.resume(&job, &root, &primary)?);
-        monitor(input, &root, &lock, run_deadline)
+        if let Some(lock) = &lock {
+            return monitor(input, &root, lock, run_deadline);
+        }
+        loop {
+            if cancelled(input, Duration::from_millis(5))? {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match unsafe { WaitForSingleObject(root.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => return Ok(()),
+                WAIT_TIMEOUT if Instant::now() < run_deadline => (),
+                WAIT_TIMEOUT => return Err(io::ErrorKind::TimedOut.into()),
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
     })();
     let closed = scope.close();
     drop(primary);
@@ -377,11 +443,27 @@ fn supervise(dir: &Scratch, sid: &Sid, input: &Input, deadline: Instant) -> io::
     }
     result?;
     closed?;
-    if outcome? != Outcome::Revoked {
+    let outcome = outcome?;
+    if let Some(request) = review {
+        if outcome != Outcome::Exited(0) {
+            return Err(io::Error::other(format!("review child: {outcome:?}")));
+        }
+        return request.response(reader.ok_or_else(|| io::Error::other("missing review pipe"))?);
+    }
+    if outcome != Outcome::Revoked {
         return Err(io::Error::other("unexpected probe outcome"));
     }
-    lock.try_lock()?;
-    Ok(())
+    if let Some(lock) = lock {
+        lock.try_lock()?;
+    }
+    stopped(review)
+}
+
+fn stopped(review: Option<&plugin_review::Request>) -> io::Result<Vec<u8>> {
+    if review.is_some() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    Ok(b"STOPPED\n".to_vec())
 }
 
 pub fn run(child: bool) -> io::Result<()> {
@@ -393,6 +475,14 @@ pub fn run(child: bool) -> io::Result<()> {
     thread::Builder::new().spawn(move || {
         let _ = tx.send(io::stdin().read(&mut [0]));
     })?;
+    sandbox(&input, deadline, None)
+}
+
+pub fn sandbox(
+    input: &Input,
+    deadline: Instant,
+    review: Option<&plugin_review::Request>,
+) -> io::Result<()> {
     let name = format!(
         "aio.probe.{}.{}",
         std::process::id(),
@@ -403,7 +493,7 @@ pub fn run(child: bool) -> io::Result<()> {
     );
     let sid = Sid::create(&name)?;
     let result = Scratch::new(&name).and_then(|dir| {
-        let result = supervise(&dir, &sid, &input, deadline);
+        let result = supervise(&dir, &sid, input, deadline, review);
         dir.clean()?;
         result
     });
@@ -411,9 +501,12 @@ pub fn run(child: bool) -> io::Result<()> {
     if hr != 0 {
         return Err(io::Error::other(format!("delete AppContainer: {hr:#x}")));
     }
-    result?;
+    let line = result?;
+    if review.is_some() && cancelled(input, Duration::ZERO)? {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    publish(b"STOPPED\n")
+    publish(&line)
 }

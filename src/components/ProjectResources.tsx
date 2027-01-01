@@ -4,20 +4,48 @@ import { useI18n } from '@/lib/i18n'
 import type { PrimeWorkApi, ProjectResource } from '@/types/api'
 
 interface ProjectResourcesProps {
+  cancelReview?: PrimeWorkApi['plugins']['cancelReview']
+  onReviewingChange?: (running: boolean) => void
+  review?: PrimeWorkApi['plugins']['review']
   probe?: PrimeWorkApi['plugins']['probe']
   resources: NonNullable<PrimeWorkApi['plugins']['resources']>
   projectId: string
   projectPath: string
 }
 
-export function ProjectResources({ probe, resources, projectId, projectPath }: ProjectResourcesProps) {
+export function ProjectResources({ review, cancelReview, onReviewingChange, probe, resources, projectId, projectPath }: ProjectResourcesProps) {
   const { locale, t } = useI18n()
   const zh = locale === 'zh-CN'
   const [items, setItems] = useState<ProjectResource[]>([])
   const [busy, setBusy] = useState(true)
   const [failure, setFailure] = useState<'list' | 'bind' | 'unbind' | null>(null)
   const [check, setCheck] = useState<'running' | 'passed' | 'failed' | null>(null)
+  const [report, setReport] = useState<Awaited<ReturnType<NonNullable<ProjectResourcesProps['review']>>> | 'running' | 'failed' | null>(null)
   const latest = useRef(0)
+  const activeReview = useRef<(() => void) | null>(null)
+  const reviewing = report === 'running'
+
+  useEffect(() => {
+    if (!reviewing) return
+    onReviewingChange?.(true)
+    return () => onReviewingChange?.(false)
+  }, [reviewing, onReviewingChange])
+
+  async function reviewChanges() {
+    if (!review || busy || activeReview.current) return
+    const current = latest.current
+    setReport('running')
+    try {
+      const input = { projectId, projectPath, requestId: crypto.randomUUID() }
+      activeReview.current = () => { void cancelReview?.(input).catch(() => undefined) }
+      const result = await review(input)
+      if (current === latest.current) setReport(result)
+    } catch {
+      if (current === latest.current) setReport('failed')
+    } finally {
+      if (current === latest.current) activeReview.current = null
+    }
+  }
   async function checkHost() {
     if (!probe || busy || check === 'running') return
     const current = latest.current
@@ -32,6 +60,9 @@ export function ProjectResources({ probe, resources, projectId, projectPath }: P
   const request = useCallback(async (item?: ProjectResource) => {
     const current = ++latest.current
     const action = !item ? 'list' : item.bound ? 'unbind' : 'bind'
+    activeReview.current?.()
+    activeReview.current = null
+    setReport(null)
     setCheck(null)
     setBusy(true)
     setFailure(null)
@@ -49,7 +80,11 @@ export function ProjectResources({ probe, resources, projectId, projectPath }: P
 
   useEffect(() => {
     void request()
-    return () => { latest.current++ }
+    return () => {
+      latest.current++
+      activeReview.current?.()
+      activeReview.current = null
+    }
   }, [request])
 
   const errors = zh
@@ -59,7 +94,7 @@ export function ProjectResources({ probe, resources, projectId, projectPath }: P
     <section aria-busy={busy}>
       <div className="directory-heading">
         <h2>{zh ? '内置只读资源' : 'Built-in read-only resources'}</h2>
-        <button type="button" className="button" disabled={busy || check === 'running'} onClick={() => void request()}>
+        <button type="button" className="button" disabled={busy || reviewing || check === 'running'} onClick={() => void request()}>
           {failure ? (zh ? '重试' : 'Retry') : t('page.plugins.refresh')}
         </button>
       </div>
@@ -80,6 +115,31 @@ export function ProjectResources({ probe, resources, projectId, projectPath }: P
               : (zh ? '自检失败，请重试' : 'Process check failed. Try again.')}</p>}
         </div>
       )}
+      {review && items.some(item => item.id === 'review-checklist' && item.bound) && (
+        <div>
+          <button type="button" className="button" disabled={busy || reviewing} onClick={() => void reviewChanges()}>
+            {zh ? '审查 Git 变更' : 'Review Git changes'}
+          </button>
+          <p>{zh ? '根据文件名和增删行数标记审查重点，不检查文件内容。已暂存和未暂存变更分开统计。0/0 表示没有行数变化或行数不可用（如二进制文件）。' : 'Flags names and line counts only. Staged and unstaged changes count separately. 0/0 means no line changes or unavailable counts (e.g. binary files).'}</p>
+          {report === 'running' && <p role="status">{zh ? '正在分析变更…' : 'Reviewing changes…'}</p>}
+          {report === 'failed' && <p role="alert">{zh ? '审查失败，请检查 Git 状态和插件进程后重试。' : 'Review failed. Check Git status and the plugin process, then retry.'}</p>}
+          {report && typeof report === 'object' && (
+            <div role="status">
+              <p>{zh ? '已分析变更条目' : 'Change entries reviewed'} · {report.files.length}</p>
+              {report.truncated && <p>{zh ? '只分析了部分变更，结果不完整。' : 'Only part of the changes could be reviewed.'}</p>}
+              <ul style={{ maxHeight: '18rem', overflow: 'auto', overflowWrap: 'anywhere' }}>
+                {report.files.map((file, i) => (
+                  <li key={i}>
+                    <code>{file.path}</code> {file.additions || file.deletions ? `+${file.additions} −${file.deletions}` : '0/0'}
+                    {(zh ? ['敏感文件名', '依赖变更', '大改动 ≥500 行', '测试文件'] : ['Sensitive name', 'Dependency', 'Large change ≥500 lines', 'Test file'])
+                      .map((label, bit) => (file.flags & (1 << bit)) ? <strong key={label}> · {label}</strong> : null)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
       <div className="directory-list">
         {items.map(item => {
           const label = item.bound ? (zh ? '解绑' : 'Unbind') : (zh ? '绑定到项目' : 'Bind to project')
@@ -93,7 +153,7 @@ export function ProjectResources({ probe, resources, projectId, projectPath }: P
                 )}
               </div>
               <button type="button" className="button" aria-label={`${label} · ${item.title}`}
-                disabled={busy} onClick={() => void request(item)}>{label}</button>
+                disabled={busy || (reviewing && !item.bound)} onClick={() => void request(item)}>{label}</button>
             </article>
           )
         })}

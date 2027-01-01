@@ -481,6 +481,7 @@ export function resolveExecutable(source: ExecutableSource): string | null {
 }
 
 export function runProcess(file: string, args: readonly string[], options: {
+  signal?: AbortSignal
   cwd?: string
   beforeSpawn?: () => Promise<void>
   timeoutMs?: number
@@ -497,7 +498,11 @@ export function runProcess(file: string, args: readonly string[], options: {
     return Promise.reject(new TypeError(`process input must not exceed ${PROCESS_INPUT_LIMIT} bytes`))
   }
 
+  const { signal } = options
+  if (signal?.aborted) return Promise.reject(signal.reason)
+  let running: ChildProcess | undefined
   const launch = () => new Promise<ProcessResult>((resolve, reject) => {
+    signal?.throwIfAborted()
     const invocation = prepareExecutableSpawn(file, args, options.env ?? safeChildEnvironment())
     const child = spawn(invocation.file, invocation.args, {
       cwd: options.cwd,
@@ -508,6 +513,7 @@ export function runProcess(file: string, args: readonly string[], options: {
       detached: process.platform !== 'win32',
     })
     activeChildren.add(child)
+    running = child
     if (options.input !== undefined) child.stdin?.on('error', () => { /* child close/error reports the process result */ })
     const stdout: Buffer[] = []
     const stderr: Buffer[] = []
@@ -553,6 +559,7 @@ export function runProcess(file: string, args: readonly string[], options: {
     child.stderr?.on('data', (chunk: Buffer) => { stderrBytes += chunk.length; collect(stderr, chunk) })
 
     const finish = (): void => {
+      running = undefined
       activeChildren.delete(child)
       clearTimeout(timer)
       if (limitKillTimer) clearTimeout(limitKillTimer)
@@ -591,5 +598,16 @@ export function runProcess(file: string, args: readonly string[], options: {
     if (options.input !== undefined) child.stdin?.end(options.input)
   })
   const gate = options.beforeSpawn
-  return processAdmission.run(gate ? () => gate().then(launch) : launch)
+  const admitted = processAdmission.run(gate ? () => gate().then(launch) : launch)
+  if (!signal) return admitted
+  // Release the caller immediately, but keep the admission slot until child close.
+  return new Promise<ProcessResult>((resolve, reject) => {
+    const abort = () => {
+      if (running) terminateChild(running, 'SIGKILL')
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    if (signal.aborted) abort()
+    admitted.finally(() => signal.removeEventListener('abort', abort)).then(resolve, reject)
+  })
 }

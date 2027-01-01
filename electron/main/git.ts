@@ -6,6 +6,7 @@ import type { GitCommitDetails, GitCommitFile, GitDiff, GitFileChange, GitHistor
 import { restrictedGitEnvironment, runProcess, userGitPushEnvironment, type ProcessResult } from './process-utils'
 import { errorMessage, isRecord, requireGitPath, requireString, stripAnsi } from './validation'
 
+interface GitStatusOptions { signal?: AbortSignal; requireProjectRoot?: boolean }
 interface Numstat { additions: number; deletions: number }
 interface ParsedNumstat { values: Map<string, Numstat>; truncated: boolean }
 
@@ -40,7 +41,7 @@ function hardenedGitArgs(args: readonly string[], extraConfig: readonly string[]
   return [...result, ...args]
 }
 
-function runGit(cwd: string, args: readonly string[], options: { timeoutMs: number; maxBytes: number; input?: string }, extraConfig: readonly string[] = []): Promise<ProcessResult> {
+function runGit(cwd: string, args: readonly string[], options: { timeoutMs: number; maxBytes: number; input?: string; signal?: AbortSignal }, extraConfig: readonly string[] = []): Promise<ProcessResult> {
   return runProcess('git', hardenedGitArgs(args, extraConfig), { cwd, ...options, env: restrictedGitEnvironment() })
 }
 
@@ -258,8 +259,9 @@ function filterDriverFromKey(key: string): string | undefined {
  * this reflects the repository scope (plus its includes and the hardened
  * command-line overrides). Later values win, matching Git precedence.
  */
-async function repositoryConfig(cwd: string): Promise<Map<string, string>> {
+async function repositoryConfig(cwd: string, signal?: AbortSignal): Promise<Map<string, string>> {
   const result = await runGit(cwd, ['config', '--includes', '--null', '--list'], {
+    signal,
     timeoutMs: 5_000,
     maxBytes: GIT_CONFIG_OUTPUT_LIMIT,
   })
@@ -403,12 +405,13 @@ function changedPathStatesFromStatus(output: string): Map<string, ChangedPathSta
 }
 
 
-async function rejectFilteredPaths(cwd: string, paths: readonly string[], overrides: readonly string[]): Promise<void> {
+async function rejectFilteredPaths(cwd: string, paths: readonly string[], overrides: readonly string[], signal?: AbortSignal): Promise<void> {
   if (!paths.length) return
   // Feed the paths to one bounded process. Status output and direct mutation inputs
   // are capped, so this inspects every path without an attacker causing an
   // unbounded sequence of check-attr subprocesses.
   const result = await runGit(cwd, ['check-attr', '-z', '--stdin', 'filter'], {
+    signal,
     timeoutMs: 10_000,
     maxBytes: GIT_CONFIG_OUTPUT_LIMIT,
     input: `${paths.join('\0')}\0`,
@@ -636,9 +639,9 @@ export class GitService {
    * whole call graph of one operation reuses this context instead of
    * re-resolving the toplevel or re-reading the configuration.
    */
-  private async withRepositoryGuards(cwdValue: unknown, paths?: readonly string[]): Promise<RepositoryContext> {
-    const cwd = await this.repositoryCwd(requireString(cwdValue, 'cwd', { min: 1, max: 4096 }))
-    const config = await repositoryConfig(cwd)
+  private async withRepositoryGuards(cwdValue: unknown, paths?: readonly string[], options?: GitStatusOptions): Promise<RepositoryContext> {
+    const cwd = await this.repositoryCwd(requireString(cwdValue, 'cwd', { min: 1, max: 4096 }), options)
+    const config = await repositoryConfig(cwd, options?.signal)
     const overrides = filterOverridesFromConfig(config)
     if (paths?.length) await rejectFilteredPaths(cwd, paths, overrides)
     return { cwd, overrides, config }
@@ -813,20 +816,24 @@ export class GitService {
     return removeGitWorktree(cwd, worktreePath)
   }
 
-  async status(cwdValue: unknown): Promise<GitStatus> {
+  async status(cwdValue: unknown, options?: GitStatusOptions): Promise<GitStatus> {
+    const signal = options?.signal
     try {
-      const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
-      const statusResult = await runGit(cwd, ['status', '--porcelain=v1', '--branch', '--untracked-files=all', '--ignore-submodules=all', '-z'], { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides)
+      const { cwd, overrides } = await this.withRepositoryGuards(cwdValue, undefined, options)
+      const limits = { signal, timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }
+      const statusResult = await runGit(cwd, ['status', '--porcelain=v1', '--branch', '--untracked-files=all', '--ignore-submodules=all', '-z'], limits, overrides)
       requireProcessSuccess('Git status', statusResult)
-      await rejectFilteredPaths(cwd, [...changedPathStatesFromStatus(statusResult.stdout).keys()], overrides)
+      await rejectFilteredPaths(cwd, [...changedPathStatesFromStatus(statusResult.stdout).keys()], overrides, signal)
       const [unstagedResult, stagedResult] = await Promise.all([
-        runGit(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--numstat', '-z'], { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides),
-        runGit(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--cached', '--numstat', '-z'], { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides),
+        runGit(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--numstat', '-z'], limits, overrides),
+        runGit(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--cached', '--numstat', '-z'], limits, overrides),
       ])
+      signal?.throwIfAborted()
       requireProcessSuccess('Git unstaged statistics', unstagedResult)
       requireProcessSuccess('Git staged statistics', stagedResult)
       return parseStatus(statusResult.stdout, parseNumstat(stagedResult.stdout), parseNumstat(unstagedResult.stdout))
     } catch (error) {
+      signal?.throwIfAborted()
       const message = errorMessage(error).slice(0, GIT_ERROR_LIMIT)
       // Only a genuine "not a repository" detection may claim there is no repo.
       // Every other failure (authorization, filter guard, timeout, output limit)
@@ -996,13 +1003,21 @@ export class GitService {
     return { ok: true, output: output || `Pushed to ${destination}.`, remote: target.remote, ref: target.ref }
   }
 
-  private async repositoryCwd(value: string): Promise<string> {
+  private async repositoryCwd(value: string, options?: GitStatusOptions): Promise<string> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
     const cwd = await this.authorizeCwd(value)
-    const result = await runGit(cwd, ['rev-parse', '--show-toplevel'], { timeoutMs: 5_000, maxBytes: 64 * 1024 })
+    const result = await runGit(cwd, ['rev-parse', '--show-toplevel'], { signal, timeoutMs: 5_000, maxBytes: 64 * 1024 })
     requireProcessSuccess('Git repository root inspection', result)
-    const repositoryRoot = result.stdout.trim()
+    const repositoryRoot = result.stdout.replace(/\r?\n$/, '')
     if (!repositoryRoot) throw new Error('Git repository root inspection returned no path')
-    return this.authorizeCwd(repositoryRoot)
+    if (!options?.requireProjectRoot) return this.authorizeCwd(repositoryRoot)
+
+    const project = await realpath(cwd)
+    if (project !== await realpath(repositoryRoot)) throw new Error('Project root is not a Git repository root')
+    const authorizedRoot = await this.authorizeCwd(repositoryRoot)
+    if (project !== await realpath(authorizedRoot)) throw new Error('Authorized Git root differs from the project root')
+    return authorizedRoot
   }
 
   private validPaths(value: unknown): string[] {

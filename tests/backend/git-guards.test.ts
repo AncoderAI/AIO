@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -35,6 +35,55 @@ const repository = () => {
   git(cwd, 'commit', '-qm', 'base')
   return cwd
 }
+
+describe('Git status scope and cancellation', () => {
+  it('stops at root inspection for an authorized subdirectory and preserves legacy discovery', async () => {
+    const cwd = repository()
+    const subdir = join(cwd, 'nested')
+    mkdirSync(subdir)
+    writeFileSync(join(cwd, 'parent.txt'), 'private')
+    const authorize = vi.fn(async (path: string) => path)
+    const service = new GitService(authorize)
+    expect(await service.status(subdir, { requireProjectRoot: true })).toMatchObject({ isRepo: false, files: [] })
+    expect(authorize).toHaveBeenCalledExactlyOnceWith(subdir)
+    expect(spawnedGitArgs()).toEqual([['rev-parse', '--show-toplevel']])
+    expect((await service.status(subdir)).files.map(file => file.path)).toContain('parent.txt')
+  })
+
+  it('uses the authorized project and passes the signal through every guarded status command', async () => {
+    const cwd = repository()
+    writeFileSync(join(cwd, 'file.txt'), 'changed\n')
+    const authorize = vi.fn(async () => cwd)
+    const signal = new AbortController().signal
+    const status = await new GitService(authorize).status('project-alias', { signal, requireProjectRoot: true })
+    expect(status.error).toBeUndefined()
+    expect(authorize).toHaveBeenCalledTimes(2)
+    expect(spawnedGitArgs().map(args => args[0])).toEqual(['rev-parse', 'config', 'status', 'check-attr', 'diff', 'diff'])
+    for (const [, , options] of vi.mocked(runProcess).mock.calls) expect(options?.signal).toBe(signal)
+  })
+
+  it('does not start Git when already cancelled', async () => {
+    const signal = AbortSignal.abort()
+    await expect(new GitService(async path => path).status(tmpdir(), { signal })).rejects.toBe(signal.reason)
+    expect(runProcess).not.toHaveBeenCalled()
+  })
+
+  it('terminates a running root inspection and skips subsequent commands', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'git-status-abort-'))
+    dirs.push(cwd)
+    const actual = await vi.importActual<typeof import('../../electron/main/process-utils')>('../../electron/main/process-utils')
+    vi.mocked(runProcess).mockImplementationOnce((_, __, options) => actual.runProcess(process.execPath, [
+      '-e', "require('node:fs').writeFileSync('pid', String(process.pid)); setInterval(() => {}, 1000)",
+    ], options))
+    const controller = new AbortController()
+    const pending = new GitService(async path => path).status(cwd, { signal: controller.signal })
+    const pid = await vi.waitFor(() => Number(readFileSync(join(cwd, 'pid'), 'utf8')), { timeout: 2500 })
+    controller.abort()
+    await expect(pending).rejects.toBe(controller.signal.reason)
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 2500 })
+    expect(runProcess).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('withRepositoryGuards spawn dedupe', () => {
   it('resolves the toplevel and configuration exactly once per status call graph', async () => {
