@@ -6,10 +6,21 @@ vi.mock('../../src/main', () => ({}))
 it('forwards usage filters and results through the Tauri desktop request channel', async () => {
   const result = { overview: { requests: 27, costUsd: null } }
   const invoke = vi.fn().mockResolvedValue(result)
-  const desktop = { __TAURI__: { core: { invoke } }, prime: undefined as PrimeWorkApi | undefined }
+  const dispose = vi.fn()
+  const listen = vi.fn().mockResolvedValue(dispose)
+  const desktop = { __TAURI__: { core: { invoke }, event: { listen } }, prime: undefined as PrimeWorkApi | undefined }
   vi.stubGlobal('window', desktop)
   try {
     await import('../../research/tauri-spike/workbench-renderer')
+    const receive = vi.fn()
+    const unsubscribe = desktop.prime?.usage?.onRecent?.(receive)
+    expect(listen).toHaveBeenCalledWith('desktop-event', expect.any(Function))
+    const event = { payload: { event: 'usage:recent', payload: [{ id: 'new' }] } }
+    listen.mock.calls.at(-1)![1](event)
+    expect(receive).toHaveBeenCalledWith(event.payload.payload)
+    unsubscribe?.()
+    await Promise.resolve()
+    expect(dispose).toHaveBeenCalledOnce()
     invoke.mockResolvedValueOnce(null)
     await expect(desktop.prime?.usage?.snapshot?.()).resolves.toBeNull()
     expect(invoke).toHaveBeenCalledWith('desktop_request', { channel: 'usage:snapshot', args: [] })

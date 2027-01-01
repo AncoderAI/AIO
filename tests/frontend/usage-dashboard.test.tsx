@@ -201,6 +201,53 @@ it('ignores a snapshot that arrives after the initial refresh result', async () 
   expect(container.querySelector('time')).toBeNull()
 })
 
+it('shows recent rows without changing cached statistics and pages 1 → 2 → 1 during a refresh', async () => {
+  const fresh = deferred<UsageResult>()
+  const old = { ...data, snapshot: 'old', asOf: now - hour, overview: { ...summary, requests: 7400 },
+    requests: { ...data.requests, total: 7400 } }
+  snapshot.mockResolvedValue(old)
+  query.mockReturnValueOnce(fresh.promise).mockImplementation(async q => ({
+    ...old, requests: { ...old.requests, page: q!.page!, items: [{ ...data.requests.items[0], model: 'page-' + q!.page }] },
+  }))
+  let receive!: (rows: UsageResult['requests']['items']) => void
+  const unsubscribe = vi.fn()
+  const onRecent = (cb: typeof receive) => {
+    receive = cb
+    return unsubscribe
+  }
+  await act(async () => root.render(<UsageDashboard api={{ query, snapshot, onRecent }} />))
+  await act(async () => receive([{ ...data.requests.items[0], model: 'latest', timestamp: now }]))
+  expect(find('tbody').textContent).toContain('latest')
+  expect(find('.usage-cards').textContent).toContain('7,400')
+  expect(find('time').getAttribute('datetime')).toBe(new Date(now - hour).toISOString())
+  expect(find('.usage-pages').textContent).toContain('1 / 296')
+  expect(find('[aria-label="Previous page"]').hasAttribute('disabled')).toBe(true)
+  await click('[aria-label="Next page"]')
+  expect(unsubscribe).toHaveBeenCalledOnce()
+  expect(find('.usage-pages').textContent).toContain('2 / 296')
+  expect(find('tbody').textContent).toContain('page-2')
+  await act(async () => {
+    receive(data.requests.items)
+    fresh.resolve(data)
+  })
+  expect(find('.usage-pages').textContent).toContain('2 / 296')
+  await click('[aria-label="Previous page"]')
+  expect(find('.usage-pages').textContent).toContain('1 / 296')
+  expect(find('tbody').textContent).toContain('page-1')
+  expect(query.mock.calls.slice(1).map(([q]) => [q?.page, q?.snapshot])).toEqual([[2, 'old'], [1, 'old']])
+})
+
+it('accepts the requested page from a newer complete dashboard view', async () => {
+  query.mockResolvedValueOnce({ ...data, snapshot: 'old' })
+    .mockResolvedValueOnce({ ...data, snapshot: 'new', requests: { ...data.requests, page: 2 } })
+  await render()
+  await click('[aria-label="Next page"]')
+  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, refresh: false, snapshot: 'old', followLatest: true }))
+  expect(find('.usage-pages').textContent).toContain('2 / 2')
+  expect(find('[aria-label="Next page"]').hasAttribute('disabled')).toBe(true)
+  expect(container.querySelector('[role=alert]')).toBeNull()
+})
+
 it('discards the initial snapshot and refresh when the selected range changes', async () => {
   const cached = deferred<UsageResult | null>()
   const initial = deferred<UsageResult>()

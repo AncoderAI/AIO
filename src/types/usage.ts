@@ -13,6 +13,8 @@ export interface UsageMeasurement extends Omit<UsageTokens, 'totalTokens'> {
 }
 export interface UsageQuery {
   snapshot?: string
+  /** Dashboard navigation may move to a newer complete view with the same filters. */
+  followLatest?: boolean
   refresh?: boolean
   range?: '24h' | '7d' | '30d' | 'all'
   app?: UsageApp

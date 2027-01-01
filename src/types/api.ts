@@ -5,7 +5,7 @@
  */
 import type { CodingActivity, CodingMessage } from './coding'
 import type { ScheduledTaskRecord } from './scheduled-tasks'
-import type { UsageQuery, UsageResult } from './usage'
+import type { UsageQuery, UsageRequest, UsageResult } from './usage'
 
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
@@ -1509,6 +1509,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
   }
   usage?: {
+    onRecent?(callback: (rows: UsageRequest[]) => void): () => void
     snapshot?(): Promise<UsageResult | null>
     query(query?: UsageQuery): Promise<UsageResult>
   }

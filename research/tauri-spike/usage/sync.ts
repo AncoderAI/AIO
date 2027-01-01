@@ -1,7 +1,7 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, type Stats } from 'node:fs'
 import { opendir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import type { UsageApp, UsageRequest } from '../../../src/types/usage'
 import { type Context, grokTurn, parseLine } from './parse'
@@ -46,7 +46,7 @@ interface Cursor {
   preview?: Context
 }
 
-export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measurements: string) {
+export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measurements: string, recentAt?: number) {
   db.exec('CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID')
   const mark = db.prepare('INSERT OR IGNORE INTO seen VALUES(?)')
   const lookup = db.prepare('SELECT metadata FROM cursors WHERE path=?')
@@ -74,8 +74,12 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
     while (erase.run(path, 0).changes) await setImmediate()
   }
 
-  async function read(path: string, app: UsageApp, capture = false, rebuild?: { seed?: Cursor['seed'] }) {
-    const { ino, size, mtimeMs: mtime } = await stat(path)
+  // Defer large backfills intact. A byte tail without its parser context
+  // would corrupt cumulative counters and fork attribution.
+  let previewBudget = 2 * 1024 * 1024
+  const discoveryDeadline = performance.now() + 300
+  async function read(path: string, app: UsageApp, capture = false, rebuild?: { seed?: Cursor['seed'] }, info?: Stats) {
+    const { ino, size, mtimeMs: mtime } = info ?? await stat(path)
     mark.run(path)
     const saved = lookup.get(path)
     const codex = app === 'codex' && !capture
@@ -85,6 +89,11 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
     const old = rebuild || missingHeader || (codex && !cached?.codex) ? undefined : cached
     if (old?.complete && old.ino === ino && old.size === size && old.mtime === mtime) return
     const resume = old && old.ino === ino && (size > old.size || (!old.complete && size === old.size && mtime === old.mtime))
+    if (recentAt !== undefined && !rebuild) {
+      const bytes = size - (resume ? old.offset : 0)
+      if (bytes > previewBudget) return
+      previewBudget -= bytes
+    }
     if (!resume) await clear(path)
     const cursor: Cursor = resume
       ? { ...old, size, mtime, complete: false, preview: undefined }
@@ -171,24 +180,81 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
     if (codex) changed.run(preview.session, earliest)
   }
 
-  async function visit(path: string, app: UsageApp, directory = true, capture = false) {
+  function failed(error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code?.startsWith('ERR_SQLITE')) throw error
+    if (code !== 'ENOENT') skippedFiles++
+  }
+
+  async function visit(path: string, app: UsageApp, depth = Infinity) {
     try {
-      if (!directory) return await read(path, app, capture)
+      const files: string[] = []
+      const newest: { path: string; info: Stats }[] = []
+      async function batch() {
+        // Overlap filesystem metadata reads, keeping parser and SQLite writes serial.
+        const stats = await Promise.allSettled(files.map(file => stat(file)))
+        for (const [i, info] of stats.entries()) {
+          if (info.status === 'rejected') failed(info.reason)
+          else if (recentAt !== undefined) newest.push({ path: files[i], info: info.value })
+          else await read(files[i], app, false, undefined, info.value).catch(failed)
+        }
+        if (newest.length) newest.sort((a, b) => b.info.mtimeMs - a.info.mtimeMs).splice(6)
+        files.length = 0
+      }
       for await (const entry of await opendir(path)) {
+        if (recentAt !== undefined && performance.now() >= discoveryDeadline) break
         const file = join(path, entry.name)
-        if (entry.isDirectory()) await visit(file, app)
-        else if (entry.isFile() && (app === 'grok-build' ? entry.name === 'updates.jsonl' : entry.name.endsWith('.jsonl'))) await visit(file, app, false)
+        if (entry.isDirectory()) {
+          if (!depth) continue
+          if (recentAt !== undefined) files.push(file)
+          else {
+            if (files.length) await batch()
+            await visit(file, app)
+          }
+        } else if (entry.isFile() && (app === 'grok-build' ? entry.name === 'updates.jsonl' : entry.name.endsWith('.jsonl'))) {
+          files.push(file)
+        }
+        if (files.length === 32) await batch()
+      }
+      if (files.length) await batch()
+      for (const item of newest) {
+        if (item.info.isDirectory()) await visit(item.path, app, depth - 1)
+        else await read(item.path, app, false, undefined, item.info).catch(failed)
       }
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code?.startsWith('ERR_SQLITE')) throw error
-      if (code !== 'ENOENT') skippedFiles++
+      failed(error)
     }
   }
-  for (const [path, app] of roots) await visit(path, app)
-  await visit(measurements, 'codex', false, true)
-  db.exec('CREATE TEMP TABLE obsolete AS SELECT path FROM cursors EXCEPT SELECT path FROM seen')
-  for (const row of db.prepare('SELECT path FROM obsolete').iterate()) await clear(String(row.path))
+  if (recentAt === undefined) {
+    for (const [path, app] of roots) await visit(path, app)
+    await read(measurements, 'codex', true).catch(failed)
+  } else {
+    // Resume the active logs before walking historical directories. Never prune
+    // unseen cursors during this pass. Also probe new sessions in recent folders.
+    await read(measurements, 'codex', true).catch(failed)
+    const active = db.prepare(`SELECT r.path FROM winners w INDEXED BY timeline
+      CROSS JOIN requests r ON r.rowid=w.seq ORDER BY w.ts DESC,w.id LIMIT 64`).all()
+    for (const path of new Set(active.map(row => String(row.path)))) {
+      if (path === measurements) continue
+      for (const [root, app] of roots) {
+        if (path.startsWith(root + sep)) {
+          await read(path, app).catch(failed)
+          break
+        }
+      }
+    }
+    const date = new Date(recentAt)
+    const day = [String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')]
+    for (const [root, app] of roots) {
+      if (basename(root) === 'archived_sessions') continue
+      if (app === 'codex') await visit(join(root, ...day), app, 0)
+      await visit(root, app, app === 'codex' ? 0 : 1)
+    }
+  }
+  if (recentAt === undefined) {
+    db.exec('CREATE TEMP TABLE obsolete AS SELECT path FROM cursors EXCEPT SELECT path FROM seen')
+    for (const row of db.prepare('SELECT path FROM obsolete').iterate()) await clear(String(row.path))
+  }
   // Directory order is arbitrary across active and archived logs. Sort compact
   // cursor metadata on disk, keeping only the preceding page in memory.
   if (db.prepare('SELECT 1 FROM changed LIMIT 1').get()) {
@@ -213,6 +279,8 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
       }
       previous = cursor.preview ?? cursor.context
     }
+    db.exec('DROP TABLE pages; DROP TABLE affected')
   }
+  db.exec('DROP TABLE changed; DROP TABLE seen')
   return skippedFiles
 }

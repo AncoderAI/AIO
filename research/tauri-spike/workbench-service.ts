@@ -117,10 +117,10 @@ import { gatewayDispatchModels } from '../../src/lib/gateway-agent-routes'
 declare const AIO_USAGE_WORKER_ENTRY: string
 const usageWorker = createUsageWorker(
   typeof AIO_USAGE_WORKER_ENTRY === 'undefined' ? process.argv[1] : join(__dirname, AIO_USAGE_WORKER_ENTRY),
+  undefined, rows => emit({ event: 'usage:recent', payload: rows }),
 )
 
-// A cold snapshot may need the same 24h aggregation as the refresh. Let it
-// finish first, without queuing snapshot reads behind running worker jobs.
+// Snapshot reads and worker refreshes are independent WAL readers/writers.
 let usagePreview: ReturnType<typeof readUsageSnapshot> | undefined
 function previewUsage(profile: string) {
   usagePreview ??= readUsageSnapshot(profile).finally(() => { usagePreview = undefined })
@@ -1787,9 +1787,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'sessions:read':
       context.startSessionChanges()
       return context.sessions.read(first)
-    case 'usage:query':
-      if (usagePreview && first?.refresh) await usagePreview.catch(() => null)
-      return usageWorker.query(first as UsageQuery | undefined)
+    case 'usage:query': return usageWorker.query(first as UsageQuery | undefined)
     case 'usage:snapshot': return previewUsage(context.appDataPath)
     case 'gateway:status': return context.gateway.status()
     case 'gateway:config': return context.gateway.config()
