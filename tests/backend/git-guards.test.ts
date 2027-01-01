@@ -17,7 +17,7 @@ const spawnedGitArgs = (): string[][] => (runProcess as unknown as Mock).mock.ca
   .map(([, args]) => (args as string[]).filter((arg, index, all) => arg !== '-c' && all[index - 1] !== '-c' && arg !== '--no-pager'))
 
 const dirs: string[] = []
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
 beforeEach(() => { (runProcess as unknown as Mock).mockClear() })
 
 const git = (cwd: string, ...args: string[]) => {
