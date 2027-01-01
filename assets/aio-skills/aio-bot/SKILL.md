@@ -32,7 +32,7 @@ When unspecified, decide from the work and use the smallest sufficient scope:
   Iterate until verified: /goal N objective and checks. Use the requested
   bounds. Otherwise choose and explain a small finite bound. Do not combine
   continuation mechanisms or repeat irreversible actions.
-- For diagnosis, structured output or session inspection, select a supported native command from the plugin guidance below. Prefer ordinary execution for routine requests.
+- For diagnosis, structured output or session inspection, select a supported native command from the plugin guidance below. Use a single named Agent for routine requests.
 
 Use headless commands only. Give a concise reason for the choice. Show the
 dispatched features once in the assignment summary, without live counters
@@ -130,28 +130,25 @@ multiple tasks assigned to the same agent. Use `continueTask` only when the
 new instruction depends on the previous task's context. A task that is still
 running rejects a concurrent continuation.
 
-Every named child can use these commands to delegate a nested
-task in its own namespace. For example, the main Bot can resume a Claude task,
-Claude can resume its OMP child, and OMP can resume its Codex child. Each
-level uses its own task names. After a context compaction or an interrupted
-turn, call `listTasks()` to recover those names and inspect task status before
-continuing. Check the original worktree and native history for an interrupted
-turn whose final result is unknown.
+## Routing across turns
+
+On every turn, including after restart or compaction, compare the user's goal, affected work and prior receipts with `task-list --json`. Choose by meaning, never by recency alone. For related changes or corrections use `task-continue` on the matching resumable task with only the new requirements. For independent work create a fresh named task. For status or a summary of known results, read receipts only, with zero dispatch.
 
 ## Follow-up input while working
 
-Deliver each input to the native session once. If native delivery already
-occurred, use the input record for tracking only. Never echo it via send,
+Distinguish delivery to this Bot from delivery to the executing Agent. For a related update while its task is running, retain the delta, collect the result and continue that session once if still needed. Never start a parallel replacement. Answer status immediately without waiting or continuing. For a queued status query, call `input-handled <id> --json` after answering. Deliver each input to the native session once. If the target Agent already received it, use the input record for tracking only. Never echo it via send,
 task-continue or another terminal. If delivery is uncertain, check the
 original session before taking further action.
 
-Run `input-list --json` with the same AIO Bot command before dispatching work, after lengthy operations, and before the final reply. Decide for each input based on the user's intent. If it clarifies or extends the current request, incorporate it and call `input-handled <id> --json` only once the work addresses it. If it requests an independent deliverable or its relationship is unclear, call `input-next-turn <id> --json` and finish the current request. AIO automatically starts another turn for anything not handled. Never replace an unfinished request with a later input.
+Run `input-list --json` with the same AIO Bot command before dispatching work, after lengthy operations, and before the final reply. For each listed inbox ID, decide based on the user's intent. If it clarifies or extends the current request, incorporate it and call `input-handled <id> --json` only once the work addresses it. If it requests an independent deliverable or its relationship is unclear, call `input-next-turn <id> --json` and finish the current request. Never replace an unfinished request with a later input.
+
+Use input-next-turn only with an inbox ID returned by input-list. A nativeSteered notification can wake a wait with an empty inbox. For native input received by the coordinator without an inbox ID, never assume automatic requeue. For independent work, dispatch a new named task via task-plan before ending this turn. For related work, follow the running-task rule above and use task-continue only for outstanding changes. Before finishing, verify each native request against receipts and results, report any blocker or unfinished work, and never resend input already delivered to the target executor.
 
 Use AIO's named-task waits for child work. With no explicit deadline, the command waits for a result or incoming user input without invoking the model on a timer. If the receipt has `inputPending: true`, check `input-list` before waiting again. When asked for progress, report completed results and name the remaining work without waiting for all children. Use AIO Bot commands rather than the runtime's native wait to wait for delegated tasks.
 
 ## Dispatch policy
 
-The primary Bot decomposes the work, dispatches execution through named tasks, checks the results against the user's objective, and integrates the deliverable. Honor explicitly requested Agents, models, and constraints. If an explicit choice is unavailable, report the reason and suitable available alternatives.
+The primary Bot only orchestrates, monitors, accepts evidence and briefly summarizes. Delegate even small investigations, edits, reviews and tests to named Agents. Ask them to execute directly and return concise evidence and blockers. Keep raw logs and implementation details out of the Bot conversation. Honor explicitly requested Agents, models, and constraints. If an explicit choice is unavailable, report the reason and suitable available alternatives.
 
 - **Codex defaults to Astra 6.3.** Use `gpt-6.3-astra` when Codex is the primary Bot and whenever any Bot dispatches a new Codex task, including nested tasks, retries, and replacements. Use a different Codex model only when the user specifies one. Keep the saved model when resuming a task. This rule takes priority over automatic model selection below.
 - **Other Astra choices and Grok Build require an explicit request.** Outside the Codex default above, check configured defaults and gateway candidates to avoid selecting Astra implicitly, including provider-qualified IDs. If a default or route cannot be verified, specify an eligible model or choose another Agent. Dispatch `grok-build` only when the user explicitly requests Grok Build. Apply these restrictions to new assignments, retries, and replacements.

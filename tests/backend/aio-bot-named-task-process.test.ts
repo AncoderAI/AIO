@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { AIO_FOLLOW_UP_INTRO, BOT_INTRO, BOT_PROMPT_BOUNDARY } from '../../src/lib/headlessPrompt'
 import { BotConversationIndex } from '../../research/tauri-spike/bots/bot-conversation-index'
 import { botConversationOwnerId } from '../../research/tauri-spike/contracts/bot-conversation'
 import { projectTaskOwner } from '../../research/tauri-spike/project-bot/agent-access'
@@ -144,7 +145,7 @@ async function buildSidecars(directory: string, inject: string[] = []): Promise<
         handoff: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/SKILL.md'), 'utf8'),
         handoffScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/scripts/handoff.mjs'), 'utf8'),
       }),
-      AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.'),
+      AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(resolve('assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
       AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
       AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-overview/SKILL.md'), 'utf8')),
       AIO_PROJECT_CONTEXT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-context/SKILL.md'), 'utf8')),
@@ -206,7 +207,31 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   try {
     const prompt = message.params.input.map((entry) => entry.text || '').join('\n')
     let text
-    if (prompt.includes('FIRST BOT TURN') || prompt.includes('SECOND BOT TURN')) {
+    const ordinaryTurn = prompt.includes('FIRST BOT TURN') || prompt.includes('SECOND BOT TURN')
+    if (ordinaryTurn || prompt.includes('READ PROJECT OVERVIEW')) {
+      const intro = ordinaryTurn ? ${JSON.stringify(BOT_INTRO)} : ${JSON.stringify(AIO_FOLLOW_UP_INTRO)}
+      if (!prompt.startsWith(intro) || !prompt.includes(${JSON.stringify(BOT_PROMPT_BOUNDARY)})) {
+        throw new Error('Bot prompt cannot be stripped from history')
+      }
+      const required = ['Coordinate only', 'Status alone requires zero dispatch', 'independent work',
+        ordinaryTurn ? 'task-list --json' : 'project-task-list',
+        ordinaryTurn ? 'task-continue' : 'project-task-continue',
+        'Use input-next-turn only with an inbox ID returned by input-list',
+        'without an inbox ID, never assume automatic requeue',
+        'dispatch a new named task via ' + (ordinaryTurn ? 'task-plan' : 'project-task-plan') + ' before ending this turn',
+        'verify each native request against receipts and results',
+        ordinaryTurn ? 'retain the delta' : 'retain only the undelivered change']
+      if (prompt.includes('anything not handled') || prompt.includes('input-next-turn for independent live inputs')) {
+        throw new Error('Native input must not rely on automatic requeue')
+      }
+      for (const rule of required) if (!prompt.includes(rule)) throw new Error('Missing Bot policy: ' + rule)
+    }
+    if (prompt.includes('remember-secret') || prompt.includes('recall-secret')) {
+      if (!prompt.includes('Do not recursively delegate') || prompt.includes('Coordinate only') || prompt.includes('You may delegate')) {
+        throw new Error('Wrong named Agent role')
+      }
+    }
+    if (ordinaryTurn) {
       send({ method: 'error', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', willRetry: false, error: { message: 'subagent-only failure' } } })
       send({ method: 'item/completed', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', item: { id: 'sub-answer', type: 'agentMessage', text: 'SUBAGENT TEXT MUST NOT COMPLETE PARENT' } } })
       send({ method: 'turn/completed', params: { threadId: 'native-subagent-thread', turn: { id: 'native-subagent-turn', status: 'completed' } } })
