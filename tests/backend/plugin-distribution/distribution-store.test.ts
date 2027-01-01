@@ -112,39 +112,128 @@ describe('distribution catalog', () => {
     delete f.host.fault
     const store = f.open()
     ok(await store.snapshot(f.ctx, f.stamp))
+    for (const version of [4, 6]) {
+      f.db.exec(`UPDATE catalog SET min_writer=${version}`)
+      expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
+    }
     f.db.exec('UPDATE catalog SET min_writer=5')
-    expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
-    f.db.exec('UPDATE catalog SET min_writer=4')
     f.host.checkpoint = () => ({ sealed: { seq: 2, digest: 'bad' } })
     expect(await store.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
     expect(f.count()).toBe(1)
   })
 
-  it('upgrades only a pristine v3 catalog atomically and fences incompatible writers', async () => {
+  it.each([3, 4])('upgrades only a pristine v%i catalog atomically and fences incompatible writers', async version => {
     const f = fixture()
     const handle = f.open()
     const catalog = () => f.db.prepare('SELECT * FROM catalog').get()
-    expect(catalog()).toEqual({ format: 4, min_writer: 4, committed: 1, domain: 'lab' })
-    f.db.exec('UPDATE catalog SET format=3,min_writer=3')
+    expect(catalog()).toEqual({ format: 5, min_writer: 5, committed: 1, domain: 'lab' })
+    f.db.exec(`DROP TABLE distribution_history; UPDATE catalog SET format=${version},min_writer=${version}`)
+    const changes = () => f.db.prepare('SELECT total_changes() n').get()
+    const initial = changes()
     expect(f.open).toThrow('read_only')
     expect(await handle.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
+    expect(changes()).toEqual(initial)
     const migrate = () => migrateDistributionCatalog(f.db, f.host)
     f.host.fault = () => { throw Error('power') }
     expect(migrate).toThrow('power')
-    expect(catalog()).toMatchObject({ format: 3, min_writer: 3, committed: 1 })
+    expect(catalog()).toMatchObject({ format: version, min_writer: version, committed: 1 })
+    expect(f.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='distribution_history'").get()).toBeUndefined()
     delete f.host.fault
     f.db.exec('UPDATE catalog SET committed=0')
     expect(migrate).toThrow('read_only')
     f.db.exec('UPDATE catalog SET committed=1')
     migrate()
+    const upgraded = changes()
     migrate()
-    expect(catalog()).toMatchObject({ format: 4, min_writer: 4, committed: 1 })
+    expect(changes()).toEqual(upgraded)
+    expect(catalog()).toMatchObject({ format: 5, min_writer: 5, committed: 1 })
     await f.apply()
-    f.db.exec('UPDATE catalog SET format=3,min_writer=3')
+    f.db.exec(`UPDATE catalog SET format=${version},min_writer=${version}`)
     expect(migrate).toThrow('read_only')
     expect(f.open).toThrow('read_only')
     expect(f.count()).toBe(2)
   })
+
+  it.each(['UPDATE catalog SET committed=0', 'CREATE TABLE distribution_history',
+    'UPDATE catalog SET format=5', 'UPDATE catalog SET committed=1'])('rolls back v4 after %s', point => {
+    const { db, open, host } = fixture()
+    open()
+    db.exec('DROP TABLE distribution_history; UPDATE catalog SET format=4,min_writer=4')
+    const exec = db.exec.bind(db)
+    const spy = vi.spyOn(db, 'exec').mockImplementation(sql => {
+      exec(sql)
+      if (sql.startsWith(point)) throw Error('power')
+    })
+    expect(() => migrateDistributionCatalog(db, host)).toThrow('power')
+    spy.mockRestore()
+    expect(db.isTransaction).toBe(false)
+    expect(db.prepare('SELECT * FROM catalog').get()).toEqual({ format: 4, min_writer: 4, committed: 1, domain: 'lab' })
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='distribution_history'").get()).toBeUndefined()
+    migrateDistributionCatalog(db, host)
+    expect(open).not.toThrow()
+  })
+
+  it('fences the legacy v4 writer on fresh and upgraded catalogs', () => {
+    const { db, open, host } = fixture()
+    open()
+    // Exercise the previous writer's catalog predicate before its first mutation.
+    function writeV4() {
+      const rows = db.prepare('SELECT * FROM catalog').all()
+      if (rows.length !== 1 || rows[0].format !== 4 || rows[0].min_writer !== 4 ||
+        rows[0].committed !== 1 || rows[0].domain !== host.domain ||
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='distribution_partitions'").get()) throw Error('read_only')
+      db.exec("INSERT INTO distribution_projects VALUES('legacy',1)")
+    }
+    function fenced() {
+      const before = db.prepare('SELECT total_changes() n').get()
+      expect(writeV4).toThrow('read_only')
+      expect(db.prepare('SELECT total_changes() n').get()).toEqual(before)
+    }
+    fenced()
+    db.exec('UPDATE catalog SET format=4,min_writer=4')
+    migrateDistributionCatalog(db, host)
+    fenced()
+  })
+
+  it.each(['DROP TABLE distribution_history', 'DROP TABLE distribution_ops',
+    'ALTER TABLE distribution_history ADD COLUMN extra TEXT', 'DROP TABLE distribution_partitions'])(
+    'refuses incomplete v5 schema without repairs (%s)', damage => {
+      const { db, open, host } = fixture()
+      open()
+      db.exec(damage)
+      const before = db.prepare('SELECT total_changes() n').get()
+      expect(open).toThrow('read_only')
+      expect(() => migrateDistributionCatalog(db, host)).toThrow('read_only')
+      expect(db.prepare('SELECT total_changes() n').get()).toEqual(before)
+    })
+
+  it.each(["INSERT INTO distribution_projects VALUES('p1',0)",
+    "INSERT INTO distribution_history VALUES('p1','op1','[]')", 'DROP TABLE distribution_markers',
+    'ALTER TABLE distribution_history ADD COLUMN extra TEXT', 'checkpoint', 'pending', 'legacy commit'])(
+    'leaves v4 untouched pending reconciliation (%s)', async damage => {
+      const f = fixture()
+      const handle = f.open()
+      const { db, host } = f
+      const { sealed } = host.checkpoint()
+      if (damage === 'checkpoint') host.checkpoint = () => ({ sealed: { ...sealed, seq: 1 } })
+      else if (damage === 'pending') host.checkpoint = () => ({ sealed, pending: { next: sealed } })
+      else if (damage === 'legacy commit') {
+        await f.apply()
+        db.exec('DROP TABLE distribution_history')
+        host.checkpoint = () => ({ sealed })
+      } else db.exec(damage)
+      db.exec('UPDATE catalog SET format=4,min_writer=4')
+      const before = db.prepare('SELECT total_changes() n').get()
+      expect(f.open).toThrow('read_only')
+      expect(() => migrateDistributionCatalog(db, host)).toThrow('read_only')
+      expect(await handle.snapshot(f.ctx, f.stamp)).toMatchObject({ code: 'read_only' })
+      expect(await handle.beginIntent(f.ctx, f.intent)).toMatchObject({ code: 'read_only' })
+      if (damage === 'legacy commit') {
+        expect(db.prepare('SELECT state FROM distribution_ops').get()?.state).toBe('committed')
+      }
+      expect(db.prepare('SELECT total_changes() n').get()).toEqual(before)
+      expect(db.prepare('SELECT * FROM catalog').get()).toMatchObject({ format: 4, min_writer: 4, committed: 1 })
+    })
 
   it('preserves trusted service codes after authorization only', async () => {
     const f = fixture()

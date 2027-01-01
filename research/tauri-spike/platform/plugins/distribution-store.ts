@@ -99,8 +99,11 @@ export function resolveDistribution(
   return locks
 }
 
+const historyTable = `CREATE TABLE distribution_history(
+          project TEXT, opId TEXT, proofs TEXT NOT NULL, PRIMARY KEY(project,opId))`
 const schema = `
   CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER, domain TEXT);
+  ${historyTable};
   CREATE TABLE distribution_ops(
     v INTEGER, source TEXT, identityDomain TEXT, project TEXT, subject TEXT, binding TEXT,
     action TEXT, requestKey TEXT, publisher TEXT, opId TEXT, intent TEXT NOT NULL, state TEXT NOT NULL,
@@ -130,6 +133,28 @@ const schema = `
       (domain=NEW.domain AND eventSeq=NEW.eventSeq))
     BEGIN SELECT RAISE(ABORT,'append only'); END;
 `
+
+const definitions = schema.trim().split(/;\s*(?=CREATE )/).map(s => s.replace(/;$/, ''))
+const tables = definitions.filter(s => s.startsWith('CREATE TABLE '))
+
+function catalogVersion(db: DatabaseSync, domain: string, upgrade = false) {
+  const objects = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all()
+  const actual = new Set(objects.map(object => String(object.sql)))
+  check(actual.has(tables[0]), 'read_only')
+  const rows = db.prepare('SELECT * FROM catalog').all()
+  const row = rows[0]
+  check(rows.length === 1 && row.domain === domain && row.committed === 1 &&
+    row.format === row.min_writer, 'read_only')
+  if (row.format === 5) {
+    check(tables.every(table => actual.has(table)), 'read_only')
+    return 5
+  }
+  check(upgrade && (row.format === 3 || row.format === 4), 'read_only')
+  // Legacy writers created history lazily. No other schema deviation is trusted.
+  const expected = definitions.filter(s => s !== historyTable || actual.has(s))
+  check(objects.length === expected.length && expected.every(s => actual.has(s)), 'read_only')
+  return row.format
+}
 
 type Point = { seq: number; digest: string }
 type Operation = { project: string; opId: string }
@@ -205,13 +230,9 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
   const { domain } = host
   const live = new Set<string>()
   const sql = (query: string) => db.prepare(query)
-  const hasHistory = () => !!sql("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='distribution_history'").get()
   const empty = () => !sql("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get()
   function guard() {
-    const rows = sql('SELECT * FROM catalog').all()
-    check(rows.length === 1 && rows[0].format === 4 && rows[0].min_writer === 4 &&
-      rows[0].committed === 1 && rows[0].domain === domain &&
-      sql("SELECT 1 FROM sqlite_schema WHERE name='distribution_partitions'").get(), 'read_only')
+    catalogVersion(db, domain)
   }
   function rollback() {
     if (db.isTransaction) db.exec('ROLLBACK')
@@ -223,7 +244,7 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
         const initial = host.checkpoint()
         check(!initial.pending && same(initial.sealed, { seq: 0, digest: origin }), 'read_only')
         db.exec(schema)
-        sql('INSERT INTO catalog VALUES(4,4,0,?)').run(domain)
+        sql('INSERT INTO catalog VALUES(5,5,0,?)').run(domain)
         host.fault?.('migration')
         db.exec('UPDATE catalog SET committed=1')
       }
@@ -393,7 +414,7 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
     if (!ctx || (event.action !== 'begin' && event.action !== 'commit')) return false
     const rows = sql(`SELECT opId FROM distribution_markers WHERE project=:project
       UNION SELECT opId FROM distribution_ops WHERE project=:project AND (state='committed' OR receipt IS NOT NULL)
-      ${hasHistory() ? 'UNION SELECT opId FROM distribution_history WHERE project=:project' : ''}`)
+      UNION SELECT opId FROM distribution_history WHERE project=:project`)
       .all({ ':project': ctx.projectInstance })
     if (!rows.length) return false
     validate(event)
@@ -511,7 +532,7 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
         recorded.subject !== hash([i.identityDomain, i.subjectId]) || recorded.source !== i.sourceId ||
         recorded.publisher !== i.publisher || recorded.after !== receipt.epoch) return
       if (commits.get(hash(i.projectInstance))?.get(i.opId) !== receipt.auditId) return
-      if (!recorded.historyDigest || !hasHistory()) return
+      if (!recorded.historyDigest) return
       const archive = sql('SELECT proofs FROM distribution_history WHERE project=? AND opId=?').get(i.projectInstance, i.opId)
       if (!archive) return
       const proofs: Proof[] = JSON.parse(String(archive.proofs))
@@ -741,10 +762,6 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
         const receipt = { ...diff, epoch, opId: i.opId, auditId }
         const history = [...proofs, ...old.proofs.filter(p => removed.includes(p.sha256))]
         event.historyDigest = hash([id, receipt, history])
-        // Additive on first commit, including pristine v4 catalogs. Never
-        // reconstruct an older operation's proofs from mutable artifacts.
-        db.exec(`CREATE TABLE IF NOT EXISTS distribution_history(
-          project TEXT, opId TEXT, proofs TEXT NOT NULL, PRIMARY KEY(project,opId))`)
         sql('INSERT INTO distribution_history VALUES(?,?,?)').run(id, i.opId, encode(history))
         const snapshot = hash(data)
         event.markerDigest = hash([i, receipt, snapshot, confirmation.nonce])
@@ -829,30 +846,23 @@ export function openDistributionStore(db: DatabaseSync, host: DistributionHost) 
   }
 }
 
-// Explicit admin upgrade only. V3 had no audit-bound marker digest, so populated
-// catalogs require authoritative reconciliation and must stay read-only here.
+// Neither legacy version guarantees sealed history. Populated catalogs need reconciliation.
 export function migrateDistributionCatalog(db: DatabaseSync, host: DistributionHost) {
   db.exec('BEGIN IMMEDIATE')
   try {
-    const rows = db.prepare('SELECT * FROM catalog').all()
-    const row = rows[0]
-    check(rows.length === 1 && row.domain === host.domain && row.committed === 1 &&
-      row.format === row.min_writer && (row.format === 3 || row.format === 4), 'read_only')
-    if (row.format === 3) {
+    if (catalogVersion(db, host.domain, true) !== 5) {
       const head = host.checkpoint()
       check(!head.pending && same(head.sealed, { seq: 0, digest: origin }), 'read_only')
-      const objects = db.prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all()
-      const expected = schema.trim().split(/;\s*(?=CREATE )/).map(s => s.replace(/;$/, ''))
-      check(objects.length === expected.length, 'read_only')
-      for (const object of objects) {
-        check(expected.includes(String(object.sql)), 'read_only')
-        if (String(object.name).startsWith('distribution_')) {
-          check(!db.prepare(`SELECT 1 FROM "${object.name}" LIMIT 1`).get(), 'read_only')
-        }
+      const legacy = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'distribution_*'").all()
+      for (const { name } of legacy) {
+        check(!db.prepare(`SELECT 1 FROM "${name}" LIMIT 1`).get(), 'read_only')
       }
-      db.exec('UPDATE catalog SET committed=0,format=4,min_writer=4')
+      db.exec('UPDATE catalog SET committed=0')
+      if (!legacy.some(t => t.name === 'distribution_history')) db.exec(historyTable)
+      db.exec('UPDATE catalog SET format=5,min_writer=5')
       host.fault?.('migration')
       db.exec('UPDATE catalog SET committed=1')
+      catalogVersion(db, host.domain)
     }
     db.exec('COMMIT')
   } catch (error) {
