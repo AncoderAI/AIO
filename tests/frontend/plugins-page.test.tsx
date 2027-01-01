@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '../../src/lib/i18n'
 import { LOCAL_MCP_STATE_UNAVAILABLE_DETAIL } from '../../src/lib/mcp-policy'
 import { PluginsPage } from '../../src/pages/PluginsPage'
-import type { PrimeWorkApi, SkillRecord } from '../../src/types/api'
+import type { CodingCliPluginStatus, PrimeModelCatalog, PrimeWorkApi, SkillRecord } from '../../src/types/api'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -49,10 +49,15 @@ describe('PluginsPage bundled capability controls', () => {
 
   const guide = { id: 'guide', title: 'Guide', version: '1.0.0', bound: false, text: '<button>Run</button>' }
   type Resources = NonNullable<PrimeWorkApi['plugins']['resources']>
-  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false, probe?: PrimeWorkApi['plugins']['probe'], review?: PrimeWorkApi['plugins']['review'], cancelReview?: PrimeWorkApi['plugins']['cancelReview']) => act(async () => {
+  type ResourceExtras = {
+    cliPlugins?: readonly CodingCliPluginStatus[]
+    providerCatalog?: PrimeModelCatalog | null
+  }
+  const renderResources = async (resources: Resources, projectId = 'a', path = '/repo', zh = false, probe?: PrimeWorkApi['plugins']['probe'], review?: PrimeWorkApi['plugins']['review'], cancelReview?: PrimeWorkApi['plugins']['cancelReview'], extras: ResourceExtras = {}) => act(async () => {
     root.render(<I18nProvider preference={zh ? 'zh-CN' : 'en'}>
       <PluginsPage review={review} cancelReview={cancelReview} probe={probe} resources={resources} projectId={projectId} activeProjectPath={path}
-        harness="omp" skills={[]} warnings={[]} loading={false}
+        harness="omp" cliPlugins={extras.cliPlugins} providerCatalog={extras.providerCatalog}
+        skills={[]} warnings={[]} loading={false}
         askUserEnabled browserEnabled onSetAskUserEnabled={vi.fn()} onSetBrowserEnabled={vi.fn()}
         onOpenExternal={vi.fn()} onRefresh={vi.fn()} onInstall={vi.fn()} onInstallExtension={vi.fn()}
         onConnectMcp={vi.fn()} onSetMcpEnabled={vi.fn()}
@@ -64,6 +69,112 @@ describe('PluginsPage bundled capability controls', () => {
     if (!match) throw new Error(`Missing button: ${label}`)
     return match
   }
+
+  const onboarding = {
+    id: 'onboarding-guide', title: 'Onboarding guide · 新手引导', version: '1.0.0',
+    bound: false, text: 'Guide summary',
+  }
+  const readyPlugin: CodingCliPluginStatus = {
+    id: 'omp', name: 'OMP', version: '1.0.0', installed: true, enabled: true,
+    compatible: true, available: true, ready: true, executableVersion: '1.2.3',
+  }
+  const missingPlugin: CodingCliPluginStatus = {
+    ...readyPlugin, available: false, ready: false, installed: false, executableVersion: undefined, executableIssue: 'not-found',
+  }
+  const providerCatalog = (configured: boolean, overrides: Partial<PrimeModelCatalog['providers'][number]> = {}): PrimeModelCatalog => ({
+    primeVersion: '0.7.0', refreshedAt: '2026-08-06T00:00:00.000Z', models: [],
+    providers: [{
+      id: 'openai-codex', name: 'OpenAI Codex', authMethod: 'external', configured,
+      authLabel: 'Credentials managed by the omp CLI', modelCount: 1, availableModelCount: configured ? 1 : 0, enabled: true,
+      ...overrides,
+    }],
+  })
+
+  it('shows the onboarding checklist only after binding and refreshes it from current CLI state', async () => {
+    const resources: Resources = vi.fn(async ({ action }) => [{ ...onboarding, bound: action === 'bind' }])
+    await renderResources(resources, 'a', '/repo', false, undefined, undefined, undefined,
+      { cliPlugins: [readyPlugin], providerCatalog: providerCatalog(true) })
+    expect(container.querySelector('.onboarding-guide')).toBeNull()
+    expect(container.textContent).not.toContain('Onboarding checklist')
+    expect(container.textContent).not.toContain('Guide summary')
+
+    await act(async () => button('Bind to project').click())
+    expect(container.textContent).toContain('Guide summary')
+    expect(container.textContent).toContain('Onboarding checklist')
+    expect(container.textContent).toContain('OMP is detected and enabled (1.2.3)')
+    expect(container.textContent).toContain('Provider configuration is ready: OpenAI Codex (1 available models)')
+    expect(container.textContent).toContain('A configuration check does not verify live connectivity')
+    expect(container.textContent).not.toContain('Credentials managed by the omp CLI')
+    expect(container.textContent).toContain('Current project: /repo')
+    expect(container.textContent).toContain('All checks are ready')
+    expect(container.querySelector('.onboarding-guide')?.getAttribute('data-complete')).toBe('true')
+
+    await renderResources(resources, 'a', '/repo', false, undefined, undefined, undefined,
+      { cliPlugins: [readyPlugin], providerCatalog: providerCatalog(true, { enabled: false }) })
+    expect(container.textContent).toContain('All configured providers are disabled')
+    expect(container.textContent).toContain('Enable at least one configured provider')
+    expect(container.querySelector('.onboarding-guide')?.getAttribute('data-complete')).toBe('false')
+
+    await renderResources(resources, 'a', '/repo', false, undefined, undefined, undefined,
+      { cliPlugins: [readyPlugin], providerCatalog: providerCatalog(true, { availableModelCount: 0 }) })
+    expect(container.textContent).toContain('Configured and enabled providers have no available models')
+    expect(container.textContent).toContain('Enable or configure at least one available model')
+    expect(container.querySelector('.onboarding-guide')?.getAttribute('data-complete')).toBe('false')
+
+    await renderResources(resources, 'a', '/repo', false, undefined, undefined, undefined,
+      { cliPlugins: [missingPlugin], providerCatalog: providerCatalog(false) })
+    expect(container.textContent).toContain('OMP was not detected')
+    expect(container.textContent).toContain('Install the CLI, add it to PATH')
+    expect(container.textContent).toContain('No configured provider was found in the provider catalog')
+    expect(container.textContent).toContain('Open Settings > Providers to configure a provider')
+    expect(container.querySelectorAll('.onboarding-guide li[data-status="missing"]')).toHaveLength(2)
+    expect(container.querySelector('.onboarding-guide')?.getAttribute('data-complete')).toBe('false')
+
+    await renderResources(resources, 'a', '/repo', false, undefined, undefined, undefined,
+      { cliPlugins: [readyPlugin], providerCatalog: null })
+    expect(container.textContent).toContain('Unknown')
+    expect(container.textContent).toContain('The provider catalog is not available from the current App state')
+    expect(container.textContent).toContain('Next step:')
+    expect(container.textContent).toContain('Open Settings > Providers to refresh the catalog')
+
+    await renderResources(resources, 'a', '/repo', true, undefined, undefined, undefined,
+      { cliPlugins: [missingPlugin], providerCatalog: null })
+    expect(container.textContent).toContain('新手引导检查清单')
+    expect(container.textContent).toContain('未知')
+    expect(container.textContent).toContain('待完成')
+    expect(container.textContent).toContain('下一步：')
+    expect(container.textContent).toContain('请打开“设置 > 提供方”刷新目录')
+
+    await act(async () => button('解绑').click())
+    expect(container.querySelector('.onboarding-guide')).toBeNull()
+    expect(container.textContent).not.toContain('Guide summary')
+  })
+
+  it('reloads the bound onboarding checklist when switching projects and prompts without a project', async () => {
+    const boundProjects = new Set<string>()
+    const resources: Resources = vi.fn(async ({ projectId, action }) => {
+      if (action === 'bind') boundProjects.add(projectId)
+      if (action === 'unbind') boundProjects.delete(projectId)
+      return [{ ...onboarding, bound: boundProjects.has(projectId) }]
+    })
+    const extras = { cliPlugins: [readyPlugin], providerCatalog: providerCatalog(true) }
+    await renderResources(resources, 'a', '/repo-a', false, undefined, undefined, undefined, extras)
+    await act(async () => button('Bind to project').click())
+    expect(container.textContent).toContain('Current project: /repo-a')
+    await renderResources(resources, 'b', '/repo-b', false, undefined, undefined, undefined, extras)
+    expect(container.querySelector('.onboarding-guide')).toBeNull()
+    await renderResources(resources, 'a', '/repo-a', false, undefined, undefined, undefined, extras)
+    expect(container.textContent).toContain('Onboarding checklist')
+    expect(container.textContent).toContain('Current project: /repo-a')
+
+    const emptyResources: Resources = vi.fn(async () => [])
+    await renderResources(emptyResources, '', '/repo', false)
+    expect(emptyResources).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('Choose or add a project in the sidebar')
+    expect(container.querySelector<HTMLButtonElement>('.directory-heading button')?.disabled).toBe(true)
+    await renderResources(emptyResources, '', '/repo', true)
+    expect(container.textContent).toContain('请先在侧边栏选择或添加项目')
+  })
 
   it('checks the restricted process only for a bound project and clears status on unbind', async () => {
     const probe = vi.fn().mockResolvedValue({ ok: true })

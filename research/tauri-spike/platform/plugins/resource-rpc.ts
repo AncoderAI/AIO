@@ -1,8 +1,15 @@
+const RESOURCE_IDS = ['review-checklist', 'handoff-checklist', 'onboarding-guide'] as const
+export type ResourceId = (typeof RESOURCE_IDS)[number]
+
+function isResourceId(value: unknown): value is ResourceId {
+  return typeof value === 'string' && (RESOURCE_IDS as readonly string[]).includes(value)
+}
+
 export type ResourceBinding = Readonly<{
   subject: string
   projectId: string
   generation: number
-  id: 'review-checklist' | 'handoff-checklist'
+  id: ResourceId
 }>
 
 type Method = 'resource.read' | 'resource.subscribe' | 'resource.unsubscribe'
@@ -52,7 +59,7 @@ export function createResourceRpc(
   ) {
     const { subject, projectId, generation, id } = scope
     if (!validKey(subject) || !validKey(projectId) || !Number.isSafeInteger(generation)
-      || generation < 0 || (id !== 'review-checklist' && id !== 'handoff-checklist')) {
+      || generation < 0 || !isResourceId(id)) {
       throw new TypeError('Invalid resource binding')
     }
     const binding = Object.freeze({ subject, projectId, generation, id })

@@ -1,7 +1,7 @@
 import { AlertTriangle, ArrowLeft, BookOpen, Check, ChevronRight, FileCode2, FileText, GitFork, Globe2, Package, Palette, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Trash2, WandSparkles, X } from 'lucide-react'
 import { type ReactNode, useMemo, useState } from 'react'
 import { usePackageOperations } from '@/hooks/usePackageOperations'
-import type { PrimeWorkApi, CapabilityMutationInput, ExtensionInstallInput, HarnessId, McpConnectionInput, McpStateInput, PluginWarning, SkillRecord } from '@/types/api'
+import type { PrimeWorkApi, CapabilityMutationInput, CodingCliPluginStatus, ExtensionInstallInput, HarnessId, McpConnectionInput, McpStateInput, PluginWarning, PrimeModelCatalog, SkillRecord } from '@/types/api'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { NETWORK_MCP_UNAVAILABLE_DETAIL } from '@/lib/mcp-policy'
 import { EmptyState, Modal } from '@/components/ui'
@@ -45,6 +45,8 @@ interface PluginsPageProps {
   projectId?: string
   operation?: PrimeWorkApi['plugins']['operation']
   cliSettings?: ReactNode
+  cliPlugins?: readonly CodingCliPluginStatus[]
+  providerCatalog?: PrimeModelCatalog | null
   harness: HarnessId
   skills: SkillRecord[]
   warnings: PluginWarning[]
@@ -63,7 +65,7 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ review, cancelReview, probe, resources, projectId, operation, cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ review, cancelReview, probe, resources, projectId, operation, cliSettings, cliPlugins, providerCatalog, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
   const { t } = useI18n()
   const [reviewing, setReviewing] = useState(false)
   const packages = usePackageOperations(operation, activeProjectPath, onRefresh)
@@ -231,10 +233,11 @@ export function PluginsPage({ review, cancelReview, probe, resources, projectId,
             <button type="button" className="button button--primary" onClick={openAdd}><Plus size={14}/> {t('common.add')}</button>
           </div>
         </header>
-        {resources && projectId?.trim() && activeProjectPath?.trim() ? (
+        {resources ? (
           <ProjectResources key={JSON.stringify([projectId, activeProjectPath])}
             resources={resources} probe={probe} review={review} cancelReview={cancelReview}
-            onReviewingChange={setReviewing} projectId={projectId} projectPath={activeProjectPath}/>
+            onReviewingChange={setReviewing} projectId={projectId} projectPath={activeProjectPath}
+            harness={harness} cliPlugins={cliPlugins} providerCatalog={providerCatalog}/>
         ) : null}
         <div className="directory-tabs">
           <button type="button" className={tab === 'plugins' ? 'is-active' : ''} onClick={() => setTab('plugins')}>{t('nav.capabilities')}</button>

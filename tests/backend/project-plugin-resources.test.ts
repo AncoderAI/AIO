@@ -41,6 +41,56 @@ async function setupHost(exe?: string, gitStatus?: (path: string) => Promise<Git
   return { root, authorize, current, host, request, run }
 }
 
+it('keeps the built-in resource order and summaries while appending the onboarding guide', async () => {
+  const { run } = await setup()
+  const listed = await run('a')
+  expect(listed).toHaveLength(3)
+  expect(listed.map(({ id, title, version }) => ({ id, title, version }))).toEqual([
+    { id: 'review-checklist', title: 'Code review · 代码审查', version: '1.0.0' },
+    { id: 'handoff-checklist', title: 'Task handoff · 任务交接', version: '1.0.0' },
+    { id: 'onboarding-guide', title: 'Onboarding guide · 新手引导', version: '1.0.0' },
+  ])
+  expect(listed.every(item => !item.bound && item.text === undefined)).toBe(true)
+
+  await run('a', { action: 'bind', id: 'review-checklist' })
+  expect((await run('a'))[0].text).toBe('检查需求覆盖、权限边界、失败恢复及回归测试。\nCheck requirements, permission boundaries, recovery and regression tests.')
+  await run('a', { action: 'bind', id: 'handoff-checklist' })
+  expect((await run('a'))[1].text).toBe('记录目标、改动文件、验证结果和未决事项。\nRecord the goal, changed files, verification results and open issues.')
+
+  await run('a', { action: 'bind', id: 'onboarding-guide' })
+  const bound = await run('a')
+  expect(bound.map(item => item.bound)).toEqual([true, true, true])
+  expect(bound[2].text).toContain('当前项目')
+  expect(bound[2].text).toContain('CLI 检测')
+  expect(bound[2].text).toContain('模型提供方配置')
+  expect(bound[2].text).toContain('不验证实际连接')
+  expect(bound[2].text).toContain('不读取凭据')
+  expect(bound[2].text).toContain('不会自动执行命令')
+  expect(bound[2].text).toContain('CLI detection')
+  expect(bound[2].text).toContain('model provider configuration')
+  expect(bound[2].text).toContain('does not verify live connectivity')
+  expect(bound[2].text).toContain('read credentials or run commands')
+
+  await run('a', { action: 'unbind', id: 'onboarding-guide' })
+  const unbound = await run('a')
+  expect(unbound.map(item => item.bound)).toEqual([true, true, false])
+  expect(unbound[2].text).toBeUndefined()
+})
+
+it('binds the onboarding guide only for its authorized project and forgets it after unbind', async () => {
+  const { run } = await setup()
+  const bindGuide = { action: 'bind', id: 'onboarding-guide' }
+  expect((await run('a'))[2].bound).toBe(false)
+  expect((await run('b'))[2].bound).toBe(false)
+  expect((await run('a', bindGuide))[2].bound).toBe(true)
+  expect((await run('a'))[2].text).toBeTruthy()
+  expect((await run('b'))[2]).toMatchObject({ id: 'onboarding-guide', bound: false })
+  expect((await run('b'))[2].text).toBeUndefined()
+  await run('a', { ...bindGuide, action: 'unbind' })
+  expect((await run('a'))[2].bound).toBe(false)
+  expect((await run('b'))[2].bound).toBe(false)
+})
+
 it('rejects external identity and direct RPC, and checks authorization before opening storage', async () => {
   const { root, authorize, current, request } = await setupHost()
   for (const patch of [{ subject: 'external' }, { generation: 1 }, { method: 'resource.read' }, { action: 'read' }]) {

@@ -11,6 +11,7 @@ import { runPluginReview } from './review-runner'
 const resources = ([
   { id: 'review-checklist', title: 'Code review · 代码审查', text: '检查需求覆盖、权限边界、失败恢复及回归测试。\nCheck requirements, permission boundaries, recovery and regression tests.' },
   { id: 'handoff-checklist', title: 'Task handoff · 任务交接', text: '记录目标、改动文件、验证结果和未决事项。\nRecord the goal, changed files, verification results and open issues.' },
+  { id: 'onboarding-guide', title: 'Onboarding guide · 新手引导', text: '根据当前项目、CLI 检测与模型提供方配置生成下一步检查清单；不验证实际连接，不读取凭据，也不会自动执行命令。\nBuilds a next-step checklist from the current project, CLI detection and model provider configuration; it does not verify live connectivity, read credentials or run commands.' },
 ] as const).map(resource => {
   const version = '1.0.0'
   const json = JSON.stringify({

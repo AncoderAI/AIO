@@ -1,7 +1,8 @@
 import { FileText } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
-import type { PrimeWorkApi, ProjectResource } from '@/types/api'
+import { buildOnboardingChecklist, onboardingStatusLabel, type OnboardingGuideInput } from '@/lib/onboarding-guide'
+import type { CodingCliPluginStatus, HarnessId, PrimeModelCatalog, PrimeWorkApi, ProjectResource } from '@/types/api'
 
 interface ProjectResourcesProps {
   cancelReview?: PrimeWorkApi['plugins']['cancelReview']
@@ -9,15 +10,38 @@ interface ProjectResourcesProps {
   review?: PrimeWorkApi['plugins']['review']
   probe?: PrimeWorkApi['plugins']['probe']
   resources: NonNullable<PrimeWorkApi['plugins']['resources']>
-  projectId: string
-  projectPath: string
+  projectId?: string
+  projectPath?: string
+  harness?: HarnessId | string
+  cliPlugins?: readonly CodingCliPluginStatus[]
+  providerCatalog?: PrimeModelCatalog | null
 }
 
-export function ProjectResources({ review, cancelReview, onReviewingChange, probe, resources, projectId, projectPath }: ProjectResourcesProps) {
+function OnboardingChecklist({ zh, ...input }: OnboardingGuideInput & { zh: boolean }) {
+  const checklist = buildOnboardingChecklist({ zh, ...input })
+  return (
+    <section className="onboarding-guide" aria-label={checklist.title} data-complete={checklist.complete}>
+      <h4>{checklist.title}</h4>
+      <ul>
+        {checklist.items.map(item => (
+          <li key={item.id} data-status={item.status}>
+            <div><strong>{item.title}</strong> <span>{onboardingStatusLabel(item.status, zh)}</span></div>
+            <p>{item.detail}</p>
+            {item.status !== 'ready' && <p>{item.advice}</p>}
+          </li>
+        ))}
+      </ul>
+      <p role="status"><strong>{zh ? '下一步：' : 'Next step:'}</strong> {checklist.nextStep}</p>
+    </section>
+  )
+}
+
+export function ProjectResources({ review, cancelReview, onReviewingChange, probe, resources, projectId, projectPath, harness, cliPlugins, providerCatalog }: ProjectResourcesProps) {
   const { locale, t } = useI18n()
   const zh = locale === 'zh-CN'
+  const hasProject = Boolean(projectId?.trim() && projectPath?.trim())
   const [items, setItems] = useState<ProjectResource[]>([])
-  const [busy, setBusy] = useState(true)
+  const [busy, setBusy] = useState(hasProject)
   const [failure, setFailure] = useState<'list' | 'bind' | 'unbind' | null>(null)
   const [check, setCheck] = useState<'running' | 'passed' | 'failed' | null>(null)
   const [report, setReport] = useState<Awaited<ReturnType<NonNullable<ProjectResourcesProps['review']>>> | 'running' | 'failed' | null>(null)
@@ -32,7 +56,7 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
   }, [reviewing, onReviewingChange])
 
   async function reviewChanges() {
-    if (!review || busy || activeReview.current) return
+    if (!review || !projectId || !projectPath || busy || activeReview.current) return
     const current = latest.current
     setReport('running')
     try {
@@ -47,7 +71,7 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
     }
   }
   async function checkHost() {
-    if (!probe || busy || check === 'running') return
+    if (!probe || !projectId || !projectPath || busy || check === 'running') return
     const current = latest.current
     setCheck('running')
     try {
@@ -58,6 +82,7 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
     }
   }
   const request = useCallback(async (item?: ProjectResource) => {
+    if (!projectId?.trim() || !projectPath?.trim()) return
     const current = ++latest.current
     const action = !item ? 'list' : item.bound ? 'unbind' : 'bind'
     activeReview.current?.()
@@ -79,13 +104,24 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
   }, [resources, projectId, projectPath])
 
   useEffect(() => {
+    if (!hasProject) {
+      latest.current++
+      activeReview.current?.()
+      activeReview.current = null
+      setItems([])
+      setReport(null)
+      setCheck(null)
+      setBusy(false)
+      setFailure(null)
+      return
+    }
     void request()
     return () => {
       latest.current++
       activeReview.current?.()
       activeReview.current = null
     }
-  }, [request])
+  }, [hasProject, request])
 
   const errors = zh
     ? { list: '资源加载失败', bind: '资源绑定失败', unbind: '资源解绑失败' }
@@ -94,17 +130,20 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
     <section aria-busy={busy}>
       <div className="directory-heading">
         <h2>{zh ? '内置只读资源' : 'Built-in read-only resources'}</h2>
-        <button type="button" className="button" disabled={busy || reviewing || check === 'running'} onClick={() => void request()}>
+        <button type="button" className="button" disabled={!hasProject || busy || reviewing || check === 'running'} onClick={() => void request()}>
           {failure ? (zh ? '重试' : 'Retry') : t('page.plugins.refresh')}
         </button>
       </div>
       <p className="connection-warning">{zh
         ? '绑定后可在当前项目查看正文。资源不会执行，也不会自动加入对话。'
         : 'Bind to view text in this project. Resources never run or get added to chats automatically.'}</p>
-      {failure && <p className="page-inline-error" role="alert">{errors[failure]}</p>}
-      {busy && <span role="status">{zh ? '正在更新资源…' : 'Updating resources…'}</span>}
-      {!busy && !failure && !items.length && <p>{zh ? '暂无内置资源' : 'No built-in resources available'}</p>}
-      {probe && items.some(item => item.bound) && (
+      {!hasProject && <p className="connection-warning" role="status">{zh
+        ? '请先在侧边栏选择或添加项目，再回到插件页绑定“新手引导”等内置资源。'
+        : 'Choose or add a project in the sidebar, then return to Plugins to bind built-in resources such as the onboarding guide.'}</p>}
+      {hasProject && failure && <p className="page-inline-error" role="alert">{errors[failure]}</p>}
+      {hasProject && busy && <span role="status">{zh ? '正在更新资源…' : 'Updating resources…'}</span>}
+      {hasProject && !busy && !failure && !items.length && <p>{zh ? '暂无内置资源' : 'No built-in resources available'}</p>}
+      {hasProject && probe && items.some(item => item.bound) && (
         <div>
           <button type="button" className="button" disabled={busy || check === 'running'} onClick={() => void checkHost()}>
             {zh ? '自检插件进程' : 'Check plugin process'}
@@ -150,6 +189,11 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
                 <div><h3>{item.title}</h3><span>{item.version}</span></div>
                 {item.bound && item.text && (
                   <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '16rem', overflow: 'auto' }}>{item.text}</pre>
+                )}
+                {item.bound && item.id === 'onboarding-guide' && (
+                  <OnboardingChecklist zh={zh} harness={harness} cliPlugins={cliPlugins}
+                    providerCatalog={providerCatalog}
+                    projectId={projectId} projectPath={projectPath}/>
                 )}
               </div>
               <button type="button" className="button" aria-label={`${label} · ${item.title}`}

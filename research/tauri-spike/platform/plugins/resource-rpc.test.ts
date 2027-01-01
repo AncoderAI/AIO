@@ -48,7 +48,7 @@ test('reject malformed or forged messages before calling the reader', async () =
   const { channel, reads, events } = fixture()
   for (const change of [
     { subject: 'bob' }, { projectId: 'b' }, { generation: 2 }, { generation: '1' },
-    { id: 'handoff-checklist' }, { id: '../secret' }, { version: 2 }, { version: '1' },
+    { id: 'handoff-checklist' }, { id: 'onboarding-guide' }, { id: '../secret' }, { version: 2 }, { version: '1' },
     { method: 'resource.write' }, { method: 'constructor' }, { command: 'run' },
     { eventVersion: 1 }, { [Symbol()]: true },
   ]) assert.deepEqual(await channel.dispatch({ ...request, ...change }), denied)
@@ -60,6 +60,14 @@ test('reject malformed or forged messages before calling the reader', async () =
   channel.invalidate()
   assert.equal(accessed, false)
   assert.deepEqual([reads, events], [[], []])
+})
+
+test('binds the onboarding guide resource independently', async () => {
+  const onboarding = { ...scope, id: 'onboarding-guide' } as const
+  const router = createResourceRpc(async binding => `${binding.id} text`)
+  const channel = router.bind(onboarding, allow)
+  assert.deepEqual(await channel.dispatch({ ...request, ...onboarding }), { ok: true, text: 'onboarding-guide text' })
+  assert.deepEqual(await channel.dispatch({ ...request, ...onboarding, id: 'handoff-checklist' }), denied)
 })
 
 test('another project or generation cannot reuse the original channel', async () => {
