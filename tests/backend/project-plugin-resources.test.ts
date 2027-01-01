@@ -41,14 +41,16 @@ async function setupHost(exe?: string, gitStatus?: (path: string) => Promise<Git
   return { root, authorize, current, host, request, run }
 }
 
-it('keeps the built-in resource order and summaries while appending the onboarding guide', async () => {
+it('keeps the built-in resource order and summaries while appending the new resources', async () => {
   const { run } = await setup()
   const listed = await run('a')
-  expect(listed).toHaveLength(3)
+  expect(listed).toHaveLength(5)
   expect(listed.map(({ id, title, version }) => ({ id, title, version }))).toEqual([
     { id: 'review-checklist', title: 'Code review · 代码审查', version: '1.0.0' },
     { id: 'handoff-checklist', title: 'Task handoff · 任务交接', version: '1.0.0' },
     { id: 'onboarding-guide', title: 'Onboarding guide · 新手引导', version: '1.0.0' },
+    { id: 'wiki-search', title: 'Wiki search · Wiki 检索', version: '1.0.0' },
+    { id: 'trace-summary', title: 'Trace summary · Trace 摘要', version: '1.0.0' },
   ])
   expect(listed.every(item => !item.bound && item.text === undefined)).toBe(true)
 
@@ -59,7 +61,7 @@ it('keeps the built-in resource order and summaries while appending the onboardi
 
   await run('a', { action: 'bind', id: 'onboarding-guide' })
   const bound = await run('a')
-  expect(bound.map(item => item.bound)).toEqual([true, true, true])
+  expect(bound.map(item => item.bound)).toEqual([true, true, true, false, false])
   expect(bound[2].text).toContain('当前项目')
   expect(bound[2].text).toContain('CLI 检测')
   expect(bound[2].text).toContain('模型提供方配置')
@@ -71,10 +73,32 @@ it('keeps the built-in resource order and summaries while appending the onboardi
   expect(bound[2].text).toContain('does not verify live connectivity')
   expect(bound[2].text).toContain('read credentials or run commands')
 
+  await run('a', { action: 'bind', id: 'wiki-search' })
+  const boundWiki = (await run('a'))[3]
+  expect(boundWiki.text).toContain('Markdown')
+  expect(boundWiki.text).toContain('本次导入的内存快照')
+  expect(boundWiki.text).toContain('imported in-memory snapshot')
+  expect(boundWiki.text).toContain('不上传')
+  expect(boundWiki.text).toContain('nothing is uploaded')
+  expect(boundWiki.text).toContain('传递文件路径')
+  expect(boundWiki.text).toContain('file paths')
+  await run('a', { action: 'bind', id: 'trace-summary' })
+  const boundTrace = (await run('a'))[4]
+  expect(boundTrace.text).toContain('step/error')
+  expect(boundTrace.text).toContain('Claude Code')
+  expect(boundTrace.text).toContain('message.usage')
+  expect(boundTrace.text).toContain('去重')
+  expect(boundTrace.text).toContain('不显示或记录日志原文')
+  expect(boundTrace.text).toContain('raw line text')
+
   await run('a', { action: 'unbind', id: 'onboarding-guide' })
+  await run('a', { action: 'unbind', id: 'wiki-search' })
+  await run('a', { action: 'unbind', id: 'trace-summary' })
   const unbound = await run('a')
-  expect(unbound.map(item => item.bound)).toEqual([true, true, false])
+  expect(unbound.map(item => item.bound)).toEqual([true, true, false, false, false])
   expect(unbound[2].text).toBeUndefined()
+  expect(unbound[3].text).toBeUndefined()
+  expect(unbound[4].text).toBeUndefined()
 })
 
 it('binds the onboarding guide only for its authorized project and forgets it after unbind', async () => {
@@ -89,6 +113,26 @@ it('binds the onboarding guide only for its authorized project and forgets it af
   await run('a', { ...bindGuide, action: 'unbind' })
   expect((await run('a'))[2].bound).toBe(false)
   expect((await run('b'))[2].bound).toBe(false)
+})
+
+it('binds wiki search and trace summary independently and forgets each after unbind', async () => {
+  const { run } = await setup()
+  const bindWiki = { action: 'bind', id: 'wiki-search' }
+  const bindTrace = { action: 'bind', id: 'trace-summary' }
+  expect((await run('a'))[3].bound).toBe(false)
+  expect((await run('a'))[4].bound).toBe(false)
+  expect((await run('a', bindWiki))[3].bound).toBe(true)
+  expect((await run('a'))[4].bound).toBe(false)
+  expect((await run('b'))[3]).toMatchObject({ id: 'wiki-search', bound: false })
+  expect((await run('b'))[3].text).toBeUndefined()
+  expect((await run('a', bindTrace))[4].bound).toBe(true)
+  expect((await run('b'))[4].bound).toBe(false)
+  await run('a', { ...bindWiki, action: 'unbind' })
+  expect((await run('a'))[3].bound).toBe(false)
+  expect((await run('a'))[4].bound).toBe(true)
+  expect((await run('b'))[4]).toMatchObject({ id: 'trace-summary', bound: false })
+  await run('a', { ...bindTrace, action: 'unbind' })
+  expect((await run('a'))[4].bound).toBe(false)
 })
 
 it('rejects external identity and direct RPC, and checks authorization before opening storage', async () => {

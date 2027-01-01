@@ -12,6 +12,8 @@ const resources = ([
   { id: 'review-checklist', title: 'Code review · 代码审查', text: '检查需求覆盖、权限边界、失败恢复及回归测试。\nCheck requirements, permission boundaries, recovery and regression tests.' },
   { id: 'handoff-checklist', title: 'Task handoff · 任务交接', text: '记录目标、改动文件、验证结果和未决事项。\nRecord the goal, changed files, verification results and open issues.' },
   { id: 'onboarding-guide', title: 'Onboarding guide · 新手引导', text: '根据当前项目、CLI 检测与模型提供方配置生成下一步检查清单；不验证实际连接，不读取凭据，也不会自动执行命令。\nBuilds a next-step checklist from the current project, CLI detection and model provider configuration; it does not verify live connectivity, read credentials or run commands.' },
+  { id: 'wiki-search', title: 'Wiki search · Wiki 检索', text: '在当前面板中手动选择本地 Markdown 文件，仅对本次导入的内存快照进行中英文只读检索；不上传、不持久化，不读取项目磁盘或传递文件路径，也不会执行命令。\nManually choose local Markdown files in this panel to run read-only Chinese/English search over this imported in-memory snapshot only; nothing is uploaded, persisted, read from project disk, passed as file paths or executed.' },
+  { id: 'trace-summary', title: 'Trace summary · Trace 摘要', text: '在当前面板中手动选择本地 JSONL 文件，仅统计步骤、错误、已知用量、未知用量、损坏行与不支持行；支持 step/error 事件与 Claude Code assistant 的 message.usage，并按消息 ID 去重；不上传、不持久化、不执行命令，也不显示或记录日志原文。\nManually choose a local JSONL file in this panel to count steps, errors, known and unknown usage, malformed lines and unsupported lines; supports step/error events and Claude Code assistant message.usage with message-ID deduplication; nothing is uploaded, persisted, executed, displayed or logged as raw line text.' },
 ] as const).map(resource => {
   const version = '1.0.0'
   const json = JSON.stringify({

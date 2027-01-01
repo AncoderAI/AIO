@@ -1,4 +1,4 @@
-const RESOURCE_IDS = ['review-checklist', 'handoff-checklist', 'onboarding-guide'] as const
+const RESOURCE_IDS = ['review-checklist', 'handoff-checklist', 'onboarding-guide', 'wiki-search', 'trace-summary'] as const
 export type ResourceId = (typeof RESOURCE_IDS)[number]
 
 function isResourceId(value: unknown): value is ResourceId {

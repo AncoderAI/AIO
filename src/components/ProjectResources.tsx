@@ -2,6 +2,7 @@ import { FileText } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useI18n } from '@/lib/i18n'
 import { buildOnboardingChecklist, onboardingStatusLabel, type OnboardingGuideInput } from '@/lib/onboarding-guide'
+import { TraceSummaryPanel, WikiSearchPanel } from '@/components/ResourceFilePanels'
 import type { CodingCliPluginStatus, HarnessId, PrimeModelCatalog, PrimeWorkApi, ProjectResource } from '@/types/api'
 
 interface ProjectResourcesProps {
@@ -43,6 +44,7 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
   const [items, setItems] = useState<ProjectResource[]>([])
   const [busy, setBusy] = useState(hasProject)
   const [failure, setFailure] = useState<'list' | 'bind' | 'unbind' | null>(null)
+  const [hiddenPanels, setHiddenPanels] = useState<ReadonlySet<string>>(() => new Set())
   const [check, setCheck] = useState<'running' | 'passed' | 'failed' | null>(null)
   const [report, setReport] = useState<Awaited<ReturnType<NonNullable<ProjectResourcesProps['review']>>> | 'running' | 'failed' | null>(null)
   const latest = useRef(0)
@@ -85,6 +87,9 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
     if (!projectId?.trim() || !projectPath?.trim()) return
     const current = ++latest.current
     const action = !item ? 'list' : item.bound ? 'unbind' : 'bind'
+    if (item?.bound && (item.id === 'wiki-search' || item.id === 'trace-summary')) {
+      setHiddenPanels(previous => new Set(previous).add(item.id))
+    }
     activeReview.current?.()
     activeReview.current = null
     setReport(null)
@@ -93,10 +98,14 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
     setFailure(null)
     try {
       const result = await resources({ projectId, projectPath, action, ...(item && { id: item.id }) })
-      if (current === latest.current) setItems(result)
+      if (current === latest.current) {
+        setItems(result)
+        setHiddenPanels(new Set())
+      }
     } catch {
       if (current !== latest.current) return
       setItems([])
+      setHiddenPanels(new Set())
       setFailure(action)
     } finally {
       if (current === latest.current) setBusy(false)
@@ -109,6 +118,7 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
       activeReview.current?.()
       activeReview.current = null
       setItems([])
+      setHiddenPanels(new Set())
       setReport(null)
       setCheck(null)
       setBusy(false)
@@ -194,6 +204,12 @@ export function ProjectResources({ review, cancelReview, onReviewingChange, prob
                   <OnboardingChecklist zh={zh} harness={harness} cliPlugins={cliPlugins}
                     providerCatalog={providerCatalog}
                     projectId={projectId} projectPath={projectPath}/>
+                )}
+                {item.bound && !hiddenPanels.has(item.id) && item.id === 'wiki-search' && (
+                  <WikiSearchPanel key={`${projectId ?? ''}:${projectPath ?? ''}:${item.id}`} zh={zh}/>
+                )}
+                {item.bound && !hiddenPanels.has(item.id) && item.id === 'trace-summary' && (
+                  <TraceSummaryPanel key={`${projectId ?? ''}:${projectPath ?? ''}:${item.id}`} zh={zh}/>
                 )}
               </div>
               <button type="button" className="button" aria-label={`${label} · ${item.title}`}

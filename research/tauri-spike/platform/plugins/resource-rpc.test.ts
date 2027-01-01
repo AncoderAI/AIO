@@ -48,7 +48,8 @@ test('reject malformed or forged messages before calling the reader', async () =
   const { channel, reads, events } = fixture()
   for (const change of [
     { subject: 'bob' }, { projectId: 'b' }, { generation: 2 }, { generation: '1' },
-    { id: 'handoff-checklist' }, { id: 'onboarding-guide' }, { id: '../secret' }, { version: 2 }, { version: '1' },
+    { id: 'handoff-checklist' }, { id: 'onboarding-guide' }, { id: 'wiki-search' }, { id: 'trace-summary' },
+    { id: '../secret' }, { version: 2 }, { version: '1' },
     { method: 'resource.write' }, { method: 'constructor' }, { command: 'run' },
     { eventVersion: 1 }, { [Symbol()]: true },
   ]) assert.deepEqual(await channel.dispatch({ ...request, ...change }), denied)
@@ -68,6 +69,17 @@ test('binds the onboarding guide resource independently', async () => {
   const channel = router.bind(onboarding, allow)
   assert.deepEqual(await channel.dispatch({ ...request, ...onboarding }), { ok: true, text: 'onboarding-guide text' })
   assert.deepEqual(await channel.dispatch({ ...request, ...onboarding, id: 'handoff-checklist' }), denied)
+})
+
+test('binds wiki search and trace summary resources independently', async () => {
+  const router = createResourceRpc(async binding => `${binding.id} text`)
+  for (const id of ['wiki-search', 'trace-summary'] as const) {
+    const binding = { ...scope, id } as const
+    const channel = router.bind(binding, allow)
+    assert.deepEqual(await channel.dispatch({ ...request, ...binding }), { ok: true, text: `${id} text` })
+    assert.deepEqual(await channel.dispatch({ ...request, ...binding, id: 'handoff-checklist' }), denied)
+    assert.deepEqual(await channel.dispatch({ ...request, ...binding, id: 'onboarding-guide' }), denied)
+  }
 })
 
 test('another project or generation cannot reuse the original channel', async () => {
