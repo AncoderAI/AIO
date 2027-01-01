@@ -241,6 +241,116 @@ it('requires a recognizable unified diff and rejects out-of-scope rename, copy o
   expectBlocked(emptyHunk, 'invalid_candidate')
 })
 
+it('rejects isolated, conflicting or semantically inconsistent git mode metadata', () => {
+  const isolatedOldMode = makeInput()
+  isolatedOldMode.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'old mode 100644',
+    '--- a/src/synthetic/example.ts',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -1 +1 @@',
+    '-export const answer = 1',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(isolatedOldMode, 'invalid_candidate')
+
+  const isolatedNewMode = makeInput()
+  isolatedNewMode.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'new mode 100755',
+    '--- a/src/synthetic/example.ts',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -1 +1 @@',
+    '-export const answer = 1',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(isolatedNewMode, 'invalid_candidate')
+
+  const newFileWithModePair = makeInput()
+  newFileWithModePair.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'new file mode 100644',
+    'old mode 100644',
+    'new mode 100644',
+    '--- /dev/null',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -0,0 +1 @@',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(newFileWithModePair, 'invalid_candidate')
+
+  const deletedFileWithModePair = makeInput()
+  deletedFileWithModePair.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'deleted file mode 100644',
+    'old mode 100644',
+    'new mode 100644',
+    '--- a/src/synthetic/example.ts',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-export const answer = 1',
+    '',
+  ].join('\n')
+  expectBlocked(deletedFileWithModePair, 'invalid_candidate')
+
+  const newFileWithNormalHeaders = makeInput()
+  newFileWithNormalHeaders.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'new file mode 100644',
+    '--- a/src/synthetic/example.ts',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -1 +1 @@',
+    '-export const answer = 1',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(newFileWithNormalHeaders, 'invalid_candidate')
+
+  const duplicateMode = makeInput()
+  duplicateMode.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'old mode 100644',
+    'old mode 100755',
+    'new mode 100755',
+    '--- a/src/synthetic/example.ts',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -1 +1 @@',
+    '-export const answer = 1',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  expectBlocked(duplicateMode, 'invalid_candidate')
+
+  const newFile = makeInput()
+  newFile.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/src/synthetic/example.ts',
+    '@@ -0,0 +1 @@',
+    '+export const answer = 3',
+    '',
+  ].join('\n')
+  newFile.verification[1].patchDigest = patchDigest(newFile.candidates[1].diffText)
+  expect(evaluateAutoFix(newFile).proposal?.patchDigest).toBe(patchDigest(newFile.candidates[1].diffText))
+
+  const deletedFile = makeInput()
+  deletedFile.candidates[1].diffText = [
+    'diff --git a/src/synthetic/example.ts b/src/synthetic/example.ts',
+    'deleted file mode 100644',
+    '--- a/src/synthetic/example.ts',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-export const answer = 1',
+    '',
+  ].join('\n')
+  deletedFile.verification[1].patchDigest = patchDigest(deletedFile.candidates[1].diffText)
+  expect(evaluateAutoFix(deletedFile).proposal?.patchDigest).toBe(patchDigest(deletedFile.candidates[1].diffText))
+})
+
 it('binds verification records to the candidate patch SHA-256 and rejects replaced patch text', () => {
   const replaced = makeInput()
   replaced.candidates[1].diffText = replaced.candidates[1].diffText.replace('answer = 3', 'answer = 4')
@@ -574,6 +684,120 @@ it('rejects patchPreview when a bound project passes another project result', ()
       expect(() => pilot.patchPreview(beta, evaluateAutoFix(makeInput()))).toThrow(/not bound to project/i)
       expect(pilot.patchPreview(alpha, alphaResult).patchDigest).toBe(EXPECTED_PATCH_DIGEST)
       expect(pilot.patchPreview(beta, betaResult).patchDigest).toBe(EXPECTED_PATCH_DIGEST)
+    } finally {
+      db.close()
+    }
+  })
+})
+
+it('returns persisted patchPreview content even when the caller result carries forged patch or verification data', () => {
+  withTempDatabase((path) => {
+    const project = 'synthetic-auto-fix-alpha'
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([autoFixDigest]))
+      const pilot = createAutoFixPilot(store, db)
+      store.apply(project, { bind: [manifest] })
+      const proposed = pilot.propose(project, makeInput())
+      const persisted = proposed.proposal
+      if (!persisted) throw Error('expected proposal')
+
+      const forged: AutoFixResult = {
+        ...proposed,
+        stopReason: 'revoked',
+        proposal: {
+          ...persisted,
+          patchText: 'FORGED PATCH BODY\n',
+          verification: {
+            ...persisted.verification,
+            ref: 'forged-ref',
+            status: 'unverified',
+            logDigest: 'forged-log-digest',
+            improved: false,
+          },
+        },
+      }
+      const preview = pilot.patchPreview(project, forged)
+      expect(preview.patchText).toBe(persisted.patchText)
+      expect(preview.verification).toEqual(persisted.verification)
+      expect(preview.findingId).toBe(persisted.findingId)
+      expect(preview.patchDigest).toBe(persisted.patchDigest)
+      expect(preview.stopReason).toBeNull()
+      expect(preview.writebackAllowed).toBe(false)
+      expect(JSON.stringify(preview)).not.toContain('FORGED')
+      expect(JSON.stringify(preview)).not.toContain('forged-ref')
+      expect(pilot.resume(project).records).toEqual([persisted])
+
+      const missing: AutoFixResult = {
+        ...forged,
+        proposal: { ...persisted, patchDigest: 'missing-patch-digest' },
+      }
+      expect(() => pilot.patchPreview(project, missing)).toThrow(/not persisted/i)
+    } finally {
+      db.close()
+    }
+  })
+})
+
+it('keeps the persisted attempt quota authoritative across two live SQLite connections', () => {
+  withTempDatabase((path) => {
+    const project = 'synthetic-auto-fix-alpha'
+    const firstDb = new DatabaseSync(path)
+    const secondDb = new DatabaseSync(path)
+    try {
+      const firstStore = openPackages(firstDb, new Set([autoFixDigest]))
+      firstStore.apply(project, { bind: [manifest] })
+      const secondStore = openPackages(secondDb, new Set([autoFixDigest]))
+      const firstPilot = createAutoFixPilot(firstStore, firstDb)
+      const secondPilot = createAutoFixPilot(secondStore, secondDb)
+
+      const seed = makeInput()
+      seed.attempts.used = 0
+      expect(firstPilot.propose(project, seed).proposal?.attempt).toBe(1)
+
+      const secondAttempt = makeInput()
+      secondAttempt.attempts.used = 0
+      expect(firstPilot.propose(project, secondAttempt).proposal?.attempt).toBe(2)
+
+      const forgedThird = makeInput()
+      forgedThird.attempts.used = 0
+      const blocked = secondPilot.propose(project, forgedThird)
+      expect(blocked.stopped).toBe(true)
+      expect(blocked.stopReason).toBe('attempt_limit')
+      expect(blocked.proposal).toBeNull()
+      expect(blocked.writebackAllowed).toBe(false)
+
+      const ledger = secondPilot.ledger(project)
+      expect(ledger.proposals).toHaveLength(1)
+      expect(ledger.attempts).toEqual([
+        {
+          findingId: 'finding-synthetic-001',
+          used: 2,
+          maxAttempts: 2,
+          lastAttempt: 2,
+          candidateVersion: 'v2',
+        },
+      ])
+      expect(ledger.verifications).toHaveLength(2)
+      expect(secondPilot.resume(project).applied).toBe(false)
+    } finally {
+      firstDb.close()
+      secondDb.close()
+    }
+  })
+})
+
+it('rolls back all propose ledger writes when the write transaction fails', () => {
+  withTempDatabase((path) => {
+    const project = 'synthetic-auto-fix-alpha'
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([autoFixDigest]))
+      const pilot = createAutoFixPilot(store, db)
+      store.apply(project, { bind: [manifest] })
+      db.exec("CREATE TRIGGER fail_verification BEFORE INSERT ON auto_fix_verifications BEGIN SELECT RAISE(ABORT, 'forced verification failure'); END")
+      expect(() => pilot.propose(project, makeInput())).toThrow(/forced verification failure/i)
+      expect(pilot.ledger(project)).toEqual({ proposals: [], attempts: [], verifications: [] })
     } finally {
       db.close()
     }

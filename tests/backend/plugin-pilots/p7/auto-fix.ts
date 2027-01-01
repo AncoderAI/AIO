@@ -209,10 +209,16 @@ interface PatchSection {
   gitTo: string | null
   oldPath: string | null
   newPath: string | null
+  oldDevNull: boolean
+  newDevNull: boolean
   renameFrom: string | null
   renameTo: string | null
   copyFrom: string | null
   copyTo: string | null
+  oldMode: string | null
+  newMode: string | null
+  newFileMode: string | null
+  deletedFileMode: string | null
 }
 
 function newPatchSection(): PatchSection {
@@ -225,10 +231,16 @@ function newPatchSection(): PatchSection {
     gitTo: null,
     oldPath: null,
     newPath: null,
+    oldDevNull: false,
+    newDevNull: false,
     renameFrom: null,
     renameTo: null,
     copyFrom: null,
     copyTo: null,
+    oldMode: null,
+    newMode: null,
+    newFileMode: null,
+    deletedFileMode: null,
   }
 }
 
@@ -257,7 +269,18 @@ function verifyPatchSection(section: PatchSection): boolean {
   }
   if (section.gitFrom !== null && section.oldPath !== null && section.gitFrom !== section.oldPath) return false
   if (section.gitTo !== null && section.newPath !== null && section.gitTo !== section.newPath) return false
-  return true
+
+  const hasNewFile = section.newFileMode !== null
+  const hasDeleted = section.deletedFileMode !== null
+  const hasOldMode = section.oldMode !== null
+  const hasNewMode = section.newMode !== null
+  const hasRenameOrCopy = hasRename || hasCopy
+  if (hasNewFile && hasDeleted) return false
+  if ((hasNewFile || hasDeleted) && (hasOldMode || hasNewMode || hasRenameOrCopy)) return false
+  if (hasOldMode !== hasNewMode) return false
+  if (hasNewFile) return section.oldDevNull && !section.newDevNull
+  if (hasDeleted) return !section.oldDevNull && section.newDevNull
+  return !section.oldDevNull && !section.newDevNull
 }
 
 function parseGitHeader(line: string): string[] | null {
@@ -281,12 +304,14 @@ function parseHeaderPath(line: string, prefix: 'a/' | 'b/'): { devNull: boolean;
   return { devNull: false, path }
 }
 
-type PatchMetadata = { kind: 'none' } | { kind: 'renameFrom' | 'renameTo' | 'copyFrom' | 'copyTo'; path: string }
+type PatchMetadata = { kind: 'none' } | { kind: 'renameFrom' | 'renameTo' | 'copyFrom' | 'copyTo'; path: string } | { kind: 'oldMode' | 'newMode' | 'newFileMode' | 'deletedFileMode'; mode: string }
 
 function parseMetadataLine(line: string): PatchMetadata | null | undefined {
   if (/^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?$/.test(line)) return { kind: 'none' }
-  if (/^(?:old|new) mode [0-7]{6}$/.test(line)) return { kind: 'none' }
-  if (/^(?:new|deleted) file mode [0-7]{6}$/.test(line)) return { kind: 'none' }
+  const mode = /^(old|new) mode ([0-7]{6})$/.exec(line)
+  if (mode) return { kind: mode[1] === 'old' ? 'oldMode' : 'newMode', mode: mode[2] }
+  const fileMode = /^(new|deleted) file mode ([0-7]{6})$/.exec(line)
+  if (fileMode) return { kind: fileMode[1] === 'new' ? 'newFileMode' : 'deletedFileMode', mode: fileMode[2] }
   if (/^(?:similarity|dissimilarity) index (?:100|[0-9]{1,2})%$/.test(line)) return { kind: 'none' }
   const metadata = /^(rename|copy) (from|to) (.+)$/.exec(line)
   if (metadata) {
@@ -362,6 +387,8 @@ function parseUnifiedPatch(diffText: string): ParsedPatch | null {
         paths.push(newHeader.path)
         section.newPath = newHeader.path
       }
+      section.oldDevNull = oldHeader.devNull
+      section.newDevNull = newHeader.devNull
       section.oldHeader = true
       section.newHeader = true
       index += 2
@@ -373,10 +400,24 @@ function parseUnifiedPatch(diffText: string): ParsedPatch | null {
     if (!section.oldHeader) {
       const metadata = parseMetadataLine(line)
       if (metadata === undefined || metadata === null) return null
-      if (metadata.kind !== 'none') {
-        paths.push(metadata.path)
-        if (section[metadata.kind] !== null) section.invalid = true
-        section[metadata.kind] = metadata.path
+      switch (metadata.kind) {
+        case 'none':
+          break
+        case 'renameFrom':
+        case 'renameTo':
+        case 'copyFrom':
+        case 'copyTo':
+          paths.push(metadata.path)
+          if (section[metadata.kind] !== null) section.invalid = true
+          section[metadata.kind] = metadata.path
+          break
+        case 'oldMode':
+        case 'newMode':
+        case 'newFileMode':
+        case 'deletedFileMode':
+          if (section[metadata.kind] !== null) section.invalid = true
+          section[metadata.kind] = metadata.mode
+          break
       }
       index += 1
       continue
@@ -666,96 +707,89 @@ export function createAutoFixPilot(store: AutoFixStore, db: DatabaseSync) {
     if (!binding) throw Error('Auto-fix package is not bound to project')
   }
 
-  function persist(project: string, input: AutoFixInput, result: AutoFixResult) {
+  function persistRows(project: string, input: AutoFixInput, result: AutoFixResult) {
     if (!result.proposal) return
     const proposal = result.proposal
     const maxAttempts = Math.min(MAX_ATTEMPTS, typeof input.attempts.max === 'number' && Number.isFinite(input.attempts.max) ? Math.max(0, Math.floor(input.attempts.max)) : MAX_ATTEMPTS)
     const proposalJson = JSON.stringify(proposal)
     const proposalDigest = ledgerDigest('proposals', [project, proposal.findingId, proposal.candidateVersion, proposal.patchDigest, proposal.attempt, proposal.verification.status, proposalJson])
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      db.prepare(`
-        INSERT INTO auto_fix_proposals(
-          project, finding_id, candidate_version, patch_digest, attempt, verification_status, proposal_json, content_digest
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(project, finding_id, candidate_version, patch_digest) DO UPDATE SET
-          attempt = excluded.attempt,
-          verification_status = excluded.verification_status,
-          proposal_json = excluded.proposal_json,
-          content_digest = excluded.content_digest
-      `).run(project, proposal.findingId, proposal.candidateVersion, proposal.patchDigest, proposal.attempt, proposal.verification.status, proposalJson, proposalDigest)
-      const attemptDigest = ledgerDigest('attempts', [project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion])
-      db.prepare(`
-        INSERT INTO auto_fix_attempts(project, finding_id, used, max_attempts, last_attempt, candidate_version, content_digest)
-        VALUES(?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(project, finding_id) DO UPDATE SET
-          used = MAX(auto_fix_attempts.used, excluded.used),
-          max_attempts = excluded.max_attempts,
-          last_attempt = excluded.last_attempt,
-          candidate_version = excluded.candidate_version,
-          content_digest = excluded.content_digest
-      `).run(project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion, attemptDigest)
+    db.prepare(`
+      INSERT INTO auto_fix_proposals(
+        project, finding_id, candidate_version, patch_digest, attempt, verification_status, proposal_json, content_digest
+      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(project, finding_id, candidate_version, patch_digest) DO UPDATE SET
+        attempt = excluded.attempt,
+        verification_status = excluded.verification_status,
+        proposal_json = excluded.proposal_json,
+        content_digest = excluded.content_digest
+    `).run(project, proposal.findingId, proposal.candidateVersion, proposal.patchDigest, proposal.attempt, proposal.verification.status, proposalJson, proposalDigest)
+    const attemptDigest = ledgerDigest('attempts', [project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion])
+    db.prepare(`
+      INSERT INTO auto_fix_attempts(project, finding_id, used, max_attempts, last_attempt, candidate_version, content_digest)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(project, finding_id) DO UPDATE SET
+        used = MAX(auto_fix_attempts.used, excluded.used),
+        max_attempts = excluded.max_attempts,
+        last_attempt = excluded.last_attempt,
+        candidate_version = excluded.candidate_version,
+        content_digest = excluded.content_digest
+    `).run(project, proposal.findingId, proposal.attempt, maxAttempts, proposal.attempt, proposal.candidateVersion, attemptDigest)
 
-      const exists = db.prepare(`
-        SELECT 1 FROM auto_fix_verifications
-        WHERE project=? AND finding_id=? AND IFNULL(ref, '')=? AND candidate_version=?
-          AND IFNULL(record_patch_digest, '')=? AND IFNULL(candidate_patch_digest, '')=?
-          AND IFNULL(status, '')=? AND IFNULL(improved, '')=?
-          AND IFNULL(error_signature, '')=? AND IFNULL(log_digest, '')=? AND logs_json=?
-        LIMIT 1
-      `)
-      const insert = db.prepare(`
-        INSERT INTO auto_fix_verifications(
-          project, finding_id, ref, candidate_version, record_patch_digest, candidate_patch_digest,
-          status, improved, error_signature, log_digest, logs_json, content_digest
-        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      for (const record of input.verification) {
-        if (!record || typeof record !== 'object') continue
-        const ref = isNonEmptyText(record.ref) ? record.ref : null
-        const candidateVersion = typeof record.candidate === 'string' ? record.candidate : ''
-        const recordPatchDigest = isNonEmptyText(record.patchDigest) ? record.patchDigest : null
-        const candidate = input.candidates.find((item) => item?.version === record.candidate)
-        const candidatePatchDigest = candidate && isNonEmptyText(candidate.diffText) ? patchDigest(candidate.diffText) : null
-        const status = typeof record.status === 'string' ? record.status : null
-        const improved = typeof record.improved === 'boolean' ? (record.improved ? 1 : 0) : null
-        const errorSignature = isNonEmptyText(record.errorSignature) ? record.errorSignature : null
-        const logDigest = isNonEmptyText(record.logDigest) ? record.logDigest : null
-        const logs = Array.isArray(record.logs) ? record.logs.filter((line): line is string => typeof line === 'string') : []
-        const logsJson = JSON.stringify(logs)
-        const duplicate = exists.get(
-          project,
-          proposal.findingId,
-          ref ?? '',
-          candidateVersion,
-          recordPatchDigest ?? '',
-          candidatePatchDigest ?? '',
-          status ?? '',
-          improved ?? '',
-          errorSignature ?? '',
-          logDigest ?? '',
-          logsJson,
-        )
-        if (duplicate) continue
-        const verificationDigest = ledgerDigest('verifications', [
-          project,
-          proposal.findingId,
-          ref,
-          candidateVersion,
-          recordPatchDigest,
-          candidatePatchDigest,
-          status,
-          improved,
-          errorSignature,
-          logDigest,
-          logsJson,
-        ])
-        insert.run(project, proposal.findingId, ref, candidateVersion, recordPatchDigest, candidatePatchDigest, status, improved, errorSignature, logDigest, logsJson, verificationDigest)
-      }
-      db.exec('COMMIT')
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK')
-      throw error
+    const exists = db.prepare(`
+      SELECT 1 FROM auto_fix_verifications
+      WHERE project=? AND finding_id=? AND IFNULL(ref, '')=? AND candidate_version=?
+        AND IFNULL(record_patch_digest, '')=? AND IFNULL(candidate_patch_digest, '')=?
+        AND IFNULL(status, '')=? AND IFNULL(improved, '')=?
+        AND IFNULL(error_signature, '')=? AND IFNULL(log_digest, '')=? AND logs_json=?
+      LIMIT 1
+    `)
+    const insert = db.prepare(`
+      INSERT INTO auto_fix_verifications(
+        project, finding_id, ref, candidate_version, record_patch_digest, candidate_patch_digest,
+        status, improved, error_signature, log_digest, logs_json, content_digest
+      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    for (const record of input.verification) {
+      if (!record || typeof record !== 'object') continue
+      const ref = isNonEmptyText(record.ref) ? record.ref : null
+      const candidateVersion = typeof record.candidate === 'string' ? record.candidate : ''
+      const recordPatchDigest = isNonEmptyText(record.patchDigest) ? record.patchDigest : null
+      const candidate = input.candidates.find((item) => item?.version === record.candidate)
+      const candidatePatchDigest = candidate && isNonEmptyText(candidate.diffText) ? patchDigest(candidate.diffText) : null
+      const status = typeof record.status === 'string' ? record.status : null
+      const improved = typeof record.improved === 'boolean' ? (record.improved ? 1 : 0) : null
+      const errorSignature = isNonEmptyText(record.errorSignature) ? record.errorSignature : null
+      const logDigest = isNonEmptyText(record.logDigest) ? record.logDigest : null
+      const logs = Array.isArray(record.logs) ? record.logs.filter((line): line is string => typeof line === 'string') : []
+      const logsJson = JSON.stringify(logs)
+      const duplicate = exists.get(
+        project,
+        proposal.findingId,
+        ref ?? '',
+        candidateVersion,
+        recordPatchDigest ?? '',
+        candidatePatchDigest ?? '',
+        status ?? '',
+        improved ?? '',
+        errorSignature ?? '',
+        logDigest ?? '',
+        logsJson,
+      )
+      if (duplicate) continue
+      const verificationDigest = ledgerDigest('verifications', [
+        project,
+        proposal.findingId,
+        ref,
+        candidateVersion,
+        recordPatchDigest,
+        candidatePatchDigest,
+        status,
+        improved,
+        errorSignature,
+        logDigest,
+        logsJson,
+      ])
+      insert.run(project, proposal.findingId, ref, candidateVersion, recordPatchDigest, candidatePatchDigest, status, improved, errorSignature, logDigest, logsJson, verificationDigest)
     }
   }
 
@@ -871,15 +905,22 @@ export function createAutoFixPilot(store: AutoFixStore, db: DatabaseSync) {
 
   function propose(project: string, input: AutoFixInput): AutoFixResult {
     gate(project)
-    const ledger = loadLedger(project)
-    const findingId = input && typeof input === 'object' && typeof input.findingId === 'string' ? input.findingId : ''
-    const persistedUsed = ledger.attempts.find((item) => item.findingId === findingId)?.used ?? 0
-    const inputUsed = input && typeof input === 'object' && input.attempts && isFiniteInteger(input.attempts.used) ? input.attempts.used : 0
-    const effectiveUsed = Math.max(persistedUsed, inputUsed)
-    const effectiveInput = input && typeof input === 'object' && input.attempts && typeof input.attempts === 'object' ? { ...input, attempts: { ...input.attempts, used: effectiveUsed } } : input
-    const result = evaluateAutoFix(effectiveInput)
-    persist(project, effectiveInput, result)
-    return { ...result, project }
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const ledger = loadLedger(project)
+      const findingId = input && typeof input === 'object' && typeof input.findingId === 'string' ? input.findingId : ''
+      const persistedUsed = ledger.attempts.find((item) => item.findingId === findingId)?.used ?? 0
+      const inputUsed = input && typeof input === 'object' && input.attempts && isFiniteInteger(input.attempts.used) ? input.attempts.used : 0
+      const effectiveUsed = Math.max(persistedUsed, inputUsed)
+      const effectiveInput = input && typeof input === 'object' && input.attempts && typeof input.attempts === 'object' ? { ...input, attempts: { ...input.attempts, used: effectiveUsed } } : input
+      const result = evaluateAutoFix(effectiveInput)
+      persistRows(project, effectiveInput, result)
+      db.exec('COMMIT')
+      return { ...result, project }
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   function inspect(project: string): AutoFixProposal[] {
@@ -890,19 +931,21 @@ export function createAutoFixPilot(store: AutoFixStore, db: DatabaseSync) {
   function patchPreview(project: string, result: AutoFixResult) {
     gate(project)
     if (!result || result.project !== project) throw Error('Auto-fix result is not bound to project')
+    let persisted: AutoFixProposal | null = null
     if (result.proposal) {
       const ledger = loadLedger(project)
-      const owned = ledger.proposals.some(
-        (record) => record.findingId === result.proposal?.findingId && record.candidateVersion === result.proposal?.candidateVersion && record.patchDigest === result.proposal?.patchDigest,
-      )
-      if (!owned) throw Error('Auto-fix result is not persisted for project')
+      persisted =
+        ledger.proposals.find(
+          (record) => record.findingId === result.proposal?.findingId && record.candidateVersion === result.proposal?.candidateVersion && record.patchDigest === result.proposal?.patchDigest,
+        ) ?? null
+      if (!persisted) throw Error('Auto-fix result is not persisted for project')
     }
     return {
-      findingId: result.proposal?.findingId ?? null,
-      patchDigest: result.proposal?.patchDigest ?? null,
-      patchText: result.proposal?.patchText ?? null,
-      verification: result.proposal ? structuredClone(result.proposal.verification) : null,
-      stopReason: result.stopReason,
+      findingId: persisted?.findingId ?? null,
+      patchDigest: persisted?.patchDigest ?? null,
+      patchText: persisted?.patchText ?? null,
+      verification: persisted ? structuredClone(persisted.verification) : null,
+      stopReason: persisted ? persisted.stopReason : result.stopReason,
       writebackAllowed: false as const,
     }
   }
