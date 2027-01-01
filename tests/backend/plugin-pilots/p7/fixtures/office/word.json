@@ -4,7 +4,20 @@
   "documentId": "synthetic-doc-word-1",
   "sourceDocumentDigest": "1d10ea858a028674871683f2d48bc9e1a9c167b0abe551d1acdeaf83e9731838",
   "styles": ["Heading1", "Body"],
-  "paragraphs": [{ "objectId": "p-1", "style": "Heading1", "text": "Synthetic Office overview" }, { "objectId": "p-2", "style": "Body", "text": "Synthetic controls apply to alpha only." }],
+  "paragraphs": [
+    {
+      "objectId": "p-1",
+      "style": "Heading1",
+      "text": "Synthetic Office overview"
+    },
+    {
+      "objectId": "p-2",
+      "style": "Body",
+      "text": "Synthetic controls apply to alpha only."
+    }
+  ],
   "macroMarkers": [],
-  "externalLinks": []
+  "externalLinks": [],
+  "projectId": "synthetic-office-alpha",
+  "baseDigest": "bf612d3107dd069d2e042627cd1ca5d0fe6f26808bf00c611dd801cd30d411e0"
 }

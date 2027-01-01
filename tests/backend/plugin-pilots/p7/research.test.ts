@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { expect, it } from 'vitest'
 import { parsePackage } from '../../../../research/tauri-spike/contracts/plugins/packages'
 import { openPackages, packageDigest } from '../../../../research/tauri-spike/platform/plugins/packages'
-import { createResearchPilot, evaluateResearch, manifest, type ResearchInput, type ResearchResult, researchDigest } from './research'
+import { createResearchPilot, evaluateResearch, manifest, type ResearchInput, type ResearchResult, researchDigest, resultDigestFor, sourceDigestFor } from './research'
 
 function baseStudy(): ResearchInput {
   return JSON.parse(readFileSync(new URL('./fixtures/research/study.json', import.meta.url), 'utf8')) as ResearchInput
@@ -15,6 +15,20 @@ function baseStudy(): ResearchInput {
 function validStudy(): ResearchInput {
   const study = baseStudy()
   study.citations[1].locator = 'p.24'
+  return study
+}
+
+function projectStudy(projectId: string): ResearchInput {
+  const study = validStudy()
+  study.projectId = projectId
+  study.source.projectId = projectId
+  study.source.sourceDigest = sourceDigestFor(study.source)
+  for (const key of ['baseline', 'rerun'] as const) {
+    const record = study.results[key]
+    if (!record) continue
+    record.projectId = projectId
+    record.digest = resultDigestFor(record)
+  }
   return study
 }
 
@@ -59,7 +73,7 @@ it('blocks the fixture wrong page citation while preserving locators, deviation 
   const result = evaluateResearch(input)
   expect(input).toEqual(before)
   expect(result.hypothesisId).toBe('HYP-SYNTH-001')
-  expect(result.sourceDigest).toBe('74c9f9838e8504e1006b4ed599a1a7e401145386f9ebb9a1439446a84a4829da')
+  expect(result.sourceDigest).toBe('298f4e21e9408f141d6cdfc82be837979f28020e816ef10cca77954f2e99f050')
   expect(result.locator).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
@@ -71,7 +85,7 @@ it('blocks the fixture wrong page citation while preserving locators, deviation 
         citationId: 'CIT-2',
         locator: 'p.42',
         status: 'mismatch',
-        excerptDigest: '51f4c91fb8b61c4ba5a602429a349f5317517678fe30b13647ff6a91a6983e66',
+        excerptDigest: '4dbd4ff1f636cc01f8d61966470768afc4b16c7c1b2448c17cbe2ed94c202774',
       }),
     ]),
   )
@@ -118,6 +132,7 @@ it('uses exact fixed-point tolerance 0.01: deviation 0.010 is reproduced and 0.0
 
   const beyondBoundary = validStudy()
   beyondBoundary.results.rerun!.value = '1.011'
+  beyondBoundary.results.rerun!.digest = resultDigestFor(beyondBoundary.results.rerun!)
   const failed = evaluateResearch(beyondBoundary)
   expect(failed.deviations[0]).toMatchObject({
     baselineValue: '1.000',
@@ -250,7 +265,7 @@ it('keeps evidence and unverified catalog without fabricating explanations when 
   expect(result.resultRefs.rerun).toBe('artifact://synthetic-research/rerun-1')
   expect(result.evidence).toMatchObject({
     hypothesisId: 'HYP-SYNTH-001',
-    sourceDigest: '74c9f9838e8504e1006b4ed599a1a7e401145386f9ebb9a1439446a84a4829da',
+    sourceDigest: '298f4e21e9408f141d6cdfc82be837979f28020e816ef10cca77954f2e99f050',
     baseline: expect.objectContaining({ resultRef: 'artifact://synthetic-research/base-1' }),
     rerun: expect.objectContaining({ resultRef: 'artifact://synthetic-research/rerun-1' }),
     numericDeviation: expect.objectContaining({ absDeviation: '0.010' }),
@@ -302,7 +317,7 @@ it('gates reproduce, inspect, provenance and exportResult through real A/B bindi
         }).toThrow(/not bound/i)
       }
       store.apply(beta, { bind: [manifest] })
-      expect(pilot.reproduce(beta, validStudy()).conclusion).toBe('reproduced')
+      expect(pilot.reproduce(beta, projectStudy(beta)).conclusion).toBe('reproduced')
     } finally {
       first.close()
     }
@@ -315,13 +330,13 @@ it('gates reproduce, inspect, provenance and exportResult through real A/B bindi
       const beta = 'synthetic-research-beta'
       expect(pilot.reproduce(alpha, validStudy()).conclusion).toBe('reproduced')
       expect(pilot.provenance(alpha, sample).conclusion).toBe('reproduced')
-      expect(pilot.reproduce(beta, validStudy()).conclusion).toBe('reproduced')
+      expect(pilot.reproduce(beta, projectStudy(beta)).conclusion).toBe('reproduced')
       store.apply(alpha, { unbind: [researchDigest] })
       expect(() => pilot.reproduce(alpha, validStudy())).toThrow(/not bound/i)
       expect(() => pilot.inspect(alpha, sample)).toThrow(/not bound/i)
       expect(() => pilot.provenance(alpha, sample)).toThrow(/not bound/i)
       expect(() => pilot.exportResult(alpha, sample)).toThrow(/not bound/i)
-      expect(pilot.reproduce(beta, validStudy()).conclusion).toBe('reproduced')
+      expect(pilot.reproduce(beta, projectStudy(beta)).conclusion).toBe('reproduced')
     } finally {
       reopened.close()
     }
@@ -332,12 +347,116 @@ it('gates reproduce, inspect, provenance and exportResult through real A/B bindi
       store.apply('synthetic-research-beta', { unbind: [researchDigest] })
       const pilot = createResearchPilot(store)
       expect(() => pilot.reproduce('synthetic-research-alpha', validStudy())).toThrow(/not bound/i)
-      expect(() => pilot.reproduce('synthetic-research-beta', validStudy())).toThrow(/not bound/i)
+      expect(() => pilot.reproduce('synthetic-research-beta', projectStudy('synthetic-research-beta'))).toThrow(/not bound/i)
     } finally {
       after.close()
     }
   })
   expect(readFileSync(new URL('./fixtures/research/study.json', import.meta.url))).toEqual(fixtureBefore)
+})
+
+it('blocks tampered rerun values, source content or excerpts that keep the original digests', () => {
+  const tamperedRerun = validStudy()
+  const originalRerunDigest = tamperedRerun.results.rerun!.digest
+  tamperedRerun.results.rerun!.value = '1.005'
+  const rerunResult = evaluateResearch(tamperedRerun)
+  expect(rerunResult.warnings).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        code: 'integrity_mismatch',
+        severity: 'blocked',
+        details: expect.objectContaining({
+          scope: 'result',
+          label: 'rerun',
+          declaredDigest: originalRerunDigest,
+          computedDigest: resultDigestFor(tamperedRerun.results.rerun!),
+        }),
+      }),
+    ]),
+  )
+  expect(rerunResult.numericConclusion).toBe('blocked')
+  expect(rerunResult.conclusion).toBe('blocked')
+  expect(rerunResult.provenanceStatus).toBe('blocked')
+
+  const tamperedSource = validStudy()
+  tamperedSource.source.title = 'Synthetic altered source title'
+  const sourceResult = evaluateResearch(tamperedSource)
+  expect(sourceResult.warnings).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        code: 'integrity_mismatch',
+        severity: 'blocked',
+        details: expect.objectContaining({
+          scope: 'source',
+          declaredDigest: tamperedSource.source.sourceDigest,
+          computedDigest: sourceDigestFor(tamperedSource.source),
+        }),
+      }),
+    ]),
+  )
+  expect(sourceResult.conclusion).toBe('blocked')
+
+  const tamperedExcerpt = validStudy()
+  tamperedExcerpt.source.excerpts[0].locator = 'p.99'
+  tamperedExcerpt.citations[0].locator = 'p.99'
+  const excerptResult = evaluateResearch(tamperedExcerpt)
+  expect(excerptResult.warnings).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        code: 'integrity_mismatch',
+        severity: 'blocked',
+        details: expect.objectContaining({ scope: 'excerpt', excerptId: 'EX-1' }),
+      }),
+    ]),
+  )
+  expect(excerptResult.locator[0].status).toBe('mismatch')
+  expect(excerptResult.conclusion).toBe('blocked')
+  expect(evaluateResearch(validStudy()).conclusion).toBe('reproduced')
+})
+
+it('rejects cross-project study, source, baseline, rerun and result artifacts with dual A/B bindings', () => {
+  withTempDatabase((path) => {
+    const alpha = 'synthetic-research-alpha'
+    const beta = 'synthetic-research-beta'
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([researchDigest]))
+      store.apply(alpha, { bind: [manifest] })
+      store.apply(beta, { bind: [manifest] })
+      const pilot = createResearchPilot(store)
+      const alphaStudy = validStudy()
+      const alphaResult = pilot.reproduce(alpha, alphaStudy)
+      expect(alphaResult.projectId).toBe(alpha)
+
+      expect(() => pilot.reproduce(beta, alphaStudy)).toThrow(/another project/i)
+      const foreignSource = projectStudy(beta)
+      foreignSource.source = structuredClone(alphaStudy.source)
+      expect(() => pilot.reproduce(beta, foreignSource)).toThrow(/another project/i)
+      const foreignBaseline = projectStudy(beta)
+      foreignBaseline.results.baseline = structuredClone(alphaStudy.results.baseline)
+      expect(() => pilot.reproduce(beta, foreignBaseline)).toThrow(/another project/i)
+      const foreignRerun = projectStudy(beta)
+      foreignRerun.results.rerun = structuredClone(alphaStudy.results.rerun)
+      expect(() => pilot.reproduce(beta, foreignRerun)).toThrow(/another project/i)
+
+      for (const method of ['inspect', 'provenance', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(beta, alphaResult)
+          else if (method === 'provenance') pilot.provenance(beta, alphaResult)
+          else pilot.exportResult(beta, alphaResult)
+        }).toThrow(/another project/i)
+      }
+
+      const betaResult = pilot.reproduce(beta, projectStudy(beta))
+      expect(betaResult.projectId).toBe(beta)
+      expect(betaResult.conclusion).toBe('reproduced')
+      expect(pilot.inspect(beta, betaResult).projectId).toBe(beta)
+      expect(pilot.provenance(beta, betaResult).projectId).toBe(beta)
+      expect(JSON.parse(pilot.exportResult(beta, betaResult).content)).toEqual(betaResult)
+    } finally {
+      db.close()
+    }
+  })
 })
 
 it('rejects untrusted digests and same-version different-digest manifests', () => {

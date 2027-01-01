@@ -5,10 +5,24 @@
   "sourceDocumentDigest": "1d10ea858a028674871683f2d48bc9e1a9c167b0abe551d1acdeaf83e9731838",
   "styles": ["Heading1", "Body"],
   "paragraphs": [
-    { "objectId": "p-1", "style": "Heading1", "text": "Synthetic Office overview" },
-    { "objectId": "p-2", "style": "Body", "text": "Synthetic controls apply to concurrent copy." },
-    { "objectId": "p-3", "style": "Body", "text": "Synthetic added paragraph." }
+    {
+      "objectId": "p-1",
+      "style": "Heading1",
+      "text": "Synthetic Office overview"
+    },
+    {
+      "objectId": "p-2",
+      "style": "Body",
+      "text": "Synthetic controls apply to concurrent copy."
+    },
+    {
+      "objectId": "p-3",
+      "style": "Body",
+      "text": "Synthetic added paragraph."
+    }
   ],
   "macroMarkers": [],
-  "externalLinks": []
+  "externalLinks": [],
+  "projectId": "synthetic-office-alpha",
+  "baseDigest": "7ff5eba263e4239763f398354a8631aaaee438ce386c3a04c4467e628bbf3020"
 }

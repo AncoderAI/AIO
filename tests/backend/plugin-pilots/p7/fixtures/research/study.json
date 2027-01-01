@@ -4,19 +4,20 @@
   "source": {
     "sourceId": "SRC-SYNTH-001",
     "title": "Synthetic anonymous reproducibility note",
-    "sourceDigest": "74c9f9838e8504e1006b4ed599a1a7e401145386f9ebb9a1439446a84a4829da",
+    "sourceDigest": "298f4e21e9408f141d6cdfc82be837979f28020e816ef10cca77954f2e99f050",
     "excerpts": [
       {
         "excerptId": "EX-1",
         "locator": "p.12",
-        "digest": "5cebe158e6a7ccd3db31f99a65f84d72e24a98c7de628c605a18f50b4bd600cc"
+        "digest": "4df4c696f6820c5f57738d09c8b1b5953920c138e2246fb69ef6c5fd1dfeefff"
       },
       {
         "excerptId": "EX-2",
         "locator": "p.24",
-        "digest": "51f4c91fb8b61c4ba5a602429a349f5317517678fe30b13647ff6a91a6983e66"
+        "digest": "4dbd4ff1f636cc01f8d61966470768afc4b16c7c1b2448c17cbe2ed94c202774"
       }
-    ]
+    ],
+    "projectId": "synthetic-research-alpha"
   },
   "citations": [
     {
@@ -57,16 +58,19 @@
       "resultRef": "artifact://synthetic-research/base-1",
       "artifactId": "research-result-base-1",
       "revision": "1",
-      "digest": "7b8ac02bf9f5523646e3f57096d7a3af5bc0b8502d0b893b7ce644d3adcb8627",
-      "value": "1.000"
+      "digest": "9794ece2958415f3bf5602158d4d55afa11a21e85c90b81ed221a6c76d01ac18",
+      "value": "1.000",
+      "projectId": "synthetic-research-alpha"
     },
     "rerun": {
       "resultRef": "artifact://synthetic-research/rerun-1",
       "artifactId": "research-result-rerun-1",
       "revision": "1",
-      "digest": "c72e36d8430f55c4e2e9e295ce44953ac42bfcec45fd0bfef87e9f3161b72470",
-      "value": "1.010"
+      "digest": "4c9ed0800cdc6998f62f679c87395b3c49bdb21b5165298e5ed854ae889e8bab",
+      "value": "1.010",
+      "projectId": "synthetic-research-alpha"
     }
   },
-  "requests": []
+  "requests": [],
+  "projectId": "synthetic-research-alpha"
 }

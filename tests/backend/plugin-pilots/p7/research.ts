@@ -35,6 +35,7 @@ export interface ResearchExcerpt {
 }
 
 export interface ResearchSource {
+  projectId: string
   sourceId: string
   title: string
   sourceDigest: string
@@ -48,6 +49,7 @@ export interface ResearchCitation {
 }
 
 export interface ResearchResultRecord {
+  projectId?: string
   resultRef?: string
   artifactId?: string
   revision?: string
@@ -63,6 +65,7 @@ export interface ResearchRequest {
 
 export interface ResearchInput {
   schema: 'aio.p7.research.study.v1'
+  projectId: string
   hypothesisId: string
   source: ResearchSource
   citations: ResearchCitation[]
@@ -106,6 +109,7 @@ export interface ResearchDeviation {
 export interface ResearchResult {
   schema: 'aio.p7.research.result.v1'
   package: 'aio/research'
+  projectId: string
   hypothesisId: string
   sourceDigest: string
   locator: ResearchLocator[]
@@ -155,6 +159,20 @@ function canonicalContent(value: unknown): string {
     .sort()
     .map((key) => `${JSON.stringify(key)}:${canonicalContent(record[key])}`)
     .join(',')}}`
+}
+
+export function excerptDigestFor(excerpt: Pick<ResearchExcerpt, 'excerptId' | 'locator'>): string {
+  return sha256(canonicalContent({ excerptId: excerpt.excerptId, locator: excerpt.locator }))
+}
+
+export function sourceDigestFor(source: ResearchSource): string {
+  const content = Object.fromEntries(Object.entries(source).filter(([key]) => key !== 'sourceDigest'))
+  return sha256(canonicalContent(content))
+}
+
+export function resultDigestFor(record: ResearchResultRecord): string {
+  const content = Object.fromEntries(Object.entries(record).filter(([key]) => key !== 'digest'))
+  return sha256(canonicalContent(content))
 }
 
 interface FixedDecimal {
@@ -244,6 +262,23 @@ function checkResultRecord(label: 'baseline' | 'rerun', record: ResearchResultRe
       },
     })
   }
+  if (typeof record.digest === 'string' && HEX64.test(record.digest)) {
+    const computedDigest = resultDigestFor(record)
+    if (computedDigest !== record.digest) {
+      findings.push({
+        code: 'integrity_mismatch',
+        severity: 'blocked',
+        message: `${label} 结果摘要 digest 与规范化结果记录重算不一致，拒绝参与复现判定。`,
+        details: {
+          scope: 'result',
+          label,
+          resultRef: record.resultRef ?? null,
+          declaredDigest: record.digest,
+          computedDigest,
+        },
+      })
+    }
+  }
   if (parseFixedDecimal(record.value) === null) {
     findings.push({
       code: 'invalid_numeric_result',
@@ -262,6 +297,25 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
   const unverifiedCatalog: Array<{ item: string; reason: string }> = [{ item: 'online_source_verification', reason: 'offline_reference_only_no_network' }]
   const modelAvailable = input.options?.modelAvailable !== false
 
+  if (typeof input.projectId !== 'string' || input.projectId.trim().length === 0) {
+    findings.push({
+      code: 'missing_project_id',
+      severity: 'blocked',
+      message: '研究输入缺少项目归属 projectId。',
+    })
+  }
+  if (source) {
+    const actualProjectId = source.projectId ?? null
+    if (actualProjectId !== input.projectId) {
+      findings.push({
+        code: 'project_mismatch',
+        severity: 'blocked',
+        message: '来源记录 projectId 与当前研究输入不一致。',
+        details: { scope: 'source', expectedProjectId: input.projectId, actualProjectId },
+      })
+    }
+  }
+
   if (!source || typeof source.sourceDigest !== 'string' || !HEX64.test(source.sourceDigest)) {
     findings.push({
       code: 'missing_source_digest',
@@ -269,11 +323,44 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
       message: '来源摘要缺失或不是有效 SHA-256。',
       details: { sourceId: source?.sourceId ?? null },
     })
+  } else {
+    const computedSourceDigest = sourceDigestFor(source)
+    if (computedSourceDigest !== source.sourceDigest) {
+      findings.push({
+        code: 'integrity_mismatch',
+        severity: 'blocked',
+        message: '来源摘要 sourceDigest 与规范化来源内容重算不一致，拒绝使用。',
+        details: {
+          scope: 'source',
+          sourceId: source.sourceId ?? null,
+          declaredDigest: source.sourceDigest,
+          computedDigest: computedSourceDigest,
+        },
+      })
+    }
   }
 
   const excerptMap = new Map<string, ResearchExcerpt>()
+  const excerptIntegrityFailures = new Set<string>()
   for (const excerpt of source?.excerpts ?? []) {
     excerptMap.set(excerpt.excerptId, excerpt)
+    const computedDigest = excerptDigestFor(excerpt)
+    const declaredDigest = typeof excerpt.digest === 'string' ? excerpt.digest : null
+    if (!declaredDigest || !HEX64.test(declaredDigest) || declaredDigest !== computedDigest) {
+      excerptIntegrityFailures.add(excerpt.excerptId)
+      findings.push({
+        code: 'integrity_mismatch',
+        severity: 'blocked',
+        message: `来源摘录 ${excerpt.excerptId} 摘要与规范化摘录内容重算不一致或缺失，拒绝使用。`,
+        details: {
+          scope: 'excerpt',
+          excerptId: excerpt.excerptId,
+          locator: excerpt.locator,
+          declaredDigest,
+          computedDigest,
+        },
+      })
+    }
   }
   const locators: ResearchLocator[] = []
   const seenCitations = new Set<string>()
@@ -310,15 +397,17 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
       })
       continue
     }
-    const matches = citation.locator === excerpt.locator
+    const locatorMatches = citation.locator === excerpt.locator
+    const excerptIntact = !excerptIntegrityFailures.has(excerpt.excerptId)
     locators.push({
       citationId: citation.citationId,
       sourceId: source.sourceId,
       excerptId: excerpt.excerptId,
       locator: citation.locator,
       excerptDigest: excerpt.digest ?? null,
-      status: matches ? 'verified' : 'mismatch',
+      status: locatorMatches && excerptIntact ? 'verified' : 'mismatch',
     })
+    const matches = locatorMatches
     if (!matches) {
       findings.push({
         code: 'citation_locator_mismatch',
@@ -443,6 +532,21 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
 
   const baseline = input.results?.baseline ?? null
   const rerun = input.results?.rerun ?? null
+  for (const [label, record] of [
+    ['baseline', baseline],
+    ['rerun', rerun],
+  ] as const) {
+    if (!record) continue
+    const actualProjectId = record.projectId ?? null
+    if (actualProjectId !== input.projectId) {
+      findings.push({
+        code: 'project_mismatch',
+        severity: 'blocked',
+        message: `${label} 结果记录的 projectId 与当前研究输入不一致。`,
+        details: { scope: label, expectedProjectId: input.projectId, actualProjectId },
+      })
+    }
+  }
   checkResultRecord('baseline', baseline, findings)
   checkResultRecord('rerun', rerun, findings)
 
@@ -506,6 +610,7 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
     rerun: rerun?.resultRef ?? null,
   }
   const evidence = {
+    projectId: input.projectId,
     hypothesisId: input.hypothesisId,
     sourceId: source?.sourceId ?? '',
     sourceDigest: source?.sourceDigest ?? '',
@@ -521,6 +626,7 @@ export function evaluateResearch(input: ResearchInput): ResearchResult {
   return {
     schema: 'aio.p7.research.result.v1',
     package: 'aio/research',
+    projectId: input.projectId,
     hypothesisId: input.hypothesisId,
     sourceDigest: source?.sourceDigest ?? '',
     locator: locators,
@@ -562,20 +668,51 @@ export function createResearchPilot(store: ResearchStore) {
     if (!binding) throw Error('Research package is not bound to project')
   }
 
+  function assertStudyOwner(project: string, input: ResearchInput) {
+    if (input.projectId !== project) throw Error('Research study belongs to another project')
+    if (input.source) {
+      if (input.source.projectId !== project) throw Error('Research source record belongs to another project')
+    }
+    const baseline = input.results?.baseline
+    if (baseline) {
+      if (baseline.projectId !== project) throw Error('Research baseline result belongs to another project')
+    }
+    const rerun = input.results?.rerun
+    if (rerun) {
+      if (rerun.projectId !== project) throw Error('Research rerun result belongs to another project')
+    }
+  }
+
+  function assertResultOwner(project: string, result: ResearchResult) {
+    if (result.projectId !== project) throw Error('Research result belongs to another project')
+    const baseline = result.evidence?.baseline
+    if (baseline) {
+      if (baseline.projectId !== project) throw Error('Research baseline result belongs to another project')
+    }
+    const rerun = result.evidence?.rerun
+    if (rerun) {
+      if (rerun.projectId !== project) throw Error('Research rerun result belongs to another project')
+    }
+  }
+
   function reproduce(project: string, input: ResearchInput): ResearchResult {
     gate(project)
+    assertStudyOwner(project, input)
     return evaluateResearch(input)
   }
 
   function inspect(project: string, result: ResearchResult): ResearchResult {
     gate(project)
+    assertResultOwner(project, result)
     return structuredClone(result)
   }
 
   function provenance(project: string, result: ResearchResult) {
     gate(project)
+    assertResultOwner(project, result)
     return {
       schema: 'aio.p7.research.provenance.v1' as const,
+      projectId: result.projectId,
       hypothesisId: result.hypothesisId,
       sourceDigest: result.sourceDigest,
       locator: structuredClone(result.locator),
@@ -598,6 +735,7 @@ export function createResearchPilot(store: ResearchStore) {
 
   function exportResult(project: string, result: ResearchResult) {
     gate(project)
+    assertResultOwner(project, result)
     const content = JSON.stringify(result)
     return {
       format: 'json' as const,

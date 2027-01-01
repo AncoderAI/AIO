@@ -31,6 +31,21 @@ function fixtureBytes(name: string) {
   return readFileSync(new URL(`./fixtures/office/${name}`, import.meta.url))
 }
 
+function reseal(snapshot: OfficeSnapshot): OfficeSnapshot {
+  snapshot.baseDigest = snapshotDigest(snapshot)
+  return snapshot
+}
+
+function tagged(snapshot: OfficeSnapshot, projectId: string): OfficeSnapshot {
+  const copy = clone(snapshot)
+  copy.projectId = projectId
+  return reseal(copy)
+}
+
+function taggedInput(projectId: string, base: OfficeSnapshot, copy?: OfficeSnapshot, options?: OfficeInput['options']): OfficeInput {
+  return input(tagged(base, projectId), copy ? tagged(copy, projectId) : undefined, options)
+}
+
 function withTempDatabase(run: (path: string) => void) {
   const directory = mkdtempSync(join(tmpdir(), 'aio-office-p7-'))
   try {
@@ -148,6 +163,7 @@ it('checks PowerPoint objects and blocks missing masters', () => {
 
   const copy = clone(concurrentPowerpoint)
   copy.masters = []
+  reseal(copy)
   const missing = evaluateOffice(input(powerpoint, copy))
   expect(missing.masterChecks.status).toBe('blocked')
   expect(missing.masterChecks.findings).toEqual(
@@ -166,18 +182,21 @@ it('checks PowerPoint objects and blocks missing masters', () => {
 it('blocks macro markers and external links and warns on missing styles', () => {
   const macro = clone(concurrentWord)
   macro.macroMarkers = ['AUTOOPEN_SYNTHETIC_MACRO']
+  reseal(macro)
   const macroResult = evaluateOffice(input(word, macro))
   expect(macroResult.warnings).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'macro_marker', severity: 'blocked' })]))
   expect(macroResult.fidelityStatus).toBe('blocked')
 
   const linked = clone(concurrentWord)
   linked.externalLinks = ['https://synthetic.invalid/reference']
+  reseal(linked)
   const linkedResult = evaluateOffice(input(word, linked))
   expect(linkedResult.warnings).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'external_link', severity: 'blocked' })]))
   expect(linkedResult.fidelityStatus).toBe('blocked')
 
   const styleBase = clone(word)
   styleBase.paragraphs![1].style = 'UnknownSyntheticStyle'
+  reseal(styleBase)
   const styleResult = evaluateOffice(input(styleBase))
   expect(styleResult.styleChecks.status).toBe('warning')
   expect(styleResult.styleChecks.findings).toEqual(
@@ -236,7 +255,11 @@ it('keeps all snapshot baselines, original document digests and fixture bytes un
       const store = openPackages(db, new Set([officeDigest]))
       store.apply(project, { bind: [manifest] })
       const pilot = createOfficePilot(store)
-      const results = [pilot.draft(project, input(word, concurrentWord)), pilot.draft(project, input(excel, concurrentExcel)), pilot.draft(project, input(powerpoint, concurrentPowerpoint))]
+      const results = [
+        pilot.draft(project, taggedInput(project, word, concurrentWord)),
+        pilot.draft(project, taggedInput(project, excel, concurrentExcel)),
+        pilot.draft(project, taggedInput(project, powerpoint, concurrentPowerpoint)),
+      ]
       for (const result of results) {
         expect(result.writeBack).toBe('not_performed')
         const exported = pilot.exportResult(project, result)
@@ -250,7 +273,7 @@ it('keeps all snapshot baselines, original document digests and fixture bytes un
       }
 
       store.apply(project, { unbind: [officeDigest] })
-      expect(() => pilot.draft(project, input(word, concurrentWord))).toThrow(/not bound/i)
+      expect(() => pilot.draft(project, taggedInput(project, word, concurrentWord))).toThrow(/not bound/i)
       expect(() => pilot.inspect(project, results[0])).toThrow(/not bound/i)
       expect(() => pilot.exportResult(project, results[0])).toThrow(/not bound/i)
     } finally {
@@ -273,15 +296,15 @@ it('keeps all snapshot baselines, original document digests and fixture bytes un
 it('reopen only re-reads existing snapshots/records and never rewrites original documents', () => {
   const before = fixtureBytes('word.json')
   const baseline = snapshotDigest(word)
+  const project = 'synthetic-office-reopen-alpha'
   withTempDatabase((path) => {
-    const project = 'synthetic-office-reopen-alpha'
-    const result = evaluateOffice(input(word, concurrentWord))
+    const result = evaluateOffice(taggedInput(project, word, concurrentWord))
     const initial = new DatabaseSync(path)
     try {
       const store = openPackages(initial, new Set([officeDigest]))
       store.apply(project, { bind: [manifest] })
       const pilot = createOfficePilot(store)
-      pilot.draft(project, input(word, concurrentWord))
+      pilot.draft(project, taggedInput(project, word, concurrentWord))
       pilot.exportResult(project, result)
     } finally {
       initial.close()
@@ -296,7 +319,7 @@ it('reopen only re-reads existing snapshots/records and never rewrites original 
       expect(JSON.parse(pilot.exportResult(project, result).content)).toEqual(result)
       expect(snapshotDigest(word)).toBe(baseline)
       expect(word.sourceDocumentDigest).toBe(result.originalDocumentDigest)
-      expect(() => pilot.draft('synthetic-office-other', input(word))).toThrow(/not bound/i)
+      expect(() => pilot.draft('synthetic-office-other', taggedInput('synthetic-office-other', word))).toThrow(/not bound/i)
     } finally {
       reopened.close()
     }
@@ -340,17 +363,74 @@ it('gates draft, inspect, fidelity and exportResult through real A/B bindings an
       }
 
       store.apply(beta, { bind: [manifest] })
-      expect(pilot.draft(beta, input(excel, concurrentExcel)).fidelityStatus).toBe('blocked')
+      expect(pilot.draft(beta, taggedInput(beta, excel, concurrentExcel)).fidelityStatus).toBe('blocked')
       store.apply(alpha, { unbind: [officeDigest] })
       expect(() => pilot.draft(alpha, input(word))).toThrow(/not bound/i)
       expect(() => pilot.inspect(alpha, sample)).toThrow(/not bound/i)
       expect(() => pilot.fidelity(alpha, sample)).toThrow(/not bound/i)
       expect(() => pilot.exportResult(alpha, sample)).toThrow(/not bound/i)
-      expect(pilot.draft(beta, input(word)).fidelityStatus).toBe('unknown')
+      expect(pilot.draft(beta, taggedInput(beta, word)).fidelityStatus).toBe('unknown')
     } finally {
       db.close()
     }
   })
+})
+
+it('rejects cross-project snapshots and results with dual A/B bindings and blocks tampered baseDigest content', () => {
+  const beforeWord = fixtureBytes('word.json')
+  withTempDatabase((path) => {
+    const alpha = 'synthetic-office-alpha'
+    const beta = 'synthetic-office-beta'
+    const db = new DatabaseSync(path)
+    try {
+      const store = openPackages(db, new Set([officeDigest]))
+      store.apply(alpha, { bind: [manifest] })
+      store.apply(beta, { bind: [manifest] })
+      const pilot = createOfficePilot(store)
+      const alphaResult = pilot.draft(alpha, input(word, concurrentWord))
+      expect(alphaResult.projectId).toBe(alpha)
+
+      expect(() => pilot.draft(beta, input(word))).toThrow(/another project/i)
+      expect(() => pilot.draft(beta, input(tagged(word, beta), concurrentWord))).toThrow(/another project/i)
+      for (const method of ['inspect', 'fidelity', 'exportResult'] as const) {
+        expect(() => {
+          if (method === 'inspect') pilot.inspect(beta, alphaResult)
+          else if (method === 'fidelity') pilot.fidelity(beta, alphaResult)
+          else pilot.exportResult(beta, alphaResult)
+        }).toThrow(/another project/i)
+      }
+
+      const betaResult = pilot.draft(beta, taggedInput(beta, word, concurrentWord))
+      expect(betaResult.projectId).toBe(beta)
+      expect(pilot.inspect(beta, betaResult).projectId).toBe(beta)
+      expect(pilot.fidelity(beta, betaResult).writeBack).toBe('not_performed')
+      expect(JSON.parse(pilot.exportResult(beta, betaResult).content)).toEqual(betaResult)
+
+      const tampered = clone(word)
+      tampered.paragraphs![0].text = 'Synthetic tampered paragraph text'
+      expect(snapshotDigest(tampered)).not.toBe(word.baseDigest)
+      const tamperedResult = evaluateOffice(input(tampered))
+      expect(tamperedResult.baseDigest).toBe(snapshotDigest(tampered))
+      expect(tamperedResult.warnings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'snapshot_integrity_mismatch',
+            severity: 'blocked',
+            details: expect.objectContaining({
+              declaredBaseDigest: word.baseDigest,
+              computedDigest: snapshotDigest(tampered),
+            }),
+          }),
+        ]),
+      )
+      expect(tamperedResult.fidelityStatus).toBe('blocked')
+      expect(tamperedResult.writeBack).toBe('not_performed')
+    } finally {
+      db.close()
+    }
+  })
+  expect(fixtureBytes('word.json')).toEqual(beforeWord)
+  expect(snapshotDigest(word)).toBe(word.baseDigest)
 })
 
 it('rejects untrusted digests and same-version different-digest manifests', () => {

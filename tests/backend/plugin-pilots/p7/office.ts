@@ -45,9 +45,11 @@ export interface PowerpointSlide {
 
 export interface OfficeSnapshot {
   schema: 'aio.p7.office.snapshot.v1'
+  projectId: string
   documentKind: 'word' | 'excel' | 'powerpoint'
   documentId: string
   sourceDocumentDigest: string
+  baseDigest: string
   styles?: string[]
   paragraphs?: WordParagraph[]
   sheets?: ExcelSheet[]
@@ -102,6 +104,7 @@ export interface OfficeCheck {
 export interface OfficeResult {
   schema: 'aio.p7.office.result.v1'
   package: 'aio/office'
+  projectId: string
   documentKind: 'word' | 'excel' | 'powerpoint'
   documentId: string
   baseDigest: string
@@ -136,8 +139,28 @@ function canonicalContent(value: unknown): string {
     .join(',')}}`
 }
 
+const HEX64 = /^[0-9a-f]{64}$/i
+
+function snapshotContent(snapshot: OfficeSnapshot): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(snapshot).filter(([key]) => key !== 'baseDigest'))
+}
+
 export function snapshotDigest(snapshot: OfficeSnapshot): string {
-  return sha256(canonicalContent(snapshot))
+  return sha256(canonicalContent(snapshotContent(snapshot)))
+}
+
+function checkSnapshotIntegrity(label: 'base' | 'copy', snapshot: OfficeSnapshot, findings: OfficeFinding[]) {
+  const computedDigest = snapshotDigest(snapshot)
+  const declaredDigest = typeof snapshot.baseDigest === 'string' ? snapshot.baseDigest : null
+  if (!declaredDigest || !HEX64.test(declaredDigest) || declaredDigest !== computedDigest) {
+    findings.push({
+      code: 'snapshot_integrity_mismatch',
+      severity: 'blocked',
+      locator: `${snapshot.documentKind}/${snapshot.documentId}/snapshot`,
+      message: `${label} 快照声明的 baseDigest 与规范化 JSON 重算不一致或缺失，拒绝使用。`,
+      details: { label, declaredBaseDigest: declaredDigest, computedDigest },
+    })
+  }
 }
 
 interface LocatedObject {
@@ -207,7 +230,7 @@ function valueText(value: unknown): string {
 }
 
 function checkStyles(snapshot: OfficeSnapshot | undefined, findings: OfficeFinding[]) {
-  if (!snapshot || snapshot.documentKind !== 'word') return
+  if (snapshot?.documentKind !== 'word') return
   const defined = new Set(snapshot.styles ?? [])
   for (const paragraph of snapshot.paragraphs ?? []) {
     if (!defined.has(paragraph.style)) {
@@ -256,7 +279,7 @@ function checkFormulas(base: OfficeSnapshot | undefined, copy: OfficeSnapshot | 
 }
 
 function checkMasters(snapshot: OfficeSnapshot | undefined, findings: OfficeFinding[]) {
-  if (!snapshot || snapshot.documentKind !== 'powerpoint') return
+  if (snapshot?.documentKind !== 'powerpoint') return
   const masterIds = new Set((snapshot.masters ?? []).map((master) => master.id))
   for (const slide of snapshot.slides ?? []) {
     if (!masterIds.has(slide.masterId)) {
@@ -281,6 +304,20 @@ export function evaluateOffice(input: OfficeInput): OfficeResult {
   const differences: OfficeDifference[] = []
   const conflicts: OfficeConflict[] = []
   const warnings: OfficeFinding[] = []
+  const integrityFindings: OfficeFinding[] = []
+
+  checkSnapshotIntegrity('base', base, integrityFindings)
+  if (copy) checkSnapshotIntegrity('copy', copy, integrityFindings)
+  if (copy) {
+    if (copy.projectId !== base.projectId) {
+      warnings.push({
+        code: 'project_mismatch',
+        severity: 'blocked',
+        message: '基线与副本文档的 projectId 归属不一致，保持阻断。',
+        details: { baseProjectId: base.projectId ?? null, copyProjectId: copy.projectId ?? null },
+      })
+    }
+  }
 
   if (copy && copy.documentKind !== base.documentKind) {
     warnings.push({
@@ -409,7 +446,7 @@ export function evaluateOffice(input: OfficeInput): OfficeResult {
     })
   }
 
-  warnings.push(...styleFindings, ...formulaFindings, ...masterFindings, ...macroFindings, ...optionsFindings)
+  warnings.push(...integrityFindings, ...styleFindings, ...formulaFindings, ...masterFindings, ...macroFindings, ...optionsFindings)
 
   const styleChecks: OfficeCheck =
     base.documentKind === 'word' || copy?.documentKind === 'word' ? { status: styleFindings.length ? 'warning' : 'ok', findings: styleFindings } : { status: 'not_applicable', findings: [] }
@@ -426,6 +463,7 @@ export function evaluateOffice(input: OfficeInput): OfficeResult {
   return {
     schema: 'aio.p7.office.result.v1',
     package: 'aio/office',
+    projectId: base.projectId,
     documentKind: base.documentKind,
     documentId: base.documentId,
     baseDigest,
@@ -469,18 +507,31 @@ export function createOfficePilot(store: OfficeStore) {
     if (!binding) throw Error('Office package is not bound to project')
   }
 
+  function assertSnapshotOwner(project: string, label: 'base' | 'copy', snapshot: OfficeSnapshot | undefined) {
+    if (!snapshot) return
+    if (snapshot.projectId !== project) throw Error(`Office ${label} snapshot belongs to another project`)
+  }
+
+  function assertResultOwner(project: string, result: OfficeResult) {
+    if (result.projectId !== project) throw Error('Office result belongs to another project')
+  }
+
   function draft(project: string, input: OfficeInput): OfficeResult {
     gate(project)
+    assertSnapshotOwner(project, 'base', input.base)
+    assertSnapshotOwner(project, 'copy', input.copy)
     return evaluateOffice(input)
   }
 
   function inspect(project: string, result: OfficeResult): OfficeResult {
     gate(project)
+    assertResultOwner(project, result)
     return structuredClone(result)
   }
 
   function fidelity(project: string, result: OfficeResult) {
     gate(project)
+    assertResultOwner(project, result)
     return {
       schema: 'aio.p7.office.fidelity.v1' as const,
       documentKind: result.documentKind,
@@ -503,6 +554,7 @@ export function createOfficePilot(store: OfficeStore) {
 
   function exportResult(project: string, result: OfficeResult) {
     gate(project)
+    assertResultOwner(project, result)
     const content = JSON.stringify(result)
     return {
       format: 'json' as const,

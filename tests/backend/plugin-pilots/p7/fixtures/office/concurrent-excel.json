@@ -7,9 +7,27 @@
     {
       "sheetId": "sheet-1",
       "name": "Synthetic Metrics",
-      "cells": [{ "objectId": "A1", "value": "Budget", "formula": null }, { "objectId": "B1", "value": "10", "formula": null }, { "objectId": "B2", "value": "10", "formula": "=SUM(B1:B2)" }]
+      "cells": [
+        {
+          "objectId": "A1",
+          "value": "Budget",
+          "formula": null
+        },
+        {
+          "objectId": "B1",
+          "value": "10",
+          "formula": null
+        },
+        {
+          "objectId": "B2",
+          "value": "10",
+          "formula": "=SUM(B1:B2)"
+        }
+      ]
     }
   ],
   "macroMarkers": [],
-  "externalLinks": []
+  "externalLinks": [],
+  "projectId": "synthetic-office-alpha",
+  "baseDigest": "d3462a1ce57fc0927165b27c9e0d654139ccb6a656517a6a72fd0722e51f3fee"
 }
