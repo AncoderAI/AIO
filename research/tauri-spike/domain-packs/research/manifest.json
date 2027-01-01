@@ -1,0 +1,38 @@
+{
+  "publisher": "aio",
+  "id": "research",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "reproduce",
+      "kind": "skill",
+      "entry": "科研复现操作手册：冻结匿名来源摘要、引文页码定位、预登记方法、环境、固定种子与绝对容差 0.01，对照已有基准与重跑数值结果，只读记录偏差与人工复核结论。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "inspect",
+      "kind": "command",
+      "entry": "查看科研复现说明：只比较预提供的合成快照和结果引用，不自动检索、下载、投稿、执行实验、调用模型或控制仪器设备。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "provenance",
+      "kind": "panel",
+      "entry": "只读核对表：假设 ID、来源摘要、引文来源/页码定位、预登记环境与种子、容差、结果引用、偏差、冲突与未验证目录。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}

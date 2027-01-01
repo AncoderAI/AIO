@@ -1,0 +1,72 @@
+{
+  "schema": "aio.p7.research.study.v1",
+  "hypothesisId": "HYP-SYNTH-001",
+  "source": {
+    "sourceId": "SRC-SYNTH-001",
+    "title": "Synthetic anonymous reproducibility note",
+    "sourceDigest": "74c9f9838e8504e1006b4ed599a1a7e401145386f9ebb9a1439446a84a4829da",
+    "excerpts": [
+      {
+        "excerptId": "EX-1",
+        "locator": "p.12",
+        "digest": "5cebe158e6a7ccd3db31f99a65f84d72e24a98c7de628c605a18f50b4bd600cc"
+      },
+      {
+        "excerptId": "EX-2",
+        "locator": "p.24",
+        "digest": "51f4c91fb8b61c4ba5a602429a349f5317517678fe30b13647ff6a91a6983e66"
+      }
+    ]
+  },
+  "citations": [
+    {
+      "citationId": "CIT-1",
+      "excerptId": "EX-1",
+      "locator": "p.12"
+    },
+    {
+      "citationId": "CIT-2",
+      "excerptId": "EX-2",
+      "locator": "p.42"
+    }
+  ],
+  "preregistration": {
+    "method": "synthetic deterministic comparison protocol v1",
+    "seed": "20270101",
+    "tolerance": "0.01",
+    "environment": {
+      "os": "windows-x64-synthetic",
+      "runtime": "node-24.15.0-synthetic",
+      "runtimeVersion": "24.15.0",
+      "tools": ["synthetic-tool-a@1.0.0", "synthetic-tool-b@2.0.0"]
+    }
+  },
+  "observed": {
+    "method": "synthetic deterministic comparison protocol v1",
+    "seed": "20270101",
+    "tolerance": "0.01",
+    "environment": {
+      "os": "windows-x64-synthetic",
+      "runtime": "node-24.15.0-synthetic",
+      "runtimeVersion": "24.15.0",
+      "tools": ["synthetic-tool-a@1.0.0", "synthetic-tool-b@2.0.0"]
+    }
+  },
+  "results": {
+    "baseline": {
+      "resultRef": "artifact://synthetic-research/base-1",
+      "artifactId": "research-result-base-1",
+      "revision": "1",
+      "digest": "7b8ac02bf9f5523646e3f57096d7a3af5bc0b8502d0b893b7ce644d3adcb8627",
+      "value": "1.000"
+    },
+    "rerun": {
+      "resultRef": "artifact://synthetic-research/rerun-1",
+      "artifactId": "research-result-rerun-1",
+      "revision": "1",
+      "digest": "c72e36d8430f55c4e2e9e295ce44953ac42bfcec45fd0bfef87e9f3161b72470",
+      "value": "1.010"
+    }
+  },
+  "requests": []
+}
