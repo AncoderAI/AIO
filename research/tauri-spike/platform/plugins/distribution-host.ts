@@ -191,6 +191,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
       policy.assertCurrent(ctx, stamp)
       let value: unknown
       let receipt: Receipt | undefined
+      let repairRemoved: string[] | undefined
       let publish = () => {}
       if (prepare) {
         const challenge = randomUUID()
@@ -321,7 +322,11 @@ export function createDistributionHost(s: DistributionServices, env: Environment
               check(op.receipt.opId === r.opId && op.receipt.epoch === i.expectedEpoch + 1 &&
                 op.receipt.epoch <= stamp.epoch && op.receipt.auditId)
               const { bound, removed, retained } = op.receipt
-              if (i.action === 'repair') check(grant.mode === 'repair' && !bound.length)
+              if (i.action === 'repair') {
+                check(grant.mode === 'repair' && !bound.length && removed.length)
+                repairRemoved = [...removed]
+                repairAllowed(repairRemoved)
+              }
               for (const key of new Set([...bound, ...removed, ...retained])) {
                 live()
                 if (op.receipt.epoch === stamp.epoch && !removed.includes(key)) {
@@ -335,8 +340,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
                 check(Date.now() < decision.nextBoundary)
                 if (decision.state !== 'allow') {
                   check(decision.state === 'deny' && decision.rules.length && !visible.some(p => p.sha256 === key))
-                  if (i.action === 'repair' && removed.includes(key)) repairAllowed([key])
-                  else check(isolatedAtRead(op.receipt, proof))
+                  if (i.action !== 'repair' || !removed.includes(key)) check(isolatedAtRead(op.receipt, proof))
                 }
                 live()
               }
@@ -406,6 +410,7 @@ export function createDistributionHost(s: DistributionServices, env: Environment
       s.audit(requestId, action, 'allow')
       live()
       policy.assertCurrent(ctx, after.stamp)
+      if (repairRemoved) repairAllowed(repairRemoved)
       publish()
       if (receipt) {
         reset()

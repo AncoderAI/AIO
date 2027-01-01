@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  type AuthProof, type Confirmation, negotiate, parseRelease,
+  type AuthProof, type Change, type Ctx, type Plan, type Receipt, type Rollout, type Confirmation, negotiate, parseRelease,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import { parsePackage } from '../../../research/tauri-spike/contracts/plugins/packages'
 import { SDK_VERSION } from '../../../research/tauri-spike/plugin-sdk/index'
@@ -11,12 +11,13 @@ import { openPackages, openStaticPackages, packageDigest } from '../../../resear
 import { resolvePackages } from '../../../research/tauri-spike/platform/plugins/resolve'
 import {
   ANY_TARGET, HOST, INSTALL_UNINSTALL_ORDERS, MIN_HOST, NOW, P7_PACKAGES, UNINSTALL_ORDERS,
-  cleanupTemps, commitProofs, ctxFor, databases, digestOf, g1SharedPackages, g1Validate,
+  cleanupTemps, compatibilityHost, rolloutEvidence, commitProofs, ctxFor, databases, digestOf, g1SharedPackages, g1Validate,
   isolatedReceiptHost, ok, openLabStore, packManifest, proofFromPacked, readP3Packages,
   packedFiles, sdkOk, signedRolloutPolicy, stampFor, thirdPartyShared, verifyPacked,
 } from './distribution-compat-harness'
 
 afterEach(() => {
+  vi.restoreAllMocks()
   cleanupTemps()
 })
 
@@ -219,142 +220,165 @@ describe('P8 G compatibility matrix fixtures', () => {
       .toThrow('denied')
   })
 
-  it('runs 48 switch combinations with manual config, disconnect, isolated receipts and zero revival', async () => {
-    const raw = thirdPartyShared()
-    const viewV2 = thirdPartyShared('2.0.0').view
-    const proofs = {
-      provider: proofFromPacked(packManifest(raw.provider)),
-      tools: proofFromPacked(packManifest(raw.tools)),
-      view: proofFromPacked(packManifest(raw.view)),
-      view2: proofFromPacked(packManifest(viewV2)),
-    }
-    let ran = 0
-    let wrongSwitch = 0
-    let mistakenDelete = 0
-    let duplicateSubmit = 0
-    let expiredRevival = 0
-    for (const order of UNINSTALL_ORDERS) {
-      for (const switchBefore of [true, false]) {
-        for (const receiptBefore of [true, false]) {
-          for (const reinstall of [true, false]) {
-            const lab = openLabStore()
-            const store = lab.open()
-            const receipts = isolatedReceiptHost()
-            const user = { custom: 4, y: 3 }
-            await commitProofs(store, 'alpha', [proofs.provider, proofs.tools, proofs.view], 0, 'seed-a')
-            await commitProofs(store, 'beta', [proofs.provider, proofs.tools, proofs.view], 0, 'seed-b')
-            let epoch = 1
-            const observed = { x: 2, y: 3, z: 2, added: 1, custom: 4 }
-            const merged = mergeRollbackConfig({
-              base: { x: 1, y: 1, z: 1, removed: 1 },
-              installed: { x: 2, y: 2, z: 2, added: 1 },
-              observed, manual: ['z'],
-            })
-            expect(merged).toMatchObject({ y: 3, z: 2, custom: 4 })
-
-            const switchView = async (opId: string) => {
-              const current = ok(await store.snapshot(ctxFor('alpha', 'preview'), stampFor(epoch, proofs.view)))
-              if (!current.proofs.some(item => item.sha256 === proofs.view.sha256)) return false
-              const next = current.proofs.map(item => item.sha256 === proofs.view.sha256 ? proofs.view2 : item)
-              await commitProofs(store, 'alpha', next, epoch++, opId, 'promote')
-              return true
-            }
-
-            if (receiptBefore) {
-              receipts.submit(`ext-${ran}`)
-              expect(receipts.staticPackageWriteGranted).toBe(false)
-            }
-            if (switchBefore) {
-              expect(await switchView('promote-before')).toBe(true)
-              const after = ok(await store.snapshot(ctxFor('alpha', 'preview'), stampFor(epoch, proofs.view2)))
-              if (!after.proofs.some(item => item.sha256 === proofs.view2.sha256)) wrongSwitch++
-              const beta = ok(await store.snapshot(ctxFor('beta', 'preview'), stampFor(1, proofs.view)))
-              if (beta.proofs.some(item => item.sha256 === proofs.view2.sha256)) wrongSwitch++
-            }
-
-            lab.setOnline(false)
-            receipts.online = false
-            await expect(commitProofs(store, 'alpha', [proofs.provider], epoch, 'offline-write')).rejects.toThrow()
-            expect(receipts.submit(`offline-${ran}`).status).toBe('unknown')
-            lab.setOnline(true)
-            receipts.online = true
-
-            let remaining = ok(await store.snapshot(ctxFor('alpha', 'preview'), stampFor(epoch, proofs.provider))).proofs
-            let consumers = remaining.filter(item => item.id !== 'notes').length
-            for (const key of order) {
-              const id = key === 'provider' ? 'notes' : key
-              if (id === 'notes' && consumers) continue
-              if (id !== 'notes') consumers--
-              remaining = remaining.filter(item => item.id !== id)
-              await commitProofs(store, 'alpha', remaining, epoch++, `rm-${key}-${ran}`)
-            }
-            if (remaining.some(item => item.id === 'notes') && !remaining.some(item => item.id !== 'notes')) {
-              remaining = remaining.filter(item => item.id !== 'notes')
-              await commitProofs(store, 'alpha', remaining, epoch++, `rm-provider-${ran}`)
-            }
-            const alpha = ok(await store.snapshot(ctxFor('alpha', 'preview'), stampFor(epoch, proofs.provider)))
-            if (alpha.proofs.length) mistakenDelete++
-            const beta = ok(await store.snapshot(ctxFor('beta', 'preview'), stampFor(1, proofs.provider)))
-            if (beta.proofs.length !== 3) mistakenDelete++
-            if (user.custom !== 4 || user.y !== 3) mistakenDelete++
-
-            if (!receiptBefore) receipts.submit(`ext-${ran}`)
-            expect(receipts.writes.filter(item => item.status === 'confirmed')).toHaveLength(1)
-            receipts.submit(`ext-${ran}`)
-            if (receipts.writes.filter(item => item.opId === `ext-${ran}` && item.status === 'confirmed').length !== 1) {
-              duplicateSubmit++
-            }
-
-            if (!switchBefore) {
-              const switched = await switchView('promote-after')
-              if (switched) wrongSwitch++
-            }
-
-            const expired = ctxFor('alpha', 'apply')
-            expired.principal.expiresAt = NOW
-            expired.deadline = NOW
-            expect((await store.beginIntent(expired, {
-              v: 1, identityDomain: 'corp', projectInstance: 'alpha', subjectId: 'alice', binding: `expired-${ran}`,
-              action: 'apply', opId: `expired-${ran}`, requestKey: `expired-${ran}`, parameterDigest: 'x',
-              target: ANY_TARGET, expectedEpoch: epoch, sourceId: 'lab', publisher: 'acme',
-            })).ok).toBe(false)
-            expired.principal.expiresAt = NOW + 60_000
-            const revived = ok(await store.snapshot(ctxFor('alpha', 'preview'), stampFor(epoch, proofs.provider)))
-            if (revived.proofs.length) expiredRevival++
-
-            const replay = await store.beginIntent(ctxFor('alpha', 'apply'), {
-              v: 1, identityDomain: 'corp', projectInstance: 'alpha', subjectId: 'alice', binding: 'seed-a',
-              action: 'apply', opId: 'seed-a', requestKey: 'seed-a', parameterDigest: 'seed-a',
-              target: ANY_TARGET, expectedEpoch: 0, sourceId: 'lab', publisher: 'acme',
-            })
-            if (!replay.ok || replay.value.state !== 'committed') duplicateSubmit++
-            const second = await store.commit(
-              ctxFor('alpha', 'apply'),
-              replay.ok ? replay.value : { intent: replay as never, state: 'pending' },
-              { stamp: stampFor(0, proofs.provider), epoch: 0, locks: [], proofs: [], planId: 'seed-a', digest: 'seed-a',
-                expiresAt: NOW + 60_000, diff: { bound: [], removed: [], retained: [] } },
-              stampFor(0, proofs.provider),
-              { principal: ctxFor('alpha', 'apply').principal, projectInstance: 'alpha', root: '/alpha',
-                action: 'apply', planDigest: 'seed-a', nonce: 'seed-a', expiresAt: NOW + 60_000 },
-            )
-            if (second.ok && second.value.epoch !== 1) duplicateSubmit++
-
-            if (reinstall) {
-              await commitProofs(store, 'alpha', [proofs.provider, proofs.tools, proofs.view], epoch++, `reinstall-${ran}`)
-              const again = ok(await store.snapshot(ctxFor('alpha', 'preview'), stampFor(epoch, proofs.provider)))
-              expect(again.proofs.map(item => item.version)).toEqual(expect.arrayContaining(['1.0.0']))
-              expect(again.proofs.some(item => item.sha256 === proofs.view2.sha256)).toBe(false)
-            }
-            ran++
-          }
-        }
+  const cells = UNINSTALL_ORDERS.flatMap(order => [true, false].flatMap(switchBefore =>
+    [true, false].flatMap(receiptBefore => [true, false].map(reinstall => ({
+      order, switchBefore, receiptBefore, reinstall,
+    })))))
+  it.each(cells)('uninstall $order switchBefore=$switchBefore receiptBefore=$receiptBefore reinstall=$reinstall',
+    async ({ order, switchBefore, receiptBefore, reinstall }) => {
+      vi.spyOn(Date, 'now').mockReturnValue(NOW)
+      const raw = thirdPartyShared()
+      const packs = {
+        provider: packManifest(raw.provider), tools: packManifest(raw.tools),
+        view: packManifest(raw.view), next: packManifest(thirdPartyShared('2.0.0').view),
       }
-    }
-    expect(ran).toBe(48)
-    expect({ wrongSwitch, mistakenDelete, duplicateSubmit, expiredRevival }).toEqual({
-      wrongSwitch: 0, mistakenDelete: 0, duplicateSubmit: 0, expiredRevival: 0,
+      const initial = [packs.provider, packs.tools, packs.view]
+      const lab = openLabStore()
+      const store = lab.open()
+      const commits = vi.spyOn(store, 'commit')
+      const rollout: Rollout = {
+        rolloutId: 'pilot', revision: 1, sourceId: 'lab', publisher: 'acme', id: 'view', target: ANY_TARGET,
+        channel: 'trial', allowed: [{ projectInstance: 'alpha', subjectId: 'alice' }], approval: 'approved',
+        startsAt: NOW, expiresAt: NOW + 60_000, expectedEpoch: 3,
+        from: { version: '1.0.0', sha256: packs.view.release.sha256 },
+        to: { version: '2.0.0', sha256: packs.next.release.sha256 },
+        rollback: { version: '1.0.0', sha256: packs.view.release.sha256 },
+      }
+      const { policy } = signedRolloutPolicy(rollout, Object.values(packs), ctx =>
+        Number(lab.db.prepare('SELECT epoch FROM distribution_projects WHERE project=?').get(ctx.projectInstance)?.epoch ?? 0))
+      const files = async (_ctx: Ctx, digest: string) => {
+        const pack = Object.values(packs).find(item => item.releaseDigest === digest)
+        if (!pack) throw Error('denied')
+        return packedFiles(pack)
+      }
+      const evidence = rolloutEvidence(files, rollout)
+      const host = compatibilityHost(policy, store, files, evidence.evidence)
+      const receipts = isolatedReceiptHost()
+      const trace: string[] = []
+      const committed: Receipt[] = []
+      const markers = () => lab.db.prepare('SELECT project,opId,epoch FROM distribution_markers ORDER BY rowid').all()
+      const change = (pack: typeof packs.view) => ({ sourceId: 'lab', releaseDigest: pack.releaseDigest })
+      async function submit(project: string, opId: string, input: Change, action: 'apply' | 'promote' = 'apply') {
+        const preview = await host.preview(project, input, action)
+        if (!preview.ok) {
+          trace.push(opId + '/' + preview.code)
+          return preview
+        }
+        const plan = preview.value as Plan
+        const { planId, epoch } = plan
+        expect(ok(await host.call(project, { action: 'confirm', planId }, true))).toEqual(plan)
+        const result = await host.call(project, { action, planId, opId, expectedEpoch: epoch }, true)
+        const receipt = ok(result) as Receipt
+        expect(receipt).toMatchObject({ ...plan.diff, opId, epoch: epoch + 1 })
+        expect(receipt.bound).toEqual('releaseDigest' in input
+          ? [Object.values(packs).find(p => p.releaseDigest === input.releaseDigest)!.release.sha256] : [])
+        expect(receipt.removed).toEqual('unbind' in input ? input.unbind : action === 'promote' ? [rollout.from.sha256] : [])
+        const audit = lab.db.prepare('SELECT payload FROM distribution_security_audit WHERE auditId=?').get(receipt.auditId)
+        expect(JSON.parse(String(audit?.payload))).toMatchObject({
+          action: 'commit', mutation: action, opId, result: 'ok', after: epoch + 1,
+          markerDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        })
+        committed.push(receipt)
+        trace.push(receipt.opId)
+        return result
+      }
+      const install = async (project: string, prefix: string) => {
+        for (const pack of initial) ok(await submit(project, prefix + pack.release.id, change(pack)))
+      }
+      const snapshot = async (project: string) => {
+        const ctx = ctxFor(project, 'preview')
+        ctx.principal.window = 'main'
+        return ok(await store.snapshot(ctx, ok(await policy.refreshPolicy(ctx, 'lab'))))
+      }
+      await install('alpha', 'a-')
+      await install('beta', 'b-')
+      const beta = await snapshot('beta')
+      expect(beta.proofs.map(p => p.sha256)).toEqual(initial.map(p => p.release.sha256))
+      expect(beta.locks).toHaveLength(3)
+      const original = structuredClone(evidence.config.observed)
+      expect(mergeRollbackConfig(evidence.config)).toEqual({ x: 1, y: 3, z: 2, custom: 4, removed: 1 })
+      trace.length = 0
+      const external = () => {
+        const result = receipts.submit('external')
+        expect(result).toEqual({ status: 'confirmed', externalRef: 'ext:external' })
+        trace.push(result.status)
+      }
+      if (receiptBefore) external()
+      if (switchBefore) {
+        ok(await submit('alpha', 'upgrade', change(packs.next), 'promote'))
+        expect((await snapshot('alpha')).proofs.map(p => p.sha256)).toEqual([
+          packs.provider.release.sha256, packs.tools.release.sha256, rollout.to.sha256,
+        ])
+      }
+      const beforeDisconnect = markers()
+      lab.setOnline(false)
+      receipts.online = false
+      const offline = await host.preview('alpha', { sourceId: 'lab', unbind: [packs.tools.release.sha256] })
+      expect(offline).toMatchObject({ ok: false, code: 'denied' })
+      const unknown = receipts.submit('offline')
+      expect(unknown).toEqual({ status: 'unknown' })
+      trace.push(unknown.status)
+      expect(markers()).toEqual(beforeDisconnect)
+      lab.setOnline(true)
+      receipts.online = true
+
+      const remove = (key: typeof order[number]) => submit('alpha', 'rm-' + key, {
+        sourceId: 'lab', unbind: [(key === 'view' && switchBefore ? packs.next : packs[key]).release.sha256],
+      })
+      const blocked = order.indexOf('provider') < 2
+      for (const key of order) {
+        const before = await snapshot('alpha')
+        const result = await remove(key)
+        if (key === 'provider' && blocked) {
+          expect(result).toMatchObject({ ok: false, code: 'conflict' })
+          expect(await snapshot('alpha')).toEqual(before)
+        } else ok(result)
+        expect(await snapshot('beta')).toEqual(beta)
+      }
+      if (blocked) ok(await remove('provider'))
+      const empty = await snapshot('alpha')
+      expect(empty).toEqual({ epoch: switchBefore ? 7 : 6, proofs: [], locks: [] })
+      if (!receiptBefore) external()
+      expect(receipts.submit('external')).toEqual({ status: 'confirmed', externalRef: 'ext:external' })
+      expect(receipts.writes).toEqual(receiptBefore
+        ? [{ opId: 'external', status: 'confirmed' }, { opId: 'offline', status: 'unknown' }]
+        : [{ opId: 'offline', status: 'unknown' }, { opId: 'external', status: 'confirmed' }])
+      expect(receipts.staticPackageWriteGranted).toBe(false)
+      if (!switchBefore) {
+        expect(await submit('alpha', 'upgrade', change(packs.next), 'promote')).toMatchObject({ ok: false, code: 'denied' })
+        expect(evidence.frozen).toEqual(['denied'])
+      }
+      expect(evidence.staged).toEqual([])
+      expect(evidence.consumed).toHaveLength(switchBefore ? 1 : 0)
+      expect(trace).toEqual([
+        ...(receiptBefore ? ['confirmed'] : []), ...(switchBefore ? ['upgrade'] : []), 'unknown',
+        ...order.map(key => 'rm-' + key + (key === 'provider' && blocked ? '/conflict' : '')),
+        ...(blocked ? ['rm-provider'] : []), ...(!receiptBefore ? ['confirmed'] : []),
+        ...(!switchBefore ? ['upgrade/denied'] : []),
+      ])
+      const [ctx, op, plan, stamp, confirmation] = commits.mock.calls[0]
+      const expired = { ...ctx, principal: { ...ctx.principal, expiresAt: NOW } }
+      expect(await store.beginIntent(expired, {
+        ...op.intent, opId: 'expired', requestKey: 'expired', expectedEpoch: empty.epoch,
+      })).toMatchObject({ ok: false, code: 'denied' })
+      expect(lab.db.prepare('SELECT 1 FROM distribution_ops WHERE opId=?').get('expired')).toBeUndefined()
+      const replay = ok(await store.beginIntent(ctx, op.intent))
+      expect(replay).toMatchObject({ state: 'committed', receipt: committed[0] })
+      expect(ok(await store.commit(ctx, replay, plan, stamp, confirmation))).toEqual(committed[0])
+      expect(await snapshot('alpha')).toEqual(empty)
+      if (reinstall) await install('alpha', 'reinstall-')
+      const final = await snapshot('alpha')
+      expect(final.proofs).toEqual(reinstall ? beta.proofs : [])
+      expect(final.locks).toEqual(reinstall ? beta.locks : [])
+      expect(await snapshot('beta')).toEqual(beta)
+      expect(evidence.config.observed).toEqual(original)
+      const count = 9 + Number(switchBefore) + (reinstall ? 3 : 0)
+      expect(committed).toHaveLength(count)
+      expect(markers().map(row => row.opId)).toEqual(committed.map(r => r.opId))
+      expect(host.writes).toEqual(markers().map(row => row.project + '/' + row.epoch))
+      expect(host.audits.filter(event => event.endsWith('/denied'))).toHaveLength(1 + Number(blocked) + Number(!switchBefore))
+      host.close()
     })
-  })
 
   it('calls pack, verify, parseRelease and negotiate for current SDK, minimum host and empty intersection', () => {
     const packed = packManifest(thirdPartyShared().view)
@@ -492,19 +516,18 @@ describe('P8 G rollout host isolation for version switch receipts', () => {
       to: { version: '2.0.0', sha256: view2.sha256 },
       rollback: { version: '1.0.0', sha256: current.view.sha256 },
     }
-    const { policy } = signedRolloutPolicy(rollout, [provider, tools, view, next])
+    const { policy, publish } = signedRolloutPolicy(rollout, [provider, tools, view, next])
+    const recovery = rolloutEvidence(async (_, digest) => {
+      const pack = [next, view].find(item => item.releaseDigest === digest)
+      if (!pack) throw Error('denied')
+      return packedFiles(pack)
+    }, rollout)
     const host: RolloutHost = {
-      domain: 'lab', now: () => NOW,
-      files: async () => packedFiles(next),
-      read: () => ({
-        rollout,
-        stage: 'pilot', previous: 'rehearsal', members: [{ projectInstance: 'one', subjectId: 'alice' }],
-        affectedSubjects: ['alice'], channel: 'trial', observed: true, pinned: false, healthy: true,
-        dataCompatible: true, recoveryRef: 'hold',
-        config: { base: { x: 1 }, installed: { x: 2 }, observed: { x: 2, custom: 4 }, manual: [] },
-      }),
-      authorize() {}, consume() {}, freeze() {},
-      stageConfig() { receipts.grantStaticPackageWrite() },
+      ...recovery.evidence,
+      stageConfig(...args) {
+        if (args[1].action !== 'rollback') receipts.grantStaticPackageWrite()
+        recovery.evidence.stageConfig(...args)
+      },
     }
     const api = createDistributionRollout(policy, store, host)
     const plan = ok(await api.plan(ctx, { sourceId: 'lab', releaseDigest: view2.releaseDigest }))
@@ -517,10 +540,29 @@ describe('P8 G rollout host isolation for version switch receipts', () => {
     expect(receipts.staticPackageWriteGranted).toBe(false)
     const replay = await api.promote({ ...ctx, action: 'promote' }, plan.planId, 'promote-1', confirm)
     expect(replay.ok).toBe(false)
-    const expired: AuthProof = { ...confirm, action: 'rollback', nonce: 'auth', expiresAt: NOW, reauthenticatedAt: NOW }
-    expect(expired.expiresAt).toBe(NOW)
+    Object.assign(rollout, { revision: 2, expectedEpoch: 2 })
+    publish()
+    const rollback = ok(await api.plan(ctx, { sourceId: 'lab', releaseDigest: view.releaseDigest }))
+    const confirmation: Confirmation = {
+      ...confirm, action: 'rollback', nonce: rollback.planId, planDigest: rollback.digest,
+    }
+    const expired: AuthProof = { ...confirmation, nonce: 'auth', expiresAt: NOW, reauthenticatedAt: NOW }
+    expect(await api.rollback({ ...ctx, action: 'rollback' }, rollback.planId, 'expired', expired, confirmation))
+      .toMatchObject({ ok: false, code: 'stale' })
+    expect(lab.db.prepare('SELECT 1 FROM distribution_ops WHERE opId=?').get('expired')).toBeUndefined()
+    expect(receipts.staticPackageWriteGranted).toBe(false)
+    expect(recovery.staged).toEqual([])
+    expect(recovery.frozen).toEqual(['stale'])
+    expect(recovery.consumed).toEqual([confirm.nonce])
     const snap = ok(await store.snapshot(ctxFor('one', 'preview'), stampFor(2, view2)))
     expect(snap.proofs.some(item => item.sha256 === view2.sha256)).toBe(true)
     expect(snap.proofs.some(item => item.sha256 === current.view.sha256)).toBe(false)
+
+    // Change only the expiry to prove the rejected request otherwise had valid credentials.
+    const fresh = { ...expired, expiresAt: NOW + 60_000 }
+    const restored = ok(await api.rollback({ ...ctx, action: 'rollback' }, rollback.planId, 'restore', fresh, confirmation))
+    expect(restored).toMatchObject({ epoch: 3, bound: [current.view.sha256], removed: [view2.sha256] })
+    expect(recovery.staged).toEqual([{ x: 1, y: 3, z: 2, custom: 4, removed: 1 }])
+    expect(receipts.staticPackageWriteGranted).toBe(false)
   })
 })

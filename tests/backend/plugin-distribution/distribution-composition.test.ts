@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
-  Ctx, Decision, Intent, Op, Plan, Policy, PolicyRevocation, Proof, Receipt, Release, Rollout, Stamp,
+  Ctx, Decision, Intent, Op, Plan, Policy, PolicyRevocation, Receipt, Release, Rollout, Stamp,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import { sha256Hex, signDetached } from '../../../research/tauri-spike/plugin-sdk/sign'
 import type { SignatureDomain } from '../../../research/tauri-spike/plugin-sdk/types'
@@ -16,7 +16,9 @@ import {
   createDistributionPolicy, type PolicyWatermark, type ProtectedDistribution, verifyEd25519,
 } from '../../../research/tauri-spike/platform/plugins/distribution-policy'
 import { createDistributionRollout, type RolloutHost } from '../../../research/tauri-spike/platform/plugins/distribution-rollout'
-import { type DistributionHost, openDistributionStore } from '../../../research/tauri-spike/platform/plugins/distribution-store'
+import {
+  type DistributionHost, historicalProof as sealedProof, openDistributionStore,
+} from '../../../research/tauri-spike/platform/plugins/distribution-store'
 import v from './vectors/v1.json'
 
 const now = v.initial.lastSync
@@ -186,14 +188,11 @@ function fixture() {
     authorize(ctx, e) { expect(e.rollout).toMatchObject(scope(ctx)) },
     consume, stageConfig, freeze: vi.fn(),
   }
-  const historicalProof = vi.fn<DistributionServices['historicalProof']>((ctx, receipt, digest) => {
-    const row = db.prepare(`SELECT a.proof FROM distribution_artifacts a JOIN distribution_ops o
-      ON o.project=? AND o.opId=? AND o.source=? AND o.publisher=? AND o.subject=?
-      WHERE a.digest=? AND o.receipt=?`).get(ctx.projectInstance, receipt.opId, scope(ctx).sourceId,
-      scope(ctx).publisher, ctx.principal.subjectId, digest, JSON.stringify(receipt))
-    if (row?.proof) return JSON.parse(String(row.proof)) as Proof
-  })
-  const repairKeys = vi.fn(() => [])
+  const historicalProof = vi.fn<DistributionServices['historicalProof']>(sealedProof)
+  const repairGrant = new Set<string>()
+  const repairKeys = vi.fn<DistributionServices['repairKeys']>((ctx, grant) =>
+    grant.mode === 'repair' && ctx.projectInstance === 'one' && grant.sourceId === a.sourceId
+      ? [...repairGrant] : [])
   const auth = vi.fn<DistributionServices['reauthenticate']>(async (principal, projectInstance, action, planDigest, nonce) =>
     ({ principal, projectInstance, root: '/' + projectInstance, action, planDigest, nonce, reauthenticatedAt: now, expiresAt }))
   let mode: Intent['action'] = 'apply'
@@ -202,7 +201,7 @@ function fixture() {
     const host = createDistributionHost({
       policy, store, rollout: createDistributionRollout(policy, store, evidence), files, historicalProof, repairKeys,
       resolvePrincipal: () => principal, reauthenticate: auth, onRevoked: () => () => {}, audit() {},
-      checkGrant: (_, ctx) => ctx.action === 'repair' ? undefined : { domain, ...scope(ctx), mode, expiresAt },
+      checkGrant: (_, ctx) => ({ domain, ...scope(ctx), mode, expiresAt }),
     }, {
       current: r => ({ projectInstance: r.projectId, root: r.projectPath }), invalidate() {}, changed() {},
     })
@@ -240,10 +239,10 @@ function fixture() {
     async function submit(opId: string, request: object = preview(), action: Intent['action'] = 'apply') {
       mode = action
       try {
-        const plan = ok(await call(request)) as Plan
+        const plan = ok(await call(request, action === 'repair')) as Plan
         const { planId, epoch } = plan
         expect(ok(await call({ action: 'confirm', planId }, true))).toEqual(plan)
-        return await call({ action, planId, expectedEpoch: epoch, opId }, true)
+        return await call({ action: action === 'repair' ? 'apply' : action, planId, expectedEpoch: epoch, opId }, true)
       } finally { mode = 'apply' }
     }
     const install = async (opId = 'install') => ok(await submit(opId)) as Receipt
@@ -252,7 +251,8 @@ function fixture() {
     return { call, ctx, preview, stamp, snapshot, submit, install, status, list }
   }
   return { a, b, client, publish, rollout, policy, local, restart, auth, stageConfig, consume, historicalProof,
-    repairKeys, aborts, get db() { return db }, get store() { return runtime.store },
+    repairKeys, repairGrant, useRepairGrant() { mode = 'repair' }, aborts,
+    get db() { return db }, get store() { return runtime.store },
     get transitions() { return transitions } }
 }
 
@@ -434,6 +434,52 @@ it('distinguishes tampered release signatures from a foreign grant before writin
   expect(await c.call(c.preview())).toMatchObject({ ok: false, code: 'integrity' })
   expect(await f.client(f.b).call(c.preview())).toMatchObject(denied)
   expect(f.db.prepare('SELECT * FROM distribution_ops').all()).toEqual([])
+})
+
+it('retains original proofs through removal, collection, restart and same-digest reapproval', async () => {
+  const f = fixture()
+  const c = f.client()
+  const first = await c.install()
+  const [original] = (await c.snapshot()).proofs
+  const generation = String(f.db.prepare('SELECT generation FROM distribution_artifacts').get()?.generation)
+  const removed = ok(await c.submit('remove', { action: 'preview', sourceId: f.a.sourceId, unbind: first.bound }))
+  expect(ok(f.store.collect({ digest: original.sha256, generation }))).toBe(true)
+  f.restart()
+  for (const action of ['status', 'reconcile']) {
+    for (const [opId, receipt] of [['install', first], ['remove', removed]] as const) {
+      expect(ok(await c.call({ action, opId }))).toMatchObject({ state: 'committed', receipt })
+      expect(f.historicalProof).toHaveLastReturnedWith(original)
+    }
+  }
+  f.publish()
+  await c.install('again')
+  expect((await c.snapshot()).proofs[0]).toMatchObject({ sha256: original.sha256, sequence: 2 })
+  f.restart()
+  expect(ok(await c.status('install'))).toMatchObject({ receipt: first })
+  expect(f.historicalProof).toHaveLastReturnedWith(original)
+})
+
+it('repairs an isolated package with native confirmation and rechecks the tombstone grant after restart', async () => {
+  const f = fixture()
+  const c = f.client()
+  const first = await c.install()
+  const [original] = (await c.snapshot()).proofs
+  f.publish([], [upstream])
+  const stamp = await c.stamp()
+  ok(await f.store.isolate(domain, ok(await f.policy.checkRevocation(c.ctx, original, stamp)), stamp))
+  f.repairGrant.add(original.sha256)
+  const receipt = ok(await c.submit('fix', { action: 'repair', sourceId: f.a.sourceId, unbind: first.bound }, 'repair'))
+  expect(receipt).toMatchObject({ epoch: 3, removed: first.bound, retained: [] })
+  expect(await c.snapshot()).toEqual({ epoch: 3, proofs: [], locks: [] })
+  f.restart()
+  f.useRepairGrant()
+  for (const action of ['status', 'reconcile']) {
+    expect(ok(await c.call({ action, opId: 'fix' }))).toMatchObject({ state: 'committed', receipt })
+    expect(f.historicalProof).toHaveLastReturnedWith(original)
+  }
+  f.repairGrant.clear()
+  expect(await c.status('fix')).toMatchObject(denied)
+  expect(await c.call({ action: 'reconcile', opId: 'fix' })).toMatchObject(denied)
 })
 
 describe('retired receipt after publisher revocation', () => {

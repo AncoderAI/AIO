@@ -173,6 +173,39 @@ describe('distribution v1 host', () => {
     expect(await query()).toMatchObject(ok({ state: 'committed', intent, receipt: { ...receipt, retained: [] } }))
   })
 
+  it.each(['status', 'reconcile'])('rechecks every repair key after a lift and before returning %s', async action => {
+    const { services, intent, proof, stamp, call } = fixture('repair')
+    stamp.epoch = 3
+    const removed = ['c'.repeat(64), 'd'.repeat(64)]
+    const receipt = { opId: intent.opId, epoch: 2, auditId: 'audit', bound: [], removed, retained: [] }
+    const op: Op = { state: 'committed', intent, receipt }
+    services.store.status = services.rollout.reconcile = async () => ok(op)
+    services.historicalProof = (_, __, sha256) => ({ ...proof, sha256 })
+    const query = () => call({ action, opId: intent.opId })
+    let keys = [...removed]
+    services.repairKeys = () => keys
+    const allowed = services.policy.checkRevocation
+    services.policy.checkRevocation = async (ctx, p, stamp) => removed.includes(p.sha256)
+      ? ok({ state: 'deny' as const, nextBoundary: Infinity, rules: [{ ruleId: 'stop',
+        scope: { sha256: p.sha256 }, reasonCode: 'revoked', effectiveAt: 1 }] })
+      : allowed(ctx, p, stamp)
+    expect(await query()).toMatchObject(ok(op))
+    services.policy.checkRevocation = allowed
+    keys = removed.slice(0, 1)
+    expect(await query()).toMatchObject(denied)
+    keys = [...removed]
+    expect(await query()).toMatchObject(ok(op))
+    const snapshot = services.store.snapshot
+    let reads = 0
+    services.store.snapshot = async (...args) => {
+      const result = await snapshot(...args)
+      if (++reads === 2) keys = removed.slice(1)
+      return result
+    }
+    expect(await query()).toMatchObject(denied)
+    expect(reads).toBe(2)
+  })
+
   it.each(['status', 'reconcile'])('checks historical evidence after upgrade and uninstall on %s', async action => {
     const { services, intent, proof, stamp, call } = fixture()
     const previous = { ...proof, sha256: 'c'.repeat(64), version: '0.9.0' }

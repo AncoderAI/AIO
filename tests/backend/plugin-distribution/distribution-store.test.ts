@@ -3,7 +3,7 @@ import { readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type Ctx, type Intent, negotiate, type Plan, type Proof, type Result, type Stamp,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
@@ -262,6 +262,83 @@ describe('distribution catalog', () => {
     expect(f.db.prepare('SELECT opId FROM distribution_uncertain').all()).toEqual([{ opId: 'op1' }])
     expect(ok(await s.status({ ...f.ctx, action: 'reconcile' }, 'op1')).state).toBe('unknown')
   })
+
+  it.each(['DELETE FROM distribution_ops', 'DELETE FROM distribution_ops; DELETE FROM distribution_markers',
+    'DELETE FROM distribution_markers', 'DELETE FROM distribution_history',
+    "UPDATE distribution_history SET proofs='[]'"])('seals a direct begin rejection in the original transaction (%s)', async damage => {
+    const f = fixture()
+    await f.apply()
+    f.db.exec(damage)
+    const store = f.open()
+    const exec = vi.spyOn(f.db, 'exec')
+    const result = await store.beginIntent(f.ctx, { ...f.intent, opId: 'new', binding: 'other',
+      requestKey: 'other', expectedEpoch: 1 })
+    expect(result).toMatchObject({ code: 'busy' })
+    expect(exec.mock.calls).toEqual([['BEGIN IMMEDIATE'], ['COMMIT']])
+    exec.mockRestore()
+    expect(f.db.prepare('SELECT * FROM distribution_uncertain').all()).toEqual([{ project: 'p1', opId: 'op1' }])
+    expect(f.db.prepare("SELECT 1 FROM distribution_ops WHERE opId='new'").get()).toBeUndefined()
+    const tail = f.db.prepare('SELECT payload,eventDigest FROM distribution_security_audit ORDER BY eventSeq DESC').get()!
+    expect(JSON.parse(String(tail.payload))).toMatchObject({ action: 'begin', result: 'busy',
+      recovery: [{ opId: 'op1', result: 'unknown' }] })
+    expect(f.host.checkpoint().sealed.digest).toBe(tail.eventDigest)
+  })
+
+  it.each(["DELETE FROM distribution_partitions WHERE identityDomain='company'",
+    "UPDATE distribution_partitions SET data='{}' WHERE identityDomain='company'"])(
+    'detects partition damage after another partition advances the project epoch (%s)', async damage => {
+      const f = fixture()
+      await f.apply()
+      f.ctx.principal.identityDomain = f.intent.identityDomain = 'other'
+      f.stamp.epoch = f.intent.expectedEpoch = 1
+      f.intent.opId = f.intent.requestKey = 'op2'
+      await f.apply()
+      f.db.exec(damage)
+      expect(await f.open().beginIntent(f.ctx, { ...f.intent, opId: 'new', binding: 'other',
+        requestKey: 'other', expectedEpoch: 2 })).toMatchObject({ code: 'busy' })
+      expect(f.db.prepare('SELECT opId,state FROM distribution_ops ORDER BY opId').all()).toEqual([
+        { opId: 'op1', state: 'unknown' }, { opId: 'op2', state: 'committed' },
+      ])
+    })
+
+  it('rejects a self-consistent pre-isolation snapshot after another partition commits', async () => {
+    const f = fixture()
+    await f.apply()
+    const old = f.db.prepare('SELECT data,digest FROM distribution_partitions').get()!
+    const rule = { ruleId: 'stop', scope: { sha256: proof.sha256 }, effectiveAt: now, reasonCode: 'blocked' }
+    f.stamp.epoch = 1
+    ok(await f.open().isolate('lab', { state: 'deny', rules: [rule], nextBoundary: expiresAt }, f.stamp))
+    f.ctx.principal.identityDomain = f.intent.identityDomain = 'other'
+    f.stamp.epoch = f.intent.expectedEpoch = 2
+    f.intent.opId = f.intent.requestKey = 'op2'
+    await f.apply([])
+    f.db.prepare("UPDATE distribution_partitions SET data=?,digest=? WHERE identityDomain='company'")
+      .run(old.data, old.digest)
+    expect(await f.open().beginIntent(f.ctx, { ...f.intent, opId: 'new', binding: 'other',
+      requestKey: 'other', expectedEpoch: 3 })).toMatchObject({ code: 'busy' })
+    expect(f.db.prepare('SELECT opId FROM distribution_uncertain').all()).toEqual([{ opId: 'op1' }])
+  })
+
+  it.each(["DROP TRIGGER immutable_update; UPDATE distribution_security_audit SET payload='broken' WHERE eventSeq=2",
+    'DROP TRIGGER immutable_delete; DELETE FROM distribution_security_audit WHERE eventSeq=2'])(
+    'quarantines a damaged audit without advancing its protected checkpoint (%s)', async damage => {
+      const f = fixture()
+      await f.apply()
+      const head = f.host.checkpoint()
+      f.db.exec(damage)
+      const store = f.open()
+      const exec = vi.spyOn(f.db, 'exec')
+      expect(await store.beginIntent(f.ctx, { ...f.intent, opId: 'new', binding: 'other',
+        requestKey: 'other', expectedEpoch: 1 })).toMatchObject({ code: 'busy' })
+      expect(exec.mock.calls).toEqual([['BEGIN IMMEDIATE'], ['COMMIT']])
+      exec.mockRestore()
+      expect(f.host.checkpoint()).toEqual(head)
+      expect(f.db.prepare('SELECT state FROM distribution_ops').all()).toEqual([{ state: 'unknown' }])
+      expect(f.db.prepare('SELECT opId FROM distribution_uncertain').all()).toEqual([{ opId: 'op1' }])
+      const tail = f.db.prepare('SELECT payload FROM distribution_security_audit ORDER BY eventSeq DESC').get()!
+      expect(JSON.parse(String(tail.payload))).toMatchObject({ result: 'busy',
+        recovery: [{ opId: 'op1', result: 'unknown', basis: 'damaged_audit' }] })
+    })
 
   it('rejects a rewritten receipt even with a matching recomputed marker', async () => {
     const f = fixture()

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import {
-  type Confirmation, type Ctx, type Intent, negotiate, type Plan, type Proof, type Result, type Stamp,
+  type Change, type DistributionPolicy, type Rollout, type Confirmation, type Ctx, type Intent, negotiate, type Plan, type Proof, type Result, type Stamp,
 } from '../../../research/tauri-spike/contracts/plugins/distribution'
 import { parsePackage } from '../../../research/tauri-spike/contracts/plugins/packages'
 import {
@@ -19,6 +19,8 @@ import {
 import {
   createDistributionPolicy, type PolicyWatermark, type ProtectedDistribution, verifyEd25519,
 } from '../../../research/tauri-spike/platform/plugins/distribution-policy'
+import { createDistributionHost, distributionChannel, type DistributionServices } from '../../../research/tauri-spike/platform/plugins/distribution-host'
+import { createDistributionRollout, type RolloutHost } from '../../../research/tauri-spike/platform/plugins/distribution-rollout'
 import vectors from './vectors/v1.json'
 import { packageDigest } from '../../../research/tauri-spike/platform/plugins/packages'
 
@@ -255,7 +257,8 @@ function signer() {
   return { key, sign }
 }
 
-export function signedRolloutPolicy(rollout: Policy['rollouts'][number], packs: ReleasePackResult[]) {
+export function signedRolloutPolicy(rollout: Policy['rollouts'][number], packs: ReleasePackResult[],
+  epoch: (ctx: Ctx) => number = () => rollout.expectedEpoch) {
   const root = signer()
   const zero = '0'.repeat(64)
   const history: ProtectedDistribution['history'] = []
@@ -283,9 +286,9 @@ export function signedRolloutPolicy(rollout: Policy['rollouts'][number], packs: 
     lowerBound: NOW, lastSync: NOW, catalogGeneration: 0, auditTail: zero }
   const policy = createDistributionPolicy({
     now: () => NOW, verify: verifyEd25519, audit() {},
-    read: () => ({
+    read: ctx => ({
       domain: 'lab', device: 'pc', sourceId: 'lab', channel: 'trial', root: root.key,
-      host: HOST, sdkKeyIds: [], epoch: rollout.expectedEpoch, delegations, history, head: history[history.length - 1],
+      host: HOST, sdkKeyIds: [], epoch: epoch(ctx), delegations, history, head: history[history.length - 1],
       local, pending: false, catalogGeneration: 0, auditTail: zero, reapproved: () => false,
     }),
     store: { read: () => saved, publish(_previous, next) { saved = next }, close() {} },
@@ -443,4 +446,89 @@ export function isolatedReceiptHost(): IsolatedReceiptHost {
     },
   }
   return host
+}
+
+// Drive the same request parser, native challenges and post-commit reads as the desktop bridge.
+export function compatibilityHost(
+  policy: DistributionPolicy,
+  store: StoreApi,
+  files: DistributionServices['files'],
+  evidence: RolloutHost,
+) {
+  const principal = { ...ctxFor('alpha', 'preview').principal, window: 'main' }
+  const audits: string[] = []
+  const writes: string[] = []
+  let mode: Intent['action'] = 'apply'
+  let serial = 0
+  const host = createDistributionHost({
+    policy, store, files, rollout: createDistributionRollout(policy, store, evidence),
+    resolvePrincipal: () => principal,
+    checkGrant: (_, ctx) => ctx.grantId === 'grant'
+      ? { domain: 'lab', sourceId: 'lab', publisher: 'acme', mode, expiresAt: principal.expiresAt }
+      : undefined,
+    onRevoked: () => () => {},
+    async reauthenticate() { return undefined },
+    historicalProof: () => undefined, repairKeys: () => [],
+    audit(id, action, result) { audits.push([id, action, result].join('/')) },
+  }, {
+    current: r => ({ projectInstance: r.projectId, root: r.projectPath }),
+    invalidate() {},
+    changed(project, epoch) { writes.push(project + '/' + epoch) },
+  })
+  async function call(project: string, request: { action: string } & Record<string, unknown>, native = false) {
+    const caller = { windowId: 'main', subject: 'tauri:main', nativePrincipal: principal,
+      requestId: 'request-' + ++serial, deadline: NOW + 50_000 }
+    const body = { v: 1, grantId: 'grant', projectId: project, projectPath: '/' + project, ...request }
+    async function send(prepare: boolean, challenge?: string) {
+      const count = audits.length
+      const result = await host.handle(distributionChannel, body, caller, prepare, challenge)
+      const expected = [caller.requestId, request.action, result.ok ? 'allow' : 'denied'].join('/')
+      if (audits.length !== count + 1 || audits[count] !== expected) throw Error('missing host audit ' + expected)
+      return result
+    }
+    if (!native) return send(false)
+    const prepared = await send(true)
+    if (!prepared.ok) return prepared
+    const { challenge } = prepared.value as { challenge: string }
+    if (!challenge) throw Error('missing native challenge')
+    return send(false, challenge)
+  }
+  function preview(project: string, change: Change, action: Intent['action'] = 'apply') {
+    mode = action
+    return call(project, { action: 'preview', ...change })
+  }
+  return { preview, call, writes, audits, close: host.close }
+}
+
+export function rolloutEvidence(files: DistributionServices['files'], rollout?: Rollout) {
+  const config = {
+    base: { x: 1, y: 1, z: 1, removed: 1 },
+    installed: { x: 2, y: 2, z: 2, added: 1 },
+    observed: { x: 2, y: 3, z: 2, added: 1, custom: 4 }, manual: ['z'],
+  }
+  const consumed: string[] = []
+  const staged: Record<string, unknown>[] = []
+  const frozen: string[] = []
+  const evidence: RolloutHost = {
+    domain: 'lab', now: () => NOW, files: (ctx, change) => files(ctx, change.releaseDigest),
+    read: () => {
+      if (!rollout) throw Error('denied')
+      return {
+        rollout, stage: 'pilot', previous: 'rehearsal', members: rollout.allowed,
+        affectedSubjects: ['alice'], channel: 'trial', observed: true, pinned: false, healthy: true,
+        dataCompatible: true, recoveryRef: 'hold', config,
+      }
+    },
+    authorize(ctx) {
+      if (!rollout?.allowed.some(m => m.projectInstance === ctx.projectInstance &&
+        m.subjectId === ctx.principal.subjectId)) throw Error('denied')
+    },
+    consume(_, confirmation) {
+      if (consumed.includes(confirmation.nonce)) throw Error('conflict')
+      consumed.push(confirmation.nonce)
+    },
+    freeze(_, reason) { frozen.push(reason) },
+    stageConfig(_, _intent, _ref, value) { staged.push(value) },
+  }
+  return { evidence, config, consumed, staged, frozen }
 }

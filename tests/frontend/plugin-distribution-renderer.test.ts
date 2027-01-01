@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { createHash } from 'node:crypto'
+import { cleanupTemps, compatibilityHost, openLabStore, rolloutEvidence } from '../backend/plugin-distribution/distribution-compat-harness'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type Ctx, type HostCapabilities, type Plan, type Result, negotiate, parseRelease,
@@ -15,7 +15,6 @@ vi.mock('../../src/main', () => ({}))
 
 const start = v.initial.lastSync
 const zero = '0'.repeat(64)
-const hash = (raw: Uint8Array | string) => createHash('sha256').update(raw).digest('hex')
 const bytes = (file: { raw: string; sig: string }) => ({ raw: Buffer.from(file.raw), sig: Buffer.from(file.sig) })
 const files = { manifest: Buffer.from(v.manifest), release: Buffer.from(v.release.raw), signature: Buffer.from(v.release.sig) }
 const ctx: Ctx = {
@@ -34,7 +33,7 @@ function value<T>(result: Result<T>): T {
 async function realPlan() {
   const input: ProtectedDistribution = {
     device: 'pc', domain: 'lab', sourceId: 'lab', channel: 'trial', host: structuredClone(v.host),
-    epoch: 4, sdkKeyIds: [], root: v.root, delegations: [bytes(v.delegations[0])], history: [],
+    epoch: 0, sdkKeyIds: [], root: v.root, delegations: [bytes(v.delegations[0])], history: [],
     head: bytes(v.policies[0]), local: [], catalogGeneration: 4, auditTail: zero, pending: false,
     reapproved: () => false,
   }
@@ -62,21 +61,19 @@ async function realPlan() {
   const api = createDistributionPolicy(options)
   const stamp = value(await api.refreshPolicy(ctx, 'lab'))
   const proof = value(await api.verifyRelease(ctx, files, stamp))
-  const plan: Plan = {
-    planId: 'real-negotiated-plan-1',
-    epoch: stamp.epoch,
-    diff: { bound: [proof.sha256], removed: [], retained: [] },
-    stamp: {
-      domain: stamp.domain, rootRevision: stamp.rootRevision, sequence: stamp.sequence,
-      policyDigest: stamp.policyDigest, denyGeneration: stamp.denyGeneration,
-      authEpoch: stamp.authEpoch, epoch: stamp.epoch, expiresAt: stamp.expiresAt,
-    },
-    digest: hash('real-negotiated-plan'),
-    expiresAt: stamp.expiresAt,
-    proofs: [proof],
-    locks: [],
+  const load = async (_ctx: Ctx, digest: string) => {
+    if (digest !== proof.releaseDigest) throw Error('denied')
+    return files
   }
-  return { plan, proof, stamp }
+  const host = compatibilityHost(api, openLabStore().open(), load, rolloutEvidence(load).evidence)
+  try {
+    const plan = value(await host.preview('p1', { sourceId: 'lab', releaseDigest: proof.releaseDigest })) as Plan
+    expect(plan.proofs).toEqual([proof])
+    expect(plan.diff).toEqual({ bound: [proof.sha256], removed: [], retained: [] })
+    return { plan, proof: plan.proofs[0] }
+  } finally {
+    host.close()
+  }
 }
 
 type RendererInvokeArgs = { channel: string; args: unknown[] }
@@ -104,6 +101,8 @@ async function loadRenderer(options: { caps: unknown; channel: (channel: string,
 
 describe('distribution renderer real negotiation compatibility', () => {
   afterEach(() => {
+    cleanupTemps()
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
     vi.resetModules()
   })
@@ -116,6 +115,7 @@ describe('distribution renderer real negotiation compatibility', () => {
       methods: { openPanel: 2 }, events: { changed: 1 }, blocked: [], degraded: [],
     })
 
+    vi.spyOn(Date, 'now').mockReturnValue(start)
     const { plan, proof } = await realPlan()
     expect(proof.compatibility.contributions.panel).toEqual({
       methods: { openPanel: 2 }, events: { changed: 1 }, blocked: [], degraded: [],
