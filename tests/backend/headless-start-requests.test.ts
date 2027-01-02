@@ -63,3 +63,17 @@ it('allows repeated transport reads by request ID without retaining the transcri
   requests.close()
   expect(() => requests.read(requestId, undefined, () => started)).toThrow('unavailable')
 })
+
+it('reports worktree settlement only while the start receipt is pending', async () => {
+  const requests = new HeadlessStartRequests()
+  let finish!: (value: HeadlessJob) => void
+  let task: string | undefined = 'refresh-latency'
+  const start = requests.start(() => new Promise(resolve => { finish = resolve }), undefined, () => task)
+  expect(requests.read(start.requestId)).toEqual({ pending: true, waitingForTask: task })
+  task = undefined
+  expect(requests.read(start.requestId)).toEqual({ pending: true })
+  finish(started)
+  await Promise.resolve()
+  expect(requests.read(start.requestId)).toEqual({ job: started })
+  requests.close()
+})

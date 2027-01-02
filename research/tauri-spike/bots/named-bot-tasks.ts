@@ -167,6 +167,7 @@ export interface NamedBotTaskCapacity {
 const TASK_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MAX_RESULT_BYTES = 1024 * 1024
 const MAX_PROGRESS_BYTES = 64 * 1024
+const READ_STALL_MINUTES = 2
 const STALL_MINUTES = 10
 const TOOL_STALL_MINUTES = 30
 class NamedTaskStall extends Error {}
@@ -929,6 +930,11 @@ export class NamedBotTaskService {
     return owners
   }
 
+  activeTaskName(projectId: string): string | undefined {
+    return this.state.tasks.find(task => task.projectId === projectId && task.status === 'running'
+      && this.active.has(this.key(task.ownerId, task.task)))?.task
+  }
+
   hasActiveProject(projectId: string): boolean {
     return [...this.admissions.values()].some((project) => project() === projectId)
       || [...this.turns.values()].includes(projectId)
@@ -955,7 +961,10 @@ export class NamedBotTaskService {
     input: Omit<NamedBotTaskRun, 'onDelta' | 'onActivity' | 'onProgress' | 'signal'>): Promise<NamedBotTaskResult> {
     const { signal } = controller
     let rejectStalled!: (error: Error) => void
-    const tools = new Set<string>()
+    const tools = new Map<string, boolean>()
+    const readOnlyWait = () => tools.size > 0 && [...tools.values()].every(Boolean)
+    let lastPhase: NamedTaskProgress['phase']
+    let lastResume = input.resume
     let quietMinutes = 0
     const stalled = new Promise<never>((_, reject) => { rejectStalled = reject })
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -968,7 +977,7 @@ export class NamedBotTaskService {
     const report = (change: Partial<NamedTaskProgress>) => {
       if (finished) return
       liveProgress.set(task, { ...liveProgress.get(task), ...change, updatedAt: new Date().toISOString() })
-      const limit = tools.size ? TOOL_STALL_MINUTES : STALL_MINUTES
+      const limit = readOnlyWait() ? READ_STALL_MINUTES : tools.size ? TOOL_STALL_MINUTES : STALL_MINUTES
       if (timer && quietMinutes === limit) {
         timer.refresh()
         return
@@ -977,7 +986,7 @@ export class NamedBotTaskService {
       quietMinutes = limit
       timer = setTimeout(() => {
         const name = task.agent === 'grok-build' ? 'Grok Build' : task.agent
-        const error = new NamedTaskStall(`${name} produced no progress for ${limit} minutes. Check the provider and retry.`)
+        const error = new NamedTaskStall(`${name}${readOnlyWait() ? ' read' : ''} produced no progress for ${limit} minutes. Check the provider and retry.`)
         rejectStalled(error)
         controller.abort(error)
       }, limit * 60_000)
@@ -987,23 +996,36 @@ export class NamedBotTaskService {
     try {
       const running = this.runners[task.agent]({
         ...input, signal,
-        onProgress: (phase) => report({ phase }),
+        onProgress: (phase) => {
+          // Connection churn is not evidence that an outstanding read advanced.
+          if (finished || (timer && (phase === 'reconnecting' || (readOnlyWait() && phase === 'waiting')))) return
+          if (phase !== 'waiting' && phase === lastPhase) return
+          lastPhase = phase
+          report({ phase })
+        },
         onActivity: (update) => {
           if (finished) return
           if (update.type === 'upsert') {
             const activity = update.activity
+            if (activity.id.endsWith(':status') && activity.status === 'running' && tools.size) return
             if (activity.kind !== 'reasoning' && !activity.id.endsWith(':status')) {
-              if (activity.status === 'running') tools.add(activity.id)
-              else tools.delete(activity.id)
+              if (activity.status === 'running') {
+                // Replayed start frames have the same call ID. Only actual command
+                // output, new tool IDs and terminal transitions extend the deadline.
+                if (tools.has(activity.id)) return
+                tools.set(activity.id, activity.kind === 'tool' && /^(?:read|read_file|readfile)$/i.test(activity.name))
+              } else tools.delete(activity.id)
             }
           }
           report({ activity: activityLabel(update), phase: undefined })
         },
-        onDelta: (delta) => report({ text: progressTail((liveProgress.get(task)?.text ?? '') + delta), phase: undefined }),
+        onDelta: (delta) => {
+          if (delta) report({ text: progressTail((liveProgress.get(task)?.text ?? '') + delta), phase: undefined })
+        },
         onResume: (resume) => {
           if (finished) return
-          // OMP checkpoints sessions but does not stream events. Only refresh an armed timer.
-          if (timer) report({})
+          if (timer && resume !== lastResume) report({})
+          lastResume = resume
           input.onResume(resume)
         },
       })

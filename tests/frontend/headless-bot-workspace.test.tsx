@@ -3100,6 +3100,29 @@ describe('HeadlessBotWorkspace', () => {
     expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'wait for the worktree' })
   })
 
+  it('identifies the delegate blocking worktree delivery and sends the queued follow-up once', async () => {
+    vi.useFakeTimers()
+    const active = vi.fn<() => Promise<HeadlessActiveTurn[]>>(async () => [
+      { projectId: 'project-a', state: 'settling', waitingForTask: 'refresh-latency' },
+    ])
+    Object.assign(window.prime!.headless!, { active })
+    await render()
+    await pasteImage()
+    await typeAndSend('follow up')
+    expect(container.textContent).toContain('refresh-latency')
+    active.mockResolvedValue([{ projectId: 'project-a', state: 'settling', waitingForTask: 'next-delegate' }])
+    await act(async () => vi.advanceTimersByTimeAsync(4_000))
+    expect(container.textContent).toContain('next-delegate')
+    expect(container.textContent).not.toContain('refresh-latency')
+    expect(run).not.toHaveBeenCalled()
+    active.mockResolvedValue([])
+    await act(async () => vi.advanceTimersByTimeAsync(4_000))
+    expect(run).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][0].prompt).toBe('follow up')
+    expect(run.mock.calls[0][0].images).toEqual([{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }])
+    expect(container.textContent).not.toContain('refresh-latency')
+  })
+
   it('retries a failed initial host query before dispatching queued input', async () => {
     vi.useFakeTimers()
     const active = vi.fn<() => Promise<HeadlessActiveTurn[]>>()

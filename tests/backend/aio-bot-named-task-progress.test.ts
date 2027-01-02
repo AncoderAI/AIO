@@ -18,7 +18,7 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-async function start(agent: 'grok-build' | 'omp' = 'grok-build') {
+async function start(agent: NamedBotTaskRun['agent'] = 'grok-build') {
   const cwd = await mkdtemp(join(tmpdir(), 'aio-progress-'))
   directories.push(cwd)
   const path = join(cwd, 'tasks.json')
@@ -120,4 +120,71 @@ it('keeps long tools alive past the quiet threshold, then restores the normal de
   await tasks.waitForProject('project')
   expect(turn.signal.aborted).toBe(true)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['grok-build', 'codex', 'claude', 'pi', 'omp'] as const)('does not let replayed %s read events hold worktree settlement indefinitely', async (agent) => {
+  vi.useFakeTimers()
+  const { tasks, turn, finish } = await start(agent)
+  turn.onProgress('connecting')
+  expect(tasks.activeTaskName('project')).toBe('work')
+  expect(tasks.activeTaskName('other')).toBeUndefined()
+  let settled = false
+  const settlement = tasks.waitForProject('project').then(() => { settled = true })
+  const replay = () => {
+    for (let i = 0; i < 6; i++) {
+      turn.onActivity({ type: 'upsert', activity: { id: 'read-' + i, kind: 'tool', name: 'read', status: 'running' } })
+    }
+  }
+  replay()
+  await vi.advanceTimersByTimeAsync(110_000)
+  turn.onProgress('reconnecting')
+  turn.onProgress('waiting')
+  replay()
+  expect(settled).toBe(false)
+  await vi.advanceTimersByTimeAsync(10_000)
+  const stopped = turn.signal.aborted
+  if (!stopped) finish()
+  await settlement
+  expect(stopped).toBe(true)
+  expect(tasks.activeTaskName('project')).toBeUndefined()
+  expect((await tasks.get('owner', 'work'))?.error).toContain('read')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('keeps a concurrent shell alive and resets the read deadline on real completion', async () => {
+  vi.useFakeTimers()
+  const { tasks, turn, finish } = await start()
+  const activity = (id: string, name: string, status: 'running' | 'completed') =>
+    turn.onActivity({ type: 'upsert', activity: { kind: 'tool', id, name, status } })
+  activity('a', 'Read', 'running')
+  activity('b', 'read_file', 'running')
+  activity('c', 'shell', 'running')
+  await vi.advanceTimersByTimeAsync(12 * 60_000)
+  activity('c', 'shell', 'completed')
+  await vi.advanceTimersByTimeAsync(110_000)
+  activity('a', 'Read', 'completed')
+  await vi.advanceTimersByTimeAsync(110_000)
+  expect(turn.signal.aborted).toBe(false)
+  activity('b', 'read_file', 'completed')
+  finish()
+  await tasks.waitForProject('project')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('counts Codex command output but not a replayed command start', async () => {
+  vi.useFakeTimers()
+  const { tasks, turn, finish } = await start('codex')
+  const begin = () => turn.onActivity({ type: 'upsert', activity: {
+    id: 'cmd', kind: 'command', command: 'build', output: '', status: 'running',
+  } })
+  begin()
+  await vi.advanceTimersByTimeAsync(29 * 60_000)
+  turn.onActivity({ type: 'command-output', id: 'cmd', delta: 'building' })
+  await vi.advanceTimersByTimeAsync(29 * 60_000)
+  expect(turn.signal.aborted).toBe(false)
+  begin()
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(turn.signal.aborted).toBe(true)
+  finish()
+  await tasks.waitForProject('project')
 })

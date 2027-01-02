@@ -95,6 +95,22 @@ describe('OMP plugin headless execution', () => {
     expect(agents.stop).not.toHaveBeenCalled()
   })
 
+  it('routes only the named runtime to its watchdog and detaches when finished', async () => {
+    const { execution, agents, options } = fixture()
+    const progress = vi.fn()
+    const event = { type: 'tool_execution_start' as const, toolName: 'read', toolCallId: 'a' }
+    agents.runPromptWithOutcome.mockImplementationOnce(async () => {
+      execution.onEvent({ runtimeId: runtime.runtimeId, event })
+      execution.onEvent({ runtimeId: 'other', event })
+      return { kind: 'success', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] }
+    })
+    const receipt = await execution.start(project, 'inspect', undefined, undefined, undefined, undefined, undefined, undefined, progress)
+    await receipt.done
+    execution.onEvent({ runtimeId: runtime.runtimeId, event })
+    expect(progress).toHaveBeenCalledExactlyOnceWith({ kind: 'tool', tool: { id: 'a', name: 'read', status: 'running' } })
+    expect(options.publishText).toHaveBeenCalledTimes(2)
+  })
+
   it('publishes reply text and file paths without raw thinking, extra arguments, or tool output', () => {
     const { execution, options } = fixture()
     const runtimeId = runtime.runtimeId

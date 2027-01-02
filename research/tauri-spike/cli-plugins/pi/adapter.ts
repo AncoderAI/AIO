@@ -214,6 +214,12 @@ export async function runPi(turn: CodingTurn, command?: string, decorate?: (prom
             : entries?.[1] ? { since: entries[1] }
             : compact?.[1] ? { customInstructions: compact[1] } : {})
         } else sendPrompt()
+      } else if (expected === 'prompt' && (record.type === 'tool_execution_start' || record.type === 'tool_execution_end')
+        && typeof record.toolCallId === 'string' && record.toolCallId && typeof record.toolName === 'string' && record.toolName) {
+        turn.onActivity?.({ type: 'upsert', activity: {
+          kind: 'tool', id: record.toolCallId, name: record.toolName.slice(0, 100),
+          status: record.type === 'tool_execution_start' ? 'running' : record.isError === true ? 'failed' : 'completed',
+        } })
       } else if (expected === 'prompt' && record.type === 'message_update' && isRecord(record.assistantMessageEvent)) {
         const event = record.assistantMessageEvent
         if (event.type === 'text_delta' && typeof event.delta === 'string') {

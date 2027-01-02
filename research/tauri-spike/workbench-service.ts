@@ -1410,6 +1410,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return codexModels(context, cwd)
     }
     case 'headless:start': {
+      let settlingProject: string | undefined
       let requestedRoot: RootTicket | undefined
       const start = async (signal?: AbortSignal) => {
         if (!isRecord(first)) throw new TypeError('Headless options must be an object')
@@ -1464,7 +1465,12 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           if (options.worktreeId) throw new Error('The session worktree is unavailable')
           return context.headless.start(options, undefined, signal, undefined, root, true)
         }
-        await context.settlingWorktreeProjects.get(projectId)
+        const settlement = context.settlingWorktreeProjects.get(projectId)
+        if (settlement) {
+          settlingProject = projectId
+          try { await settlement } finally { settlingProject = undefined }
+          signal?.throwIfAborted()
+        }
         const record = await context.agentWorktrees.findByProjectId(projectId)
         if (!record) throw new Error('The session worktree was discarded before the turn started')
         if (record.trash) throw new Error('Restore the worktree from the recycle bin before starting a turn')
@@ -1507,7 +1513,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return second === true ? context.headlessStarts.start(start, job => {
         if (requestedRoot) context.admission.stop(requestedRoot)
         if (job) void context.headless.cancel(job.id).catch(error => diagnostic(errorMessage(error)))
-      }) : start(startSignal)
+      }, () => settlingProject ? context.namedTasks?.activeTaskName(settlingProject) : undefined) : start(startSignal)
     }
     case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'), signal => context.headlessCapacity.isWaiting(signal), id => context.headless.get(id))
     case 'headless:cancel-start': return context.headlessStarts.cancel(requireId(first, 'headless start request'))
@@ -1584,7 +1590,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         if (projectId && id !== projectId) continue
         if (seen.has(id)) continue
         seen.add(id)
-        turns.push({ projectId: id, state: 'settling' })
+        turns.push({ projectId: id, state: 'settling', waitingForTask: context.namedTasks?.activeTaskName(id) })
       }
       return turns
     }
@@ -3029,6 +3035,8 @@ async function main(): Promise<void> {
   }
   const namedTasks = new NamedBotTaskService(resolve(appDataPath, 'named-bot-tasks-v1.json'), {
     omp: async (turn) => {
+      turn.signal.throwIfAborted()
+      turn.onProgress(turn.resume ? 'reconnecting' : 'connecting')
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
       await context.codingPlugins.requireReady('omp')
@@ -3039,7 +3047,11 @@ async function main(): Promise<void> {
       const receipt = await context.ompHeadless.start(
         workspace, namedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },
-        turn.checkRoot,
+        () => { turn.signal.throwIfAborted(); turn.checkRoot?.() },
+        (update) => {
+          if (update.kind === 'append') turn.onDelta(update.text)
+          if (update.kind === 'tool') turn.onActivity({ type: 'upsert', activity: { ...update.tool, kind: 'tool' } })
+        },
       )
       if (receipt.runtime.sessionFile) turn.onResume(receipt.runtime.sessionFile)
       const cancel = () => { void context.ompHeadless.cancel(receipt.runtime.runtimeId).catch(() => false) }

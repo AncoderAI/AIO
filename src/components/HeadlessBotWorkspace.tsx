@@ -163,6 +163,7 @@ interface HeadlessBotScope {
   restoredJobId?: string
   /** Set when this renderer adopted a host turn it did not start. */
   adoptedJobId?: string
+  waitingForTask?: string
   capacityQueued?: boolean
   pendingDelivery?: QueuedMessage
   olderCursor?: string
@@ -1037,8 +1038,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
     const pending = turns?.find((turn) => (turn.state === 'starting' || turn.state === 'settling') && blocksWorktree(turn))
     if (pending) {
-      patch(target, (current) => current.waitingForWorktree ? current : {
+      patch(target, (current) => current.waitingForWorktree && current.waitingForTask === pending.waitingForTask ? current : {
         ...current,
+        waitingForTask: pending.waitingForTask,
         waitingForWorktree: true,
         waitingForWorktreeReason: pending.state === 'starting' ? 'starting' : 'running',
       })
@@ -1072,6 +1074,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       return {
         ...current,
         waitingForWorktree: false,
+        waitingForTask: undefined,
         processing: false,
         queuePaused: current.queuePaused || (role === 'bot' && missingJob),
         restoredJobId: undefined,
@@ -1544,6 +1547,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       queued: current.queued?.filter(({ id }) => id !== message.id),
       pendingDelivery: delivery,
       capacityQueued: false,
+      waitingForTask: undefined,
       recoveryWarning: recovery?.recoveryWarning,
       job: undefined,
       modelRoute: undefined,
@@ -1593,9 +1597,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           messages: updateAssistant(current.messages, job),
         }))
       }
-      onUpdate.onQueueChange = (queued: boolean) => {
+      onUpdate.onQueueChange = (queued: boolean, waitingForTask?: string) => {
         if (!acceptsUpdates || controller.signal.aborted) return
-        patch(key, current => current.job || current.capacityQueued === queued ? current : { ...current, capacityQueued: queued })
+        patch(key, current => current.job || (current.capacityQueued === queued && current.waitingForTask === waitingForTask)
+          ? current : { ...current, capacityQueued: queued, waitingForTask })
       }
       const controller = new AbortController()
       startingTasks.current.set(key, controller)
@@ -1656,6 +1661,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               pendingDelivery: undefined,
               processing: false,
               waitingForWorktree: !holder.job,
+              waitingForTask: holder.waitingForTask,
               waitingForWorktreeReason: holder.job ? 'running' : 'starting',
               error: undefined,
               queuePaused: false,
@@ -2031,7 +2037,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const latestMessages = useStableCallback(() => scope?.messages ?? [])
   useImperativeHandle(forwardedRef, () => ({ cancel, latestMessages, requestHandoff }), [cancel, latestMessages, requestHandoff])
-  const pendingStart = busy && !running ? (scope?.capacityQueued ? 'queued' : 'starting') : undefined
+  const pendingStart = busy && !running ? (scope?.capacityQueued || scope?.waitingForTask ? 'queued' : 'starting') : undefined
   useEffect(() => { runningChangeRef.current?.(busy, scope?.modelRoute, pendingStart) }, [busy, scope?.modelRoute, pendingStart])
   const reportResume = useStableCallback((resume: string) => onResumeChange?.(resume))
   const reportBotConversationId = useStableCallback((id: string) => onBotConversationIdChange?.(id))
@@ -2392,7 +2398,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               ? `较早的 ${message.textStartOffset.toLocaleString(locale)} 个字符已从实时视图移除，任务仍在继续运行。`
               : `${message.textStartOffset.toLocaleString(locale)} earlier characters were removed from the live view while the task continues.`}
           </small> : null}
-          {pendingStart && lastHistoryMessage && !message.text && !scope?.waitingForWorktree
+          {pendingStart && lastHistoryMessage && !message.text && !scope?.waitingForWorktree && !scope?.waitingForTask
             ? <small role="status">{pendingStart === 'queued'
               ? (locale === 'zh-CN' ? '正在排队，等待可用执行名额。可点击停止取消。' : 'Queued for an available slot. Select Stop to cancel.')
               : (locale === 'zh-CN' ? '正在启动…' : 'Starting…')}</small>
@@ -2524,7 +2530,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           ].join(''),
           !canContinue && (locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'),
           onRecoverWorktree && t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend'),
-          scope?.waitingForWorktree && t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree'),
+          !running && (scope?.waitingForWorktree || busy) && scope?.waitingForTask && (locale === 'zh-CN'
+            ? '等待子任务 ' + scope.waitingForTask + ' 结束并保存工作树，随后自动发送。'
+            : 'Waiting for ' + scope.waitingForTask + ' to finish before saving the worktree. Your message will send automatically.'),
+          scope?.waitingForWorktree && !scope.waitingForTask && t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree'),
           running && scope.job?.pluginId !== 'omp' && !scope.job?.text.trim() && !scope.job?.activities?.length &&
             (locale === 'zh-CN' ? '任务已启动，正在等待首次回复。' : 'Task started. Waiting for the first reply.'),
           running && scope.job?.pluginId === 'omp' && !scope.job.text.trim() && [
