@@ -511,6 +511,7 @@ function createProjectBridge(env: ProjectEnvironment) {
     let evidence: string
     let plan = ''
     let planExpiry = Infinity
+    let replayAppend = false
     switch (request.action) {
       case 'request': {
         const { operations, artifactScope } = request
@@ -567,6 +568,7 @@ function createProjectBridge(env: ProjectEnvironment) {
           const { artifactId, revision, digest: receiptDigest } = status.value
           evidence = digest(['replay-append', planId, opId, artifactId, revision, receiptDigest])
           plan = 'replay:' + opId
+          replayAppend = true
           lines.push('操作号 ' + opId + ' 已提交', '仅返回历史回执，不会再次执行')
           break
         }
@@ -589,7 +591,7 @@ function createProjectBridge(env: ProjectEnvironment) {
     }
     const expiresAt = Math.min(authority.expiresAt, planExpiry, Date.now() + 55_000)
     requireAccess(expiresAt > Date.now())
-    return { prompt: prompt(lines), evidence, expiresAt,
+    return { prompt: prompt(lines), evidence, expiresAt, replayAppend,
       context: [authorityKey(authority), plan] }
   }
 
@@ -603,6 +605,7 @@ function createProjectBridge(env: ProjectEnvironment) {
     let timer: ReturnType<typeof setTimeout> | undefined
     let deadline = Infinity
     let action = 'invalid'
+    let replayAppend = false
     let requestId: string = randomUUID()
     try {
       requireAccess(!closed, 'unavailable')
@@ -657,6 +660,7 @@ function createProjectBridge(env: ProjectEnvironment) {
       if (needsProof) {
         const summary = await describe(request, caller, requestId)
         live()
+        replayAppend = request.action === 'append' && summary.replayAppend
         const binding = digest([target, request, caller.windowId, caller.subject, env.session, epoch, revocation,
           summary.context, summary.evidence])
         requireAccess(summary.expiresAt > Date.now())
@@ -681,7 +685,10 @@ function createProjectBridge(env: ProjectEnvironment) {
         reply = await packages.handle(request, caller, requestId)
       } else {
         requireAccess(artifacts?.ready, 'unavailable')
-        reply = await artifacts.handleProjectArtifacts(request, caller, requestId)
+        const artifactRequest = request.action === 'append' && replayAppend
+          ? { v: 1, projectId: request.projectId, projectPath: request.projectPath, grantId: request.grantId, action: 'appendStatus', opId: request.opId }
+          : request
+        reply = await artifacts.handleProjectArtifacts(artifactRequest, caller, requestId)
         live()
         const planId = requestPreviews.get(controller.signal)
         if (!reply.ok && planId) previews.delete(planId)

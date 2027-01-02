@@ -431,6 +431,70 @@ it('discloses actual append content and metadata in native confirmation and reje
   expect(expectValue<{ items: unknown[] }>(listed).items).toHaveLength(2)
 })
 
+it('replays a committed append after process-local plan and completion state is lost', async () => {
+  const h = setup()
+  h.addProject('p1')
+  const grantChannel = 'plugins:project-grants'
+  const artifactChannel = 'plugins:project-artifacts'
+  const projectPath = join(h.root, 'p1')
+  const grantRequest = h.request('p1', {
+    operations: ['artifact.read', 'artifact.append'],
+    artifactScope: { classifications: ['internal'], objects: '*', append: { kind: 'new' } },
+  })
+  const issueGrant = async () => {
+    const confirmed = (await h.projectHost!.handle('plugins:project-confirm', [grantRequest, h.caller(), grantChannel])) as { challenge: string }
+    const issued = (await h.projectHost!.handle(grantChannel, [
+      grantRequest, h.caller({ confirmation: confirmed.challenge }),
+    ])) as LooseReply
+    return expectValue<{ grantId: string }>(issued).grantId
+  }
+  const grantId = await issueGrant()
+  const base = { v: 1, projectId: 'p1', projectPath, grantId }
+  const draft = {
+    artifactId: 'claim-retry', revision: 'v1', content: { note: 'append-replay-marker' },
+    source: 'manual', tool: 'AIO', environment: 'desktop', exportFormats: ['json'],
+    classification: 'internal', inputs: [],
+  }
+  const preview = expectValue<{ planId: string; digest: string; summary: { artifactId: string } }>(
+    (await h.projectHost!.handle(artifactChannel, [
+      { ...base, action: 'previewAppend', draft }, h.caller(),
+    ])) as LooseReply,
+  )
+  const appendRequest = { ...base, action: 'append', planId: preview.planId, opId: 'op-append-replay' }
+  const confirmation = (await h.projectHost!.handle('plugins:project-confirm', [
+    appendRequest, h.caller(), artifactChannel,
+  ])) as { challenge: string }
+  const receipt = expectValue<{ artifactId: string; revision: string; digest: string; createdAt: string }>(
+    (await h.projectHost!.handle(artifactChannel, [
+      appendRequest, h.caller({ confirmation: confirmation.challenge }),
+    ])) as LooseReply,
+  )
+  expect(receipt.artifactId).toBe(preview.summary.artifactId)
+
+  // Drop in-memory plans, previews and completed replay identities while keeping the SQLite receipt.
+  h.projectHost!.reset()
+  const freshGrantId = await issueGrant()
+  const replayRequest = { ...base, grantId: freshGrantId, action: 'append', planId: randomUUID(), opId: 'op-append-replay' }
+  const replayConfirmation = (await h.projectHost!.handle('plugins:project-confirm', [
+    replayRequest, h.caller(), artifactChannel,
+  ])) as { prompt: string; challenge: string }
+  expect(replayConfirmation.prompt).toContain('op-append-replay')
+  expect(replayConfirmation.prompt).toContain('已提交')
+  expect(replayConfirmation.prompt).toContain('仅返回历史回执')
+  const replayed = (await h.projectHost!.handle(artifactChannel, [
+    replayRequest, h.caller({ confirmation: replayConfirmation.challenge }),
+  ])) as LooseReply
+  expect(expectValue(replayed)).toEqual(receipt)
+  const used = (await h.projectHost!.handle(artifactChannel, [
+    replayRequest, h.caller({ confirmation: replayConfirmation.challenge }),
+  ])) as LooseReply
+  expectDenied(used, 'denied')
+  const listed = (await h.projectHost!.handle(artifactChannel, [
+    { v: 1, projectId: 'p1', projectPath, grantId: freshGrantId, action: 'list' }, h.caller(),
+  ])) as LooseReply
+  expect(expectValue<{ items: unknown[] }>(listed).items).toEqual([receipt])
+})
+
 it('revokes grants on project switch, removal and invalidation events', async () => {
   const h = setup()
   h.addProject('p1')
