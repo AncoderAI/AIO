@@ -33,6 +33,21 @@ class Worker extends EventEmitter {
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); fork.mockReset() })
 
+it.each(['claude-opus-5-6', 'claude-sonnet-5-6'])('sends %s directly to the native Grok Build worker', async model => {
+  const worker = new Worker()
+  fork.mockReturnValue(worker)
+  const provider = new GrokBuildProvider('fixture-profile')
+  const turn = provider.run({
+    executable: process.execPath, cwd: process.cwd(), prompt: 'fixture', model,
+    signal: new AbortController().signal, onDelta: vi.fn(),
+  })
+  expect(worker.requests[0]).toMatchObject({ method: 'run', turn: { model } })
+  expect(worker.requests[0]).not.toHaveProperty('turn.gateway')
+  worker.result(worker.requests[0].id, { nativeId: 'agent-fixture', actualModel: model, text: 'answer' })
+  await expect(turn).resolves.toMatchObject({ actualModel: model })
+  await provider.close()
+})
+
 it('isolates simultaneous Bot turns from each other and from ordinary Grok Build calls', async () => {
   const workers: Worker[] = []
   fork.mockImplementation(() => {
@@ -60,10 +75,85 @@ it('isolates simultaneous Bot turns from each other and from ordinary Grok Build
   expect(workers[0].connected).toBe(false)
   for (const worker of workers.slice(1)) worker.result(worker.requests[0].id, { nativeId: 'other', text: 'other' })
   await Promise.all([second, ordinary])
-  expect(workers.map((worker) => worker.connected)).toEqual([false, false, true])
+  expect(workers.map((worker) => worker.connected)).toEqual([false, false, false])
   expect(process.env.AIO_BOT_CAPABILITY).toBe('ambient-secret')
   await provider.close()
   expect(workers[2].connected).toBe(false)
+})
+
+it.each([
+  { setting: undefined, limit: 10 },
+  { setting: '4', limit: 4 },
+  { setting: '12', limit: 12 },
+  { setting: 'invalid', limit: 10 },
+])('caps mixed runs at $limit with setting $setting and releases slots on abort, failure and shutdown', async ({ setting, limit }) => {
+  vi.stubEnv('AIO_GROK_BUILD_CONCURRENCY', setting)
+  const workers: Worker[] = []
+  fork.mockImplementation(() => {
+    const worker = new Worker()
+    workers.push(worker)
+    return worker
+  })
+  const provider = new GrokBuildProvider('fixture-profile')
+  const turn: CodingTurn = {
+    executable: process.execPath, cwd: process.cwd(), prompt: 'fixture',
+    signal: new AbortController().signal, onDelta: vi.fn(),
+  }
+  const controller = new AbortController()
+  const first = provider.run(turn)
+  workers[0].emit('message', { id: workers[0].requests[0].id, event: 'native', value: 'same' })
+  const resume = provider.run({ ...turn, nativeId: 'same' })
+  const active = provider.run({ ...turn, signal: controller.signal })
+  const bot = provider.run({ ...turn, environment: { AIO_BOT_CAPABILITY: 'one' } })
+  const others = Array.from({ length: limit - 3 }, () => provider.run({ ...turn, model: 'grok-4.7' }))
+  const queued = new AbortController()
+  const cancelled = provider.run({ ...turn, signal: queued.signal })
+  const next = provider.run({ ...turn, environment: { AIO_BOT_CAPABILITY: 'next' } })
+  expect(workers).toHaveLength(limit)
+  queued.abort()
+  await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+  controller.abort()
+  await expect(active).rejects.toMatchObject({ name: 'AbortError' })
+  expect(workers).toHaveLength(limit + 1)
+  expect(fork.mock.calls[limit][2].env.AIO_BOT_CAPABILITY).toBe('next')
+  workers[0].emit('message', { id: workers[0].requests[0].id, event: 'error', value: 'model unavailable' })
+  await expect(first).rejects.toThrow('model unavailable')
+  expect(workers).toHaveLength(limit + 2)
+  expect(workers[limit + 1].requests[0]).toMatchObject({ turn: { nativeId: 'same' } })
+  const results = Promise.allSettled([resume, bot, ...others, next, provider.run(turn)])
+  await provider.close()
+  expect((await results).every(result => result.status === 'rejected')).toBe(true)
+  expect(workers).toHaveLength(limit + 2)
+  expect(workers.every(worker => !worker.connected)).toBe(true)
+  await expect(provider.run(turn)).rejects.toThrow('stopping')
+})
+
+it('starts ten grok-4.7 workers before the first reply and admits the eleventh on success', async () => {
+  vi.stubEnv('AIO_GROK_BUILD_CONCURRENCY', undefined)
+  const workers: Worker[] = []
+  fork.mockImplementation(() => {
+    const worker = new Worker()
+    workers.push(worker)
+    return worker
+  })
+  const provider = new GrokBuildProvider('fixture-profile')
+  const calls = Array.from({ length: 11 }, (_, i) => provider.run({
+    executable: process.execPath, cwd: process.cwd(), prompt: String(i), model: 'grok-4.7',
+    signal: new AbortController().signal, onDelta: vi.fn(),
+  }))
+  expect(workers).toHaveLength(10)
+  for (const worker of workers) expect(worker.requests[0]).toMatchObject({ method: 'run', turn: { model: 'grok-4.7' } })
+  workers[0].result(workers[0].requests[0].id, { nativeId: 'first', text: 'done' })
+  await calls[0]
+  expect(workers[0].connected).toBe(false)
+  expect(workers).toHaveLength(11)
+  for (const worker of workers.slice(1)) {
+    const { id } = worker.requests[0]
+    worker.result(id, { nativeId: String(id), text: 'done' })
+  }
+  await Promise.all(calls)
+  await provider.close()
+  expect(workers.every(worker => !worker.connected)).toBe(true)
 })
 
 it('preserves worker status errors and distinguishes a lost IPC channel', async () => {

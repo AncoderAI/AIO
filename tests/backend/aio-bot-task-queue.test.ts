@@ -16,7 +16,41 @@ async function harness() {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true })
+})
+
+it('admits ten Grok developers and reviewers by default and refills both phases', async () => {
+  vi.stubEnv('AIO_GROK_BUILD_CONCURRENCY', undefined)
+  const { file, launched, dispatch } = await harness()
+  const tasks = Array.from({ length: 11 }, (_, i) => ({
+    id: String(i), prompt: 'fixture', agent: 'grok-build', reviewer: 'grok-build',
+  }))
+  const queue = await BotTaskQueue.create(file, { tasks }, dispatch)
+  await queue.start()
+  expect(launched).toHaveLength(10)
+  expect(queue.summary().counts).toMatchObject({ developing: 10, development_pending: 1 })
+  await Promise.all(launched.slice().map(task => queue.report(task.id, task.attemptId, 'completed')))
+  expect(queue.summary().counts).toMatchObject({ reviewing: 10, developing: 1 })
+  const last = launched.find(task => task.phase === 'development' && task.id === '10')!
+  await queue.report(last.id, last.attemptId, 'completed')
+  expect(queue.summary().counts).toMatchObject({ reviewing: 10, review_pending: 1 })
+  const first = launched.find(task => task.phase === 'review')!
+  await queue.report(first.id, first.attemptId, 'failed')
+  expect(queue.summary().counts).toMatchObject({ reviewing: 10, failed: 1 })
+})
+
+it('reserves extra default queue capacity for Grok while preserving the ordinary pool', async () => {
+  vi.stubEnv('AIO_GROK_BUILD_CONCURRENCY', '12')
+  const { file, launched, dispatch } = await harness()
+  const tasks = Array.from({ length: 15 }, (_, i) => ({
+    id: String(i), prompt: 'fixture', agent: i < 3 ? 'omp' : 'grok-build', workflow: 'single',
+  }))
+  await BotTaskQueue.create(file, { tasks }, dispatch)
+  const restored = await BotTaskQueue.load(file, dispatch)
+  await restored.start()
+  expect(launched.filter(task => task.agent === 'omp')).toHaveLength(2)
+  expect(launched.filter(task => task.agent === 'grok-build')).toHaveLength(10)
 })
 
 it('keeps four independent analysis results available after a wait expires and one worker exits', async () => {

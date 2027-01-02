@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { link, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { grokBuildConcurrency } from '../cli-plugins/grok-build/concurrency'
 
 export type BotQueueAgent = 'omp' | 'codex' | 'claude' | 'grok-build'
 type Workflow = 'review' | 'single'
@@ -23,6 +24,8 @@ interface State {
   paused: boolean
   ompConcurrency: number
   codexConcurrency: number
+  reserveGrokDevelopment?: true
+  reserveGrokReview?: true
   maxRevisions: number
   tasks: Task[]
 }
@@ -75,10 +78,17 @@ function manifestState(manifest: unknown): State {
     ids.add(item.id)
     return { id: item.id, prompt: item.prompt, agent, reviewer, workflow, status: 'development_pending', revision: 0 }
   })
+  // Explicit phase budgets still cover all agents. In mixed default pools
+  // reserve the additional slots for Grok without raising other agents' cap.
+  const development = options.ompConcurrency === undefined && tasks.some(task => task.agent === 'grok-build')
+  const review = options.codexConcurrency === undefined && tasks.some(task => task.workflow === 'review' && task.reviewer === 'grok-build')
+  const capacity = Math.max(2, grokBuildConcurrency())
   return {
     version: 1, paused: true, tasks,
-    ompConcurrency: boundedInteger(options.ompConcurrency, 2, 1, 16),
-    codexConcurrency: boundedInteger(options.codexConcurrency, 2, 1, 16),
+    ompConcurrency: boundedInteger(options.ompConcurrency, development ? capacity : 2, 1, 16),
+    codexConcurrency: boundedInteger(options.codexConcurrency, review ? capacity : 2, 1, 16),
+    ...(development ? { reserveGrokDevelopment: true } : {}),
+    ...(review ? { reserveGrokReview: true } : {}),
     maxRevisions: boundedInteger(options.maxRevisions, 2, 0, 10),
   }
 }
@@ -87,6 +97,8 @@ function persistedState(value: unknown): State {
   const manifest = manifestState(value)
   const state = value as State
   if (state.version !== 1 || typeof state.paused !== 'boolean'
+    || (state.reserveGrokDevelopment !== undefined && state.reserveGrokDevelopment !== true)
+    || (state.reserveGrokReview !== undefined && state.reserveGrokReview !== true)
     || state.ompConcurrency !== manifest.ompConcurrency || state.codexConcurrency !== manifest.codexConcurrency
     || state.maxRevisions !== manifest.maxRevisions) throw new TypeError('Invalid Bot queue state')
   const attempts = new Set<string>()
@@ -263,13 +275,21 @@ export class BotTaskQueue {
   }
 
   private admit(phase: BotQueueDispatch['phase'], queued: Status, running: Status, limit: number, launches: BotQueueDispatch[]): void {
-    let slots = limit - this.state.tasks.filter((task) => task.status === running).length
+    const current = this.state.tasks.filter(task => task.status === running)
+    const reserved = phase === 'review' ? this.state.reserveGrokReview : this.state.reserveGrokDevelopment
+    const executor = (task: Task) => phase === 'review' ? task.reviewer : task.agent
+    let slots = limit - current.length
+    let ordinarySlots = reserved ? 2 - current.filter(task => executor(task) !== 'grok-build').length : slots
     for (const task of this.state.tasks) {
       if (!slots) break
       if (task.status !== queued) continue
+      const agent = executor(task)
+      if (agent !== 'grok-build') {
+        if (ordinarySlots <= 0) continue
+        ordinarySlots--
+      }
       const attemptId = randomUUID()
       const { id, revision, workspace, summary: feedback } = task
-      const agent = phase === 'review' ? task.reviewer : task.agent
       task.status = running
       task.attemptId = attemptId
       slots -= 1

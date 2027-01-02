@@ -27,7 +27,7 @@ export function diagnosticLine(message: string, credential?: string): string {
     .trim().slice(0, 500)
 }
 
-export function sdkExecutionFailure(stage: string, error: unknown, credential?: string): string {
+export function sdkExecutionFailure(stage: string, error: unknown, credential?: string, fallback?: string): string {
   const name = error instanceof Error ? error.name : ''
   const category = {
     AuthenticationError: 'authentication failed',
@@ -38,8 +38,11 @@ export function sdkExecutionFailure(stage: string, error: unknown, credential?: 
     AgentNotFoundError: 'agent not found',
     FeatureUnavailableError: 'feature unavailable',
   } as const
+  // SDK 1.4.2 returns a plain RunError from wait(), and persists a string.
+  const message = typeof error === 'object' && error && 'message' in error && typeof error.message === 'string'
+    ? error.message : typeof error === 'string' && fallback ? error : ''
   const detail = Object.hasOwn(category, name) ? category[name as keyof typeof category]
-    : (error instanceof Error && typeof error.message === 'string' && diagnosticLine(error.message, credential).replace(/\.$/, '')) || 'unknown SDK error'
+    : diagnosticLine(message, credential).replace(/\.$/, '') || diagnosticLine(fallback ?? '', credential).replace(/\.$/, '') || 'unknown SDK error'
   const status = error instanceof Error && 'status' in error ? error.status : undefined
   const http = typeof status === 'number' && Number.isInteger(status) && status >= 400 && status <= 599 ? ` (HTTP ${status})` : ''
   return `Grok Build SDK failed while ${stage}: ${detail}${http}.`
