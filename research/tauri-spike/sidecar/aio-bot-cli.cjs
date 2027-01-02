@@ -3044,7 +3044,8 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
   }
   if (parsed.command === "task-plan" || parsed.command === "task-team" || parsed.command === "project-task-plan") {
     const plansPath = parsed.command === "project-task-plan" ? "/v1/project-task-plans" : "/v1/task-plans";
-    const requestId = typeof parsed.args.requestId === "string" ? parsed.args.requestId : (0, import_node_crypto3.randomUUID)();
+    const requestId = parsed.args.requestId === void 0 ? (0, import_node_crypto3.randomUUID)() : parsed.args.requestId;
+    if (!isContinuationId(requestId)) fail("Invalid --request-id");
     const send = () => request(
       baseUrl,
       token,
@@ -3057,7 +3058,7 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
       if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
       return send();
     });
-    if (typeof result.id !== "string" || !TASK_NAME.test(result.id) || result.status !== "started" && result.status !== "failed") {
+    if (!isContinuationId(result.id) || result.id !== requestId || result.status !== "started" && result.status !== "failed") {
       fail("AIO Bot control returned an invalid dispatch result");
     }
     if (parsed.command === "task-plan" || parsed.command === "project-task-plan") return result;
