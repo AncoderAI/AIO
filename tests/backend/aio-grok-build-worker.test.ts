@@ -29,6 +29,18 @@ describe('Grok Build worker boundaries', () => {
     expect(sdkExecutionFailure('sending', new Error('word '.repeat(500))).length).toBeLessThan(550)
   })
 
+  it('preserves plain RunError messages and sanitizes persisted and status fallbacks', () => {
+    const stage = 'waiting for the result'
+    const message = 'Model not available This model provider is not supported in your region.'
+    expect(sdkExecutionFailure(stage, { message: message + ' Authorization: secret', code: 'private' })).toBe(
+      'Grok Build SDK failed while waiting for the result: ' + message,
+    )
+    expect(sdkExecutionFailure(stage, undefined, 'credential', 'Composer 2 is retired credential')).toBe(
+      'Grok Build SDK failed while waiting for the result: Composer 2 is retired [redacted].',
+    )
+    expect(sdkExecutionFailure(stage, 'Model unavailable\nheaders: private', undefined, 'error')).toContain('Model unavailable.')
+  })
+
   it('accepts only official HTTPS login URLs', () => {
     expect(isGrokBuildLoginUrl('https://cursor.com/loginDeepControl?challenge=example')).toBe(true)
     expect(isGrokBuildLoginUrl('https://build.grok.com/login')).toBe(true)

@@ -2935,7 +2935,9 @@ async function main(): Promise<void> {
     `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}\n\nYou are the named execution Agent. Execute the assigned work directly. Do not recursively delegate it. Return concise evidence, blockers and any follow-up to the coordinator.${projectOwned ? ' Nested dispatch is unavailable.' : ''}`
   const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const { onDelta, onActivity, onProgress } = turn
-    onProgress(turn.resume ? 'reconnecting' : 'connecting')
+    // The first progress event arms the named-task stall timer. Grok Build
+    // reports connecting itself once the provider has admitted this turn.
+    if (agent !== 'grok-build') onProgress(turn.resume ? 'reconnecting' : 'connecting')
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
     const prompt = namedTaskPrompt(turn.prompt, turn.recoveryId, !!turn.projectReceipt)

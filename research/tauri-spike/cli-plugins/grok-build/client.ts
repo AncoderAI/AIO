@@ -5,6 +5,7 @@ import type { GrokBuildModel } from '../../../../src/types/api'
 import type { CodingActivityUpdate } from '../../../../src/types/coding'
 import type { CodingReceipt, CodingTurn } from '../../coding/types'
 import { diagnosticLine, isGrokBuildLoginUrl, type GrokBuildStatus, type WorkerRequest } from './protocol'
+import { grokBuildConcurrency } from './concurrency'
 
 export type { GrokBuildStatus } from './protocol'
 
@@ -46,6 +47,14 @@ function captureStderr(child: ChildProcess, directory: string, capability?: stri
   child.stderr?.once('error', () => log('Failed to read Grok Build worker stderr.'))
 }
 
+interface ScheduledRun {
+  turn: CodingTurn
+  nativeId?: string
+  resolve(receipt: CodingReceipt): void
+  reject(error: unknown): void
+  abort(): void
+}
+
 interface Pending {
   child: ChildProcess
   resolve(value: unknown): void
@@ -62,6 +71,11 @@ export class GrokBuildProvider {
   private readonly pending = new Map<number, Pending>()
   private readonly scopedWorkers = new Set<ChildProcess>()
   private closed = false
+  private signingOut = false
+  private readonly queue = new Set<ScheduledRun>()
+  private readonly active = new Set<ScheduledRun>()
+  private readonly concurrency = grokBuildConcurrency()
+  private readonly stopping = new WeakMap<ChildProcess, Promise<void>>()
 
   constructor(private readonly profileDir: string) {}
 
@@ -87,24 +101,72 @@ export class GrokBuildProvider {
   }
 
   async logout(): Promise<GrokBuildStatus> {
-    await Promise.all([...this.scopedWorkers].map((worker) => this.stopWorker(worker)))
-    return this.request({ method: 'logout' })
+    this.signingOut = true
+    this.rejectQueue()
+    try {
+      await Promise.all([...this.scopedWorkers].map((worker) => this.stopWorker(worker)))
+      return await this.request<GrokBuildStatus>({ method: 'logout' })
+    } finally {
+      this.signingOut = false
+    }
   }
 
+  // All workbench, headless and named Bot turns share this provider.
   async run(turn: CodingTurn): Promise<CodingReceipt> {
     turn.signal.throwIfAborted()
+    if (this.closed || this.signingOut) throw new WorkerFailure('Grok Build is stopping.')
+    return new Promise((resolve, reject) => {
+      const job: ScheduledRun = {
+        turn, nativeId: turn.nativeId, resolve, reject,
+        abort: () => {
+          if (this.queue.delete(job)) reject(turn.signal.reason)
+        },
+      }
+      this.queue.add(job)
+      turn.signal.addEventListener('abort', job.abort, { once: true })
+      this.drain()
+    })
+  }
+
+  private rejectQueue() {
+    for (const job of this.queue) {
+      job.turn.signal.removeEventListener('abort', job.abort)
+      job.reject(new WorkerFailure('Grok Build is stopping.'))
+    }
+    this.queue.clear()
+  }
+
+  private drain() {
+    for (const job of this.queue) {
+      if (this.active.size >= this.concurrency || this.closed || this.signingOut) break
+      if (job.nativeId && [...this.active].some(active => active.nativeId === job.nativeId)) continue
+      this.queue.delete(job)
+      job.turn.signal.removeEventListener('abort', job.abort)
+      this.active.add(job)
+      void this.execute(job).finally(() => {
+        this.active.delete(job)
+        this.drain()
+      }).then(job.resolve, job.reject)
+    }
+  }
+
+  private async execute(job: ScheduledRun): Promise<CodingReceipt> {
+    const { turn } = job
     const id = ++this.sequence
     const environment = Object.fromEntries(BOT_ENVIRONMENT_KEYS.flatMap((key) => {
       const value = turn.environment?.[key]
       return typeof value === 'string' && value ? [[key, value]] : []
     }))
-    const scoped = Object.keys(environment).length > 0
-    const worker = scoped ? this.spawnWorker(environment) : this.worker()
+    // A cancelled turn can be terminated without killing unrelated sessions.
+    const worker = this.spawnWorker(environment)
     try {
       turn.onProgress?.(turn.nativeId ? 'reconnecting' : 'connecting')
       const { cwd, prompt, model, nativeId, images } = turn
       return await this.request<CodingReceipt>({ method: 'run', turn: { cwd, prompt, model, nativeId, images } }, (event, value) => {
-        if (event === 'native' && typeof value === 'string') turn.onNativeSession?.(value)
+        if (event === 'native' && typeof value === 'string') {
+          job.nativeId = value
+          turn.onNativeSession?.(value)
+        }
         if (turn.signal.aborted) return
         if (event === 'delta' && typeof value === 'string') turn.onDelta(value)
         if (event === 'activity') turn.onActivity?.(value as CodingActivityUpdate)
@@ -114,18 +176,27 @@ export class GrokBuildProvider {
         }
       }, id, worker, turn.signal)
     } finally {
-      if (scoped) await this.stopWorker(worker)
+      await this.stopWorker(worker)
     }
   }
 
   async close(): Promise<void> {
     this.closed = true
+    this.rejectQueue()
     const workers = [...this.scopedWorkers]
     if (this.child) workers.push(this.child)
     await Promise.all(workers.map((worker) => this.stopWorker(worker)))
   }
 
-  private async stopWorker(worker: ChildProcess): Promise<void> {
+  private stopWorker(worker: ChildProcess): Promise<void> {
+    const pending = this.stopping.get(worker)
+    if (pending) return pending
+    const done = this.shutdownWorker(worker)
+    this.stopping.set(worker, done)
+    return done
+  }
+
+  private async shutdownWorker(worker: ChildProcess): Promise<void> {
     if (!worker.connected) return
     try {
       await this.request({ method: 'close' }, undefined, undefined, worker).catch(() => undefined)

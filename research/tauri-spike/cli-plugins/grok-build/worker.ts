@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { AgentOptions, LocalAgentStore, Run, SDKAgent } from '@cursor/sdk'
 import type { SqliteLocalAgentStore } from '@cursor/sdk/sqlite'
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -21,9 +21,8 @@ class GrokBuildRunError extends Error {}
 const profile = process.argv[2]
 if (!profile || !process.send) throw new Error('Missing Grok Build worker connection')
 const credentials = new GrokBuildCredentialStore(profile)
-const storeDirectory = join(profile, 'grok-build-sdk')
-let store: LocalAgentStore
-let eventStore: Promise<SqliteLocalAgentStore> | undefined
+const storeRoot = join(profile, 'grok-build-sdk')
+let legacy: ReturnType<typeof sessionStorageFor> | undefined
 let sdk: Promise<Sdk> | undefined
 let login: { controller: AbortController; done: Promise<GrokBuildStatus> } | undefined
 let loginUrl: string | undefined
@@ -34,150 +33,163 @@ const send = (id: number, event: string, value?: unknown): void => {
   if (process.connected) process.send?.({ id, event, value }, () => undefined)
 }
 
-// SQLite's OS locks disappear on worker death. Never expire a live lease by age.
-// A per-agent lock spans resume/send/stream/wait. The short catalog lock also
-// covers ordinary SDK writes since 1.4.2 serializes NDJSON rewrites only in-process.
-async function lock(name: string, wait = false): Promise<DatabaseSync> {
-  await mkdir(storeDirectory, { recursive: true })
-  const db = new DatabaseSync(join(storeDirectory, name + '.lock'))
-  const deadline = Date.now() + 15_000
-  for (;;) {
-    try {
-      db.exec('BEGIN IMMEDIATE')
-      return db
-    } catch (error) {
-      if ((error as { errcode?: number }).errcode !== 5 || !wait || Date.now() >= deadline) {
-        db.close()
-        throw new GrokBuildRunError(wait ? 'Grok Build could not lock the SDK store.' : 'Grok Build session is busy or locked.')
-      }
-      await delay(25)
-    }
-  }
-}
-
-async function catalog<T>(action: () => Promise<T>): Promise<T> {
-  const db = await lock('catalog', true)
-  try { return await action() } finally { db.close() }
-}
-
-// SDK 1.4.2 awaits appendRunMessage for every text/thinking/tool update.
-// JsonlLocalAgentStore.append rewrites all historical events on each call.
-// Keep the existing agent, run and checkpoint formats, but index new streams
-// by (runId, seq) in the SDK's SQLite log. A follow-up always gets a new runId.
-function openEventStore() {
-  eventStore ??= import('@cursor/sdk/sqlite').then(({ SqliteLocalAgentStore }) =>
-    SqliteLocalAgentStore.open({ workspaceRef: profile, stateRoot: join(storeDirectory, 'events') }),
-  ).catch(() => {
-    eventStore = undefined
-    throw new GrokBuildRunError('Grok Build could not open the SDK event log.')
-  })
-  return eventStore
-}
-
-function sharedStore(raw: LocalAgentStore): LocalAgentStore {
-  const { agents, runs } = raw
-  return {
-    checkpoints: raw.checkpoints,
-    runEvents: {
-      append: async (input) => (await openEventStore()).runEvents.append(input),
-      async list(input) {
-        const events = (await openEventStore()).runEvents
-        const page = await events.list(input)
-        if (page.items.length) return page
-        // An empty tail of a new stream must not trigger a legacy file scan.
-        if (input.afterOffset && (await events.list({ runId: input.runId, limit: 1 })).items.length) return page
-        return raw.runEvents.list(input)
-      },
-      async delete(input) {
-        await (await openEventStore()).runEvents.delete(input)
-        await catalog(() => raw.runEvents.delete(input))
-      },
-    },
-    agents: {
-      get: (input) => agents.get(input), list: (input) => agents.list(input),
-      create: (input) => catalog(() => agents.create(input)),
-      update: (input) => catalog(() => agents.update(input)),
-      delete: (input) => catalog(() => agents.delete(input)),
-    },
-    runs: {
-      get: (input) => runs.get(input), list: (input) => runs.list(input),
-      create: (input) => catalog(async () => {
-        const { agentId, runId } = input.run
-        // The SDK has no owner field. Publish the owner before the new run
-        // can become active, keeping one small record per local session.
-        if (localId.test(agentId)) {
-          await writeFile(join(storeDirectory, agentId + '.owner'), JSON.stringify({
-            runId, pid: process.pid, host: hostname(),
-          }), { mode: 0o600 })
-        }
-        return runs.create(input)
-      }),
-      update: (input) => catalog(() => runs.update(input)),
-      delete: (input) => catalog(() => runs.delete(input)),
-    },
-  }
-}
-
-// Older AIO workers don't hold leases. The Windows-only credential provider
-// launches them as Node processes. Fail closed if another possible owner was
-// alive when this run was created, or if process inspection is unavailable.
-async function legacyOwnerExcluded(createdAt: number): Promise<boolean> {
-  if (process.platform !== 'win32' || !Number.isSafeInteger(createdAt) || createdAt <= 0) return false
-  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const script = `$ErrorActionPreference='Stop'
-    $owners = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
-      $_.ProcessId -ne ${process.pid} -and (!$_.CommandLine -or $_.CommandLine -like '*grok-build-worker.cjs*') -and
-      (!$_.CreationDate -or ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() -le ${createdAt})
-    }
-    if (!$owners) { 'clear' }`
-  try {
-    const { stdout } = await promisify(execFile)(powershell, ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true, timeout: 8_000 })
-    return stdout.trim() === 'clear'
-  } catch { return false }
-}
-
-async function ownerGone(agentId: string, runId: string, createdAt: number): Promise<boolean> {
-  try {
-    const owner = JSON.parse(await readFile(join(storeDirectory, agentId + '.owner'), 'utf8'))
-    if (owner.runId === runId) {
-      if (owner.host !== hostname() || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false
-      // The caller holds this agent's exclusive lease, so a previous turn in
-      // this worker cannot still be consuming the run.
-      if (owner.pid === process.pid) return true
+function sessionStorageFor(storeDirectory: string, store: LocalAgentStore) {
+  let eventStore: Promise<SqliteLocalAgentStore> | undefined
+  // SQLite's OS locks disappear on worker death. Never expire a live lease by age.
+  // A per-agent lock spans resume/send/stream/wait. The short catalog lock also
+  // covers ordinary SDK writes since 1.4.2 serializes NDJSON rewrites only in-process.
+  async function lock(name: string, wait = false): Promise<DatabaseSync> {
+    await mkdir(storeDirectory, { recursive: true })
+    const db = new DatabaseSync(join(storeDirectory, name + '.lock'))
+    const deadline = Date.now() + 15_000
+    for (;;) {
       try {
-        process.kill(owner.pid, 0)
-        return false
-      } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' }
+        db.exec('BEGIN IMMEDIATE')
+        return db
+      } catch (error) {
+        if ((error as { errcode?: number }).errcode !== 5 || !wait || Date.now() >= deadline) {
+          db.close()
+          throw new GrokBuildRunError(wait ? 'Grok Build could not lock the SDK store.' : 'Grok Build session is busy or locked.')
+        }
+        await delay(25)
+      }
     }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
   }
-  return legacyOwnerExcluded(createdAt)
-}
 
-// Caller holds the agent lease. Match SDK cancelRun's terminal transition,
-// writing the run first so even an interrupted repair unblocks createFollowUpRun.
-async function reconcile(agentId: string): Promise<boolean> {
-  return catalog(async () => {
-    const agent = await store.agents.get({ agentId })
-    if (!agent || agent.agentId !== agentId || !agent.activeRunId || !['running', 'idle'].includes(agent.status)) return false
-    const run = await store.runs.get({ agentId, runId: agent.activeRunId })
-    if (!run || run.agentId !== agentId || run.runId !== agent.activeRunId || run.endedAt != null ||
-      !['running', 'queued'].includes(run.status) || !await ownerGone(agentId, run.runId, run.createdAt)) return false
-    const now = Date.now()
-    await store.runs.update({ run: { ...run, status: 'cancelled', updatedAt: now, endedAt: now } })
-    await store.agents.update({ agent: { ...agent, status: 'idle', activeRunId: null, updatedAt: now } })
-    return true
-  })
+  async function catalog<T>(action: () => Promise<T>): Promise<T> {
+    const db = await lock('catalog', true)
+    try { return await action() } finally { db.close() }
+  }
+
+  // SDK 1.4.2 awaits appendRunMessage for every text/thinking/tool update.
+  // JsonlLocalAgentStore.append rewrites all historical events on each call.
+  // Keep the existing agent, run and checkpoint formats, but index new streams
+  // by (runId, seq) in the SDK's SQLite log. A follow-up always gets a new runId.
+  function openEventStore() {
+    eventStore ??= import('@cursor/sdk/sqlite').then(({ SqliteLocalAgentStore }) =>
+      SqliteLocalAgentStore.open({ workspaceRef: profile, stateRoot: join(storeDirectory, 'events') }),
+    ).catch(() => {
+      eventStore = undefined
+      throw new GrokBuildRunError('Grok Build could not open the SDK event log.')
+    })
+    return eventStore
+  }
+
+  function sharedStore(raw: LocalAgentStore): LocalAgentStore {
+    const { agents, runs } = raw
+    return {
+      checkpoints: {
+        get: input => raw.checkpoints.get(input),
+        list: input => raw.checkpoints.list(input),
+        create: input => catalog(() => raw.checkpoints.create(input)),
+        update: input => catalog(() => raw.checkpoints.update(input)),
+        delete: input => catalog(() => raw.checkpoints.delete(input)),
+      },
+      runEvents: {
+        append: async (input) => (await openEventStore()).runEvents.append(input),
+        async list(input) {
+          const events = (await openEventStore()).runEvents
+          const page = await events.list(input)
+          if (page.items.length) return page
+          // An empty tail of a new stream must not trigger a legacy file scan.
+          if (input.afterOffset && (await events.list({ runId: input.runId, limit: 1 })).items.length) return page
+          return raw.runEvents.list(input)
+        },
+        async delete(input) {
+          await (await openEventStore()).runEvents.delete(input)
+          await catalog(() => raw.runEvents.delete(input))
+        },
+      },
+      agents: {
+        get: (input) => agents.get(input), list: (input) => agents.list(input),
+        create: (input) => catalog(() => agents.create(input)),
+        update: (input) => catalog(() => agents.update(input)),
+        delete: (input) => catalog(() => agents.delete(input)),
+      },
+      runs: {
+        get: (input) => runs.get(input), list: (input) => runs.list(input),
+        create: (input) => catalog(async () => {
+          const { agentId, runId } = input.run
+          // The SDK has no owner field. Publish the owner before the new run
+          // can become active, keeping one small record per local session.
+          if (localId.test(agentId)) {
+            await writeFile(join(storeDirectory, agentId + '.owner'), JSON.stringify({
+              runId, pid: process.pid, host: hostname(),
+            }), { mode: 0o600 })
+          }
+          return runs.create(input)
+        }),
+        update: (input) => catalog(() => runs.update(input)),
+        delete: (input) => catalog(() => runs.delete(input)),
+      },
+    }
+  }
+
+  // Older AIO workers don't hold leases. The Windows-only credential provider
+  // launches them as Node processes. Fail closed if another possible owner was
+  // alive when this run was created, or if process inspection is unavailable.
+  async function legacyOwnerExcluded(createdAt: number): Promise<boolean> {
+    if (process.platform !== 'win32' || !Number.isSafeInteger(createdAt) || createdAt <= 0) return false
+    const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const script = `$ErrorActionPreference='Stop'
+      $owners = Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
+        $_.ProcessId -ne ${process.pid} -and (!$_.CommandLine -or $_.CommandLine -like '*grok-build-worker.cjs*') -and
+        (!$_.CreationDate -or ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() -le ${createdAt})
+      }
+      if (!$owners) { 'clear' }`
+    try {
+      const { stdout } = await promisify(execFile)(powershell, ['-NoProfile', '-NonInteractive', '-Command', script],
+        { windowsHide: true, timeout: 8_000 })
+      return stdout.trim() === 'clear'
+    } catch { return false }
+  }
+
+  async function ownerGone(agentId: string, runId: string, createdAt: number): Promise<boolean> {
+    try {
+      const owner = JSON.parse(await readFile(join(storeDirectory, agentId + '.owner'), 'utf8'))
+      if (owner.runId === runId) {
+        if (owner.host !== hostname() || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false
+        // The caller holds this agent's exclusive lease, so a previous turn in
+        // this worker cannot still be consuming the run.
+        if (owner.pid === process.pid) return true
+        try {
+          process.kill(owner.pid, 0)
+          return false
+        } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
+    }
+    return legacyOwnerExcluded(createdAt)
+  }
+
+  // Caller holds the agent lease. Match SDK cancelRun's terminal transition,
+  // writing the run first so even an interrupted repair unblocks createFollowUpRun.
+  async function reconcile(agentId: string): Promise<boolean> {
+    return catalog(async () => {
+      const agent = await store.agents.get({ agentId })
+      if (!agent || agent.agentId !== agentId || !agent.activeRunId || !['running', 'idle'].includes(agent.status)) return false
+      const run = await store.runs.get({ agentId, runId: agent.activeRunId })
+      if (!run || run.agentId !== agentId || run.runId !== agent.activeRunId || run.endedAt != null ||
+        !['running', 'queued'].includes(run.status) || !await ownerGone(agentId, run.runId, run.createdAt)) return false
+      const now = Date.now()
+      await store.runs.update({ run: { ...run, status: 'cancelled', updatedAt: now, endedAt: now } })
+      await store.agents.update({ agent: { ...agent, status: 'idle', activeRunId: null, updatedAt: now } })
+      return true
+    })
+  }
+
+  return {
+    lock, reconcile, openEventStore, store: sharedStore(store),
+    async dispose() {
+      if (eventStore) await (await eventStore).dispose()
+      eventStore = undefined
+    },
+  }
 }
 
 async function loadSdk(): Promise<Sdk> {
-  sdk ??= import('@cursor/sdk').then((value: Sdk) => {
-    store = new value.JsonlLocalAgentStore(storeDirectory)
-    value.Cursor.configure({ local: { store: sharedStore(store) } })
-    return value
-  }).catch(() => {
+  sdk ??= import('@cursor/sdk').catch(() => {
     sdk = undefined
     throw new GrokBuildRunError('The packaged Grok Build SDK could not be loaded.')
   })
@@ -261,31 +273,50 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
   const cwd = await realpath(turn.cwd)
   const identity = credential.userId === undefined ? `key:${credential.apiKey}` : `user:${credential.userId}`
   const account = createHash('sha256').update(identity).digest('hex')
-  const binding = JSON.stringify({ cwd: process.platform === 'win32' ? cwd.toLowerCase() : cwd, account })
+  const binding = { cwd: process.platform === 'win32' ? cwd.toLowerCase() : cwd, account }
   const stateDirectory = join(profile, 'grok-build-sessions')
-  if (turn.nativeId && (!localId.test(turn.nativeId) ||
-    await readFile(join(stateDirectory, `${turn.nativeId}.json`), 'utf8').catch(() => '') !== binding)) {
-    throw new GrokBuildRunError('The Grok Build session belongs to a different account or working directory.')
+  if (turn.nativeId?.startsWith('claude-')) {
+    throw new GrokBuildRunError('This Claude Code session cannot resume in Grok Build. Start a new Grok Build session.')
   }
-  const { Agent } = await loadSdk()
-  // Fail before dispatch if the log cannot open. The SDK swallows append errors.
-  await openEventStore()
-  signal.throwIfAborted()
+  let storeId: string | undefined
+  if (turn.nativeId) {
+    try {
+      if (!localId.test(turn.nativeId)) throw new Error()
+      const saved = JSON.parse(await readFile(join(stateDirectory, turn.nativeId + '.json'), 'utf8'))
+      if (saved.cwd !== binding.cwd || saved.account !== account) throw new Error()
+      if (saved.version === 1 && typeof saved.storeId === 'string' && /^[a-f0-9]{32}$/.test(saved.storeId)) {
+        storeId = saved.storeId
+      } else if (saved.version !== undefined || saved.storeId !== undefined) throw new Error()
+    } catch {
+      throw new GrokBuildRunError('The Grok Build session belongs to a different account or working directory.')
+    }
+  } else {
+    storeId = randomUUID().replaceAll('-', '')
+  }
+  const { Agent, JsonlLocalAgentStore } = await loadSdk()
+  const directory = storeId ? join(storeRoot, 'sessions', storeId) : storeRoot
+  const storage = storeId ? sessionStorageFor(directory, new JsonlLocalAgentStore(directory))
+    : (legacy ??= sessionStorageFor(storeRoot, new JsonlLocalAgentStore(storeRoot)))
+  const { lock, reconcile } = storage
+  let published = Boolean(turn.nativeId)
   const model = { id: turn.model ?? 'grok-4.7' }
   // AIO has authorized the session directory. The provider uses the SDK's
   // full-access mode with built-in tools and without ambient MCP servers.
   const options: AgentOptions = {
     apiKey: credential.apiKey,
     model,
-    local: { cwd, sandboxOptions: { enabled: false }, settingSources: [] },
+    local: { cwd, store: storage.store, sandboxOptions: { enabled: false }, settingSources: [] },
     mcpServers: {},
   }
   let agent: SDKAgent | undefined
   let lease: DatabaseSync | undefined
   let stage = 'preparing the local session'
   try {
+    // Open before dispatch because the SDK swallows append failures.
+    if (turn.nativeId) lease = await lock(turn.nativeId)
+    await storage.openEventStore()
+    signal.throwIfAborted()
     if (turn.nativeId) {
-      lease = await lock(turn.nativeId)
       await reconcile(turn.nativeId)
       signal.throwIfAborted()
       stage = 'resuming the session'
@@ -301,7 +332,8 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (!turn.nativeId) {
       lease = await lock(agent.agentId)
       await mkdir(stateDirectory, { recursive: true })
-      await writeFile(join(stateDirectory, `${agent.agentId}.json`), binding, { flag: 'wx', mode: 0o600 })
+      await writeFile(join(stateDirectory, `${agent.agentId}.json`), JSON.stringify({ ...binding, version: 1, storeId }), { flag: 'wx', mode: 0o600 })
+      published = true
     }
     send(id, 'native', agent.agentId)
     signal.throwIfAborted()
@@ -320,13 +352,19 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (pending) pending.run = run
     signal.throwIfAborted()
     send(id, 'ready')
+    let failureMessage = ''
+    let streamModel: string | undefined
+    const exactClaude = model.id === 'claude-opus-5-6' || model.id === 'claude-sonnet-5-6'
     let partial = ''
     let replyBytes = 0
     const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
     stage = 'reading SDK events'
     for await (const event of run.stream()) {
       if (signal.aborted) break
-      if (event.type === 'usage' && event.run_id === run.id && event.agent_id === agent.agentId && event.usage) {
+      if (exactClaude && event.type === 'system' && event.agent_id === agent.agentId && event.run_id === run.id && event.model) {
+        streamModel = event.model.id
+        if (streamModel !== model.id) throw new GrokBuildRunError('Grok Build selected a different model than ' + model.id + '.')
+      } else if (event.type === 'usage' && event.run_id === run.id && event.agent_id === agent.agentId && event.usage) {
         for (const key of Object.keys(totals) as (keyof typeof totals)[]) {
           const count = event.usage[key] ?? 0
           totals[key] += Number.isSafeInteger(count) && count >= 0 ? count : Number.NaN
@@ -345,6 +383,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
       } else if (event.type === 'status') {
         const status = event.status === 'FINISHED' ? 'completed' : event.status === 'CANCELLED' ? 'interrupted'
           : event.status === 'ERROR' || event.status === 'EXPIRED' ? 'failed' : 'running'
+        if (status === 'failed' && event.message) failureMessage = event.message
         const name = diagnosticLine(event.message ?? '', credential.apiKey) || 'Grok Build ' + event.status.toLowerCase()
         send(id, 'activity', { type: 'upsert', activity: { id: run.id + ':status', kind: 'tool', name, status } })
       } else if (event.type === 'tool_call') {
@@ -355,7 +394,19 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     stage = 'waiting for the result'
     const result = await run.wait()
     if (signal.aborted || result.status === 'cancelled') throw new GrokBuildRunError('Grok Build run cancelled.')
-    if (result.status !== 'finished') throw new GrokBuildRunError(sdkExecutionFailure(stage, result.error, credential.apiKey))
+    if (result.status !== 'finished') {
+      const error = result.error ?? run.error
+      const persisted = !error?.message && !failureMessage
+        ? await storage.store.runs.get({ agentId: agent.agentId, runId: run.id }).catch(() => null) : null
+      const reason = failureMessage || persisted?.error || `Run ended with status ${result.status} for ${model.id}`
+      throw new GrokBuildRunError(sdkExecutionFailure(stage, error, credential.apiKey, reason))
+    }
+    // Check only successful runs so provider errors retain their original cause.
+    if (exactClaude) {
+      const reported = [result.model?.id, run.model?.id, streamModel].filter(id => id !== undefined)
+      if (!reported.length) throw new GrokBuildRunError('Grok Build did not confirm the requested model ' + model.id + '.')
+      if (reported.some(id => id !== model.id)) throw new GrokBuildRunError('Grok Build returned a different model than ' + model.id + '.')
+    }
     if (result.result && Buffer.byteLength(result.result) > MAX_REPLY_BYTES) throw new GrokBuildRunError('Grok Build reply exceeded the output limit.')
     // The result and handle are cumulative snapshots of the same turns.
     const usage = result.usage ?? run.usage ?? totals
@@ -368,7 +419,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
       }).catch(() => undefined)
     }
     const text = result.result || partial
-    return { nativeId: agent.agentId, text, finalText: text }
+    return { nativeId: agent.agentId, text, finalText: text, ...(exactClaude ? { actualModel: model.id } : {}) }
   } catch (error) {
     const run = runs.get(id)?.run
     if (run?.status === 'running') await run.cancel().catch(() => undefined)
@@ -379,7 +430,15 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (error instanceof GrokBuildRunError || stage === 'preparing the local session') throw error
     throw new GrokBuildRunError(sdkExecutionFailure(stage, error, credential.apiKey))
   } finally {
-    try { agent?.close() } finally { lease?.close() }
+    try {
+      agent?.close()
+    } finally {
+      try {
+        if (storeId) await storage.dispose().catch(() => undefined)
+      } finally { lease?.close() }
+      // Only an unpublished, newly allocated store can be discarded.
+      if (storeId && !published) await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined)
+    }
   }
 }
 
@@ -423,9 +482,9 @@ async function handle(request: WorkerRequest): Promise<unknown> {
       try {
         login?.controller.abort()
         await Promise.all([login?.done, stopRuns()])
-        if (request.method === 'close' && eventStore) {
-          await (await eventStore).dispose()
-          eventStore = undefined
+        if (request.method === 'close' && legacy) {
+          await legacy.dispose()
+          legacy = undefined
         }
         if (request.method === 'logout') await credentials.clear()
         return { status: 'logged-out' }
