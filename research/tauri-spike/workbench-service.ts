@@ -850,7 +850,9 @@ async function projectHistoryScope(context: ServiceContext, value: unknown) {
   const restoreBot = <T extends import('../../src/types/api').HeadlessSessionSummary>(session: T) =>
     restoreIndexedBotSession(context.botConversations, session, grants.get(resolve(session.cwd))
       ?? (isWorktreeHistoryCwd(historyDirectories, session.cwd) ? null : projectId))
-  return { projectId, ownsCwd, restoreBot, catalogRoots: [...roots.map(({ root }) => root), ...historyDirectories] }
+  const historyLinks = () => context.coding.worktreeHistoryLinks(project.folders,
+    managed.filter(tree => tree.role === 'bot' && !tree.trash && !tree.released && tree.status !== 'missing'))
+  return { projectId, ownsCwd, restoreBot, historyLinks, catalogRoots: [...roots.map(({ root }) => root), ...historyDirectories] }
 }
 
 type OmpHistoryScope = HistoryScope & { restoreBot?: Awaited<ReturnType<typeof projectHistoryScope>>['restoreBot'] }
@@ -1596,13 +1598,34 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     }
     case 'headless:steer': return context.headless.steer(first, second, third, fourth)
     case 'headless:offer-bot-input': return context.headless.offerBotInput(first, second, third)
-    case 'headless:list-sessions':
-      return listProjectHeadlessSessions(context, await projectHistoryScope(context, first), second === 'recent')
+    case 'headless:list-sessions': {
+      const scope = await projectHistoryScope(context, first)
+      const rows = await listProjectHeadlessSessions(context, scope, second === 'recent')
+      const links = await scope.historyLinks()
+      const visible = new Set(rows.map(row => row.id))
+      return rows.filter(row => {
+        const target = row.id.startsWith('coding:') && links.get(row.id.slice(7))
+        return !target || !visible.has('coding:' + target)
+      })
+    }
     case 'headless:read-session': {
       const scope = await projectHistoryScope(context, first)
       const id = requireString(second, 'headless session id', { min: 1, max: 136 })
       const before = third === undefined ? undefined : requireString(third, 'headless history cursor', { min: 1, max: 64 })
-      return readProjectHeadlessSession(context, scope, id, before)
+      if (!id.startsWith('coding:')) return readProjectHeadlessSession(context, scope, id, before)
+      const links = await scope.historyLinks()
+      const source = [...links].find(([, target]) => target === id.slice(7))?.[0]
+      const parentPage = before?.startsWith('origin:')
+      if (parentPage && !source) return null
+      const current = await readProjectHeadlessSession(context, scope, id, parentPage ? undefined : before)
+      if (!current || !source) return current
+      // Both transcripts pass the original directory checks. Keep the target identity for all pages.
+      if (!parentPage) return current.olderCursor ? current : { ...current, olderCursor: 'origin:' }
+      const cursor = before?.slice(7) || undefined
+      const prior = await readProjectHeadlessSession(context, scope, 'coding:' + source, cursor)
+      if (!prior || prior.pluginId !== current.pluginId || prior.role !== 'bot') return null
+      return { ...current, messages: cursor ? prior.messages : prior.messages.slice(0, -2),
+        olderCursor: prior.olderCursor ? 'origin:' + prior.olderCursor : undefined }
     }
     case 'headless:project-bot-defaults':
     case 'headless:decide-project-approval': {

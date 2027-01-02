@@ -507,6 +507,44 @@ export class CodingCliService {
     }
   }
 
+  // Presentation only. Never use a source resume token or Bot capability in a worktree.
+  async worktreeHistoryLinks(folders: readonly string[], trees: readonly { cwd: string; createdAt: string }[]) {
+    const links = new Map<string, string>()
+    if (!trees.length) return links
+    await this.restore()
+    const sessions = [...this.sessions.values()].filter(s => s.role === 'bot' && s.nativeId && !s.archivedMessageCount)
+    const sources = sessions.filter(s => folders.includes(s.cwd) && s.status === 'idle'
+      && s.messages.at(-2)?.role === 'user' && s.messages.at(-1)?.role === 'assistant'
+      && /^AIO_REQUEST_WORKTREE(?: \S+)?$/u.test(s.messages.at(-1)!.text.trim()))
+    if (!sources.length) return links
+    const used = new Set<string>()
+    for (const tree of trees) {
+      const created = Date.parse(tree.createdAt)
+      const candidates = sessions.filter(s => s.cwd === tree.cwd && s.status !== 'failed' && s.status !== 'cancelled'
+        && s.messages[0]?.role === 'user' && s.messages[0].text.split('\n\nUser task:\n', 1)[0].includes('AIO_REPLACE_WORKTREE')
+        && (s.messages[0].timestamp ?? 0) >= created && (s.messages[0].timestamp ?? 0) <= created + 120_000)
+      for (const target of candidates) {
+        const prompt = visibleHeadlessPrompt(target.messages[0].text).trim()
+        if (!prompt) continue
+        const matches = sources.filter(source => {
+          const ended = source.messages.at(-1)?.timestamp ?? Date.parse(source.updatedAt ?? '')
+          const input = source.messages.at(-2)!
+          return input.text.split('\n\nUser task:\n', 1)[0].includes('AIO_REQUEST_WORKTREE')
+            && JSON.stringify(input.imageRefs ?? []) === JSON.stringify(target.messages[0].imageRefs ?? [])
+            && source.provider === target.provider && created >= ended && created - ended <= 120_000
+            && visibleHeadlessPrompt(input.text).trim() === prompt
+        })
+        if (matches.length !== 1) continue
+        const source = matches[0]
+        // Similar concurrent replays are ambiguous. Leave every original visible.
+        if (used.has(source.id)) links.delete(source.id)
+        else links.set(source.id, target.id)
+        used.add(source.id)
+      }
+    }
+    return links
+  }
+
   async listHeadlessHistory(projectId: string, ownsCwd: (cwd: string) => Promise<boolean>, recentOnly = false): Promise<HeadlessSessionSummary[]> {
     await this.restore()
     const archived = new Map<string, HeadlessSessionSummary>()

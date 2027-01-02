@@ -10,6 +10,10 @@ export function isAioBotPrompt(text: string): boolean {
   return text.startsWith(BOT_INTRO)
 }
 
+export function isWorktreeControl(text: string): boolean {
+  return /^AIO_(?:REQUEST_WORKTREE(?: \S+)?|REPLACE_WORKTREE \S+)$/u.test(text.trim())
+}
+
 export function visibleHeadlessPrompt(text: string): string {
   const prompt = headlessTaskPrompt(text)
   return agentHandoffRequest(prompt) ?? botHandoffRequest(prompt) ?? prompt

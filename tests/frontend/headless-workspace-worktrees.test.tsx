@@ -1291,3 +1291,65 @@ it('keeps project folders and active worktree history writable', () => {
   expect(headlessHistoryWorktree(historyProject, '/other-folder', [], [], 'linux')).toEqual({ readOnly: false })
   expect(headlessHistoryWorktree(historyProject, removedCwd, [{ ...worktree, status: 'missing' }], [], 'linux')).toEqual({ readOnly: true, recoverable: true })
 })
+
+it('hides a saved worktree request and reuses the restored tab for the next isolation request', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = requestRun('codex')
+  const create = vi.fn(async () => ({ id: 'tree', projectId: 'isolated', cwd: '/tree', branch: 'topic' }))
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: { run }, projects: { createAgentWorktree: create },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession({
+      id: 'coding:previous', pluginId: 'codex', projectId: 'source', cwd: '/source', role: 'bot', resume: 'previous',
+      title: 'previous', updatedAt: new Date().toISOString(), botConversationId: 'old-bot',
+      messages: [{ role: 'user', text: 'edit' }, { role: 'assistant', text: 'AIO_REQUEST_WORKTREE' }],
+    }, '/source', 'source') })
+    expect(container.textContent).not.toContain('AIO_REQUEST_WORKTREE')
+    expect(create).not.toHaveBeenCalled()
+    await submitPrompt(container, 'continue')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(create).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][0]).toMatchObject({ worktreeMode: 'optional', resume: 'previous' })
+    expect(run.mock.calls[1][0]).toMatchObject({ cwd: '/tree', worktreeMode: 'managed' })
+    expect(run.mock.calls[1][0].resume).toBeUndefined()
+    expect(container.querySelectorAll('.headless-workspace-tab__close')).toHaveLength(1)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('opens the exact Codex and OMP histories sharing a Bot and worktree in either order', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    for (const pluginId of ['codex', 'omp', 'codex', 'omp'] as const) {
+      const session: HeadlessSession = {
+        id: pluginId + ':history', pluginId, projectId: 'grant', cwd: '/tree', role: 'bot',
+        resume: 'resume-' + pluginId, botConversationId: 'shared', updatedAt: new Date().toISOString(),
+        title: pluginId, messages: [{ role: 'user', text: 'history for ' + pluginId }],
+      }
+      await act(async () => { ref.current!.restoreSession(session, '/source', 'source', 'tree') })
+      const page = container.querySelector('[data-headless-tab]:not([hidden])')
+      expect(page?.textContent).toContain('history for ' + pluginId)
+      expect(page?.getAttribute('data-headless-tab')).toBe('history-' + session.id)
+    }
+    expect(run).not.toHaveBeenCalled()
+    expect(container.querySelectorAll('.headless-workspace-tab__close')).toHaveLength(2)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})

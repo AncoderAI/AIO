@@ -450,3 +450,52 @@ it.each(['trash', 'released'])('rechecks %s protection after a delayed session r
     expect(container.querySelector('[data-headless-tab="history-tree"]:not([hidden]) [data-archive]')).not.toBeNull()
   })
 })
+
+it('shows a cold transcript before the second worktree check and never enables input early', async () => {
+  await withTabs(async container => {
+    const item = { ...summary, id: 'tree-session', cwd: '/isolated' }
+    const wait = deferred<AgentWorktreeTrashEntry[]>()
+    const trash = vi.fn().mockResolvedValueOnce([]).mockReturnValueOnce(wait.promise)
+    Object.assign(window.prime!.projects, {
+      listTrashedAgentWorktrees: trash,
+      listAgentWorktrees: async () => [{ id: 'tree', projectId: 'grant', cwd: item.cwd }],
+    })
+    vi.mocked(window.prime!.headless!.readSession!).mockResolvedValueOnce({
+      ...item, messages: [{ role: 'assistant', text: 'Readable while checking' }],
+    })
+    let opening!: Promise<void>
+    await act(async () => { opening = openHistory(item) })
+    expect(trash).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('.headless-history-preview')?.textContent).toContain('Readable while checking')
+    expect(container.querySelector('.headless-history-loading')).toBeNull()
+    expect(container.querySelector('.headless-history-content')?.hasAttribute('inert')).toBe(true)
+    await act(async () => { wait.resolve([]); await opening })
+    expect(container.querySelector('.headless-history-preview')).toBeNull()
+    expect(visibleTab(container)?.querySelector('textarea')?.disabled).toBe(false)
+  })
+})
+
+it('expires a stuck history check, retries and ignores the late first reply', async () => {
+  await withTabs(async container => {
+    const first = deferred<import('../../src/types/api').HeadlessSession>()
+    const read = vi.mocked(window.prime!.headless!.readSession!)
+    read.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ ...summary, messages: [] })
+    vi.useFakeTimers()
+    try {
+      let opening!: Promise<void>
+      await act(async () => { opening = openHistory(summary) })
+      await act(async () => { vi.advanceTimersByTime(15_000) })
+      const retry = container.querySelector<HTMLButtonElement>('.headless-history-preview button')
+      expect(retry?.textContent).toBe('Retry')
+      await act(async () => { retry!.click() })
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(container.querySelector('.headless-history-preview')).toBeNull()
+      await act(async () => {
+        first.resolve({ ...summary, messages: [{ role: 'assistant', text: 'Late reply' }] })
+        await opening
+      })
+      expect(container.querySelector('.headless-history-preview')).toBeNull()
+      expect(highlighted(container)).toBe(summary.id)
+    } finally { vi.useRealTimers() }
+  })
+})

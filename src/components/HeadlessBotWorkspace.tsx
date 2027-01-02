@@ -34,6 +34,7 @@ import { useI18n } from '@/lib/i18n'
 import { projectBotConversationId, type ProjectBotOverviewItem, projectBotResultRows } from '@/lib/project-bot'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { base64FromBuffer, isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
+import { isWorktreeControl } from '@/lib/headlessPrompt'
 import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction, PromptImage, SkillRecord } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
@@ -89,7 +90,7 @@ function isDraftImage(image: MessageImage): image is DraftImage {
 }
 
 function restoredMessages(messages: HeadlessSession['messages'], provider: HeadlessProvider, bot: boolean): HeadlessBotMessage[] {
-  return messages.map((message, messageIndex) => {
+  return messages.filter(message => !bot || message.role !== 'assistant' || !isWorktreeControl(message.text)).map((message, messageIndex) => {
     const { images, ...content } = message
     const request = message.role === 'user' ? (bot ? botHandoffRequest : agentHandoffRequest)(content.text) : undefined
     return {
@@ -826,7 +827,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // broader made every composer in a project wait for an unrelated turn.
   const ownsJob = useStableCallback((job: HeadlessJob): boolean => {
     if (job.projectId !== undefined && job.projectId !== projectId) return false
-    if (projectBot && job.pluginId !== choice) return false
+    if (job.pluginId !== choice) return false
     const knownJob = scope?.job?.id === job.id || scope?.restoredJobId === job.id || scope?.adoptedJobId === job.id
     if (role === 'bot') {
       if (handoff && (switchingProvider || job.pluginId !== choice)) return false
@@ -838,7 +839,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
       return knownJob || Boolean(conversationId && job.requestedBotConversationId === conversationId)
     }
-    if (job.role === 'bot' || job.pluginId !== choice) return false
+    if (job.role === 'bot') return false
     if (job.cwd && cwd && !sameCwd(job.cwd, cwd)) return false
     if (scope?.resume && job.resume) return job.resume === scope.resume
     // Before a provider assigns its resume token, only the renderer that

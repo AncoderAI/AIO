@@ -505,7 +505,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       entry.target = target
       if (closingTabs.current.has(key)) throw new Error('The Bot workspace is closing')
       updateTab(scope, tab.id, {
-        lazyWorktree: undefined, resume: undefined, initialSession: undefined,
+        lazyWorktree: undefined, resume: undefined, initialSession: undefined, detachedHistory: true,
         projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
         sourceBranch: target.createdFrom, createdFrom: target.createdFrom,
       })
@@ -672,14 +672,23 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       return true
     }
     const key = scopeKey(ownerProjectId, projectCwd)!
+    const lazyWorktree = session.role === 'bot' && !readOnly && !worktreeId
+      && session.projectId === ownerProjectId && session.cwd === projectCwd
     if (!readOnly && (worktreeId ? unavailableWorktrees.current.has(worktreeId)
       : Array.from(unavailableWorktrees.current.values()).some((tree) => tree.ownerProjectId === ownerProjectId && tree.cwd === session.cwd))) return false
     const restore = () => setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
-      const existing = scope.tabs.find((tab) => historyId(tab) === session.id)
+      // Different providers can share a Bot owner after handoff. The owner alone
+      // must never select another provider's transcript or overwrite its draft.
+      const existing = scope.tabs.find((tab) => tab.provider === session.pluginId && historyId(tab) === session.id)
         ?? scope.tabs.find((tab) => !readOnly && !tab.readOnly && session.role === 'bot' && tab.role === 'bot'
+          && tab.provider === session.pluginId && !tab.handoffPendingResume && !historyId(tab)
+          && tab.projectId === session.projectId && tab.cwd === session.cwd
+          && (!tab.resume || tab.resume === session.resume)
           && session.botConversationId && tab.botConversationId === session.botConversationId)
-        ?? scope.tabs.find((tab) => !historyId(tab) && tab.provider === session.pluginId && tab.role === session.role
+        ?? scope.tabs.find((tab) => !historyId(tab) && !tab.handoffPendingResume && tab.provider === session.pluginId && tab.role === session.role
+          && tab.ownerProjectId === ownerProjectId && tab.cwd === session.cwd
+          && (!session.botConversationId || !tab.botConversationId || tab.botConversationId === session.botConversationId)
           && (session.resume ? tab.resume === session.resume : !tab.resume && worktreeId && tab.worktreeId === worktreeId))
       // A reused path cannot establish identity. Keep downgraded workspaces mounted for drafts and jobs.
       if (existing && (readOnly || existing.readOnly || (existing.worktreeId && !matchesWorktree(existing, session, worktreeId)))) {
@@ -699,6 +708,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         }
         const hydrated: HeadlessWorkspaceTab = {
           ...existing,
+          lazyWorktree: lazyWorktree || undefined,
           needsValidation: undefined,
           hydrationError: undefined,
           initialSession: session,
@@ -725,6 +735,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         role: session.role,
         botConversationId: session.botConversationId ?? (session.role === 'bot' ? session.id : undefined),
         ordinal: 0,
+        lazyWorktree: lazyWorktree || undefined,
         running: false,
         initialSession: session,
         submitted: true,
@@ -1047,9 +1058,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     onNavigate?.((owner, summary) => {
       if (closing.ownerProjectId !== owner) return false
       if (!summary) return isProjectBot(closing, owner)
-      const exact = scopesRef.current[scopeKeyValue]?.tabs.find((tab) => historyId(tab) === summary.id)
+      const exact = scopesRef.current[scopeKeyValue]?.tabs.find((tab) => tab.provider === summary.pluginId && historyId(tab) === summary.id)
       if (exact) return exact.id === id
-      if (summary.role === 'bot' && summary.botConversationId && closing.botConversationId === summary.botConversationId) return true
+      if (!historyId(closing) && closing.provider === summary.pluginId && closing.cwd === summary.cwd
+        && summary.role === 'bot' && summary.botConversationId && closing.botConversationId === summary.botConversationId
+        && (!closing.resume || closing.resume === summary.resume)) return true
       return !historyId(closing) && closing.provider === summary.pluginId && closing.role === summary.role
         && (summary.resume ? closing.resume === summary.resume : !closing.resume && !!closing.worktreeId && closing.cwd !== closing.sourceCwd && closing.cwd === summary.cwd)
     })

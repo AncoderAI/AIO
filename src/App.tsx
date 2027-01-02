@@ -35,6 +35,7 @@ import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
 import { errorMessage, isNotGitRepository, isWorktreeBaseUnavailable } from '@/lib/errors'
 import { transcriptFileTarget, type FilePreviewLink, type FilePreviewRequest } from '@/lib/file-preview-link'
+import { isWorktreeControl, visibleHeadlessPrompt } from '@/lib/headlessPrompt'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
 import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, headlessHistoryWorktree, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
@@ -206,7 +207,7 @@ export default function App() {
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
   const historyOpenRequest = useRef<{ projectId: string; generation: number; summary?: HeadlessSessionSummary } | undefined>(undefined)
-  const [pendingHistory, setPendingHistory] = useState<{ summary: HeadlessSessionSummary; generation: number; preview?: HeadlessSession }>()
+  const [pendingHistory, setPendingHistory] = useState<{ summary: HeadlessSessionSummary; generation: number; preview?: HeadlessSession; transcript?: HeadlessSession; timedOut?: boolean }>()
   const historyWorktrees = useRef(new Map<string, Promise<AgentWorktreeRecord[]>>())
   const historyTrash = useRef(new Map<string, Promise<AgentWorktreeTrashEntry[]>>())
   const cancelHistoryOpen = useCallback((matches?: (projectId: string, summary?: HeadlessSessionSummary) => boolean) => {
@@ -1533,7 +1534,7 @@ export default function App() {
     ...Object.values(backgroundSidebarSessions).flat(), ...sessions,
   ].map((session) => [session.id, session])).values()], [backgroundSidebarSessions, sessions])
   const currentHistory = pendingHistory?.generation === workspace.workspaceGeneration ? pendingHistory : undefined
-  const loadingHistory = currentHistory?.preview ? undefined : currentHistory?.summary
+  const loadingHistory = currentHistory?.preview && !currentHistory.timedOut ? undefined : currentHistory?.summary
   const openHeadlessHistory = useStableCallback(async (summary: HeadlessSessionSummary) => {
     const project = projects.find(({ id }) => id === summary.projectId)
     if (!project || !bridge?.headless?.readSession) return cancelHistoryOpen()
@@ -1546,6 +1547,13 @@ export default function App() {
     historyOpenRequest.current = request
     const isCurrent = () => historyOpenRequest.current === request && workspace.workspaceRef.current.generation === generation
     const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
+    const timeout = window.setTimeout(() => {
+      if (!isCurrent()) return
+      historyOpenRequest.current = undefined
+      historyWorktrees.current.clear()
+      historyTrash.current.clear()
+      setPendingHistory(current => current?.summary === summary ? { ...current, timedOut: true } : current)
+    }, 15_000)
     const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
     const reveal = () => {
       if (!inCurrentProject) void selectProject(project)
@@ -1570,8 +1578,14 @@ export default function App() {
       const checkTrash = () => shareHistoryCheck(historyTrash.current, project.id,
         () => bridge.projects.listTrashedAgentWorktrees?.() ?? Promise.resolve([]))
       let revision = trashRequest.current
+      const read = loaded ?? bridge.headless.readSession(project.id, summary.id).then(session => {
+        if (session && session.id === summary.id && session.cwd === summary.cwd && isCurrent()) {
+          setPendingHistory({ summary, generation, transcript: session })
+        }
+        return session
+      })
       const [restored, worktrees, trash] = await Promise.all([
-        loaded ?? bridge.headless.readSession(project.id, summary.id),
+        read,
         checkWorktrees(),
         summary.cwd !== project.primaryFolder ? checkTrash() : [],
       ])
@@ -1595,7 +1609,10 @@ export default function App() {
       if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified, !unverified && recoverable)) return
       reveal()
     } catch (error) { if (isCurrent()) reportError(error) }
-    finally { if (historyOpenRequest.current === request) cancelHistoryOpen() }
+    finally {
+      window.clearTimeout(timeout)
+      if (historyOpenRequest.current === request) cancelHistoryOpen()
+    }
   })
   const worktreeProjectNames = useMemo(() => new Map([...projectLibrary, ...projects].map((project) => [project.id, project.name])), [projectLibrary, projects])
   const restoreWorktreeTab = useStableCallback(async (entry: AgentWorktreeTrashEntry) => {
@@ -2082,7 +2099,25 @@ export default function App() {
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
                 headless={<>
-                  {loadingHistory && <div className="headless-history-loading" role="status">
+                  {currentHistory && (currentHistory.transcript || currentHistory.timedOut) ? <section className="headless-history-preview">
+                    <header>
+                      <strong>{currentHistory.summary.title}</strong>
+                      <span role="status">{currentHistory.timedOut
+                        ? (locale === 'zh-CN' ? '加载超时，请重试' : 'Loading timed out. Try again.')
+                        : (locale === 'zh-CN' ? '正在核验工作树，暂时只读' : 'Checking worktree. Read-only for now.')}</span>
+                      {currentHistory.timedOut && <button type="button" onClick={() => void openHeadlessHistory(currentHistory.summary)}>
+                        {locale === 'zh-CN' ? '重试' : 'Retry'}
+                      </button>}
+                      <button type="button" onClick={() => cancelHistoryOpen()}>{t('common.cancel')}</button>
+                    </header>
+                    <div className="scroll-area" ref={node => { if (node) node.scrollTop = node.scrollHeight }}>
+                      {currentHistory.transcript?.messages.slice(-24).map((message, index) => {
+                        if (message.role === 'assistant' && isWorktreeControl(message.text)) return null
+                        const text = message.role === 'user' ? visibleHeadlessPrompt(message.text) : message.text
+                        return text && <p key={index}>{text.slice(-4096)}</p>
+                      })}
+                    </div>
+                  </section> : loadingHistory && <div className="headless-history-loading" role="status">
                     <strong>{loadingHistory.title}</strong>
                     <span>{t('common.loading')}</span>
                     <button type="button" onClick={() => cancelHistoryOpen()}>{t('common.cancel')}</button>

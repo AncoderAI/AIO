@@ -61,6 +61,33 @@ describe('coding Bot session isolation', () => {
     }
   })
 
+  it('links only a unique matching Bot replay created in a new worktree', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-replay-'))
+    const file = join(cwd, 'coding.json')
+    const tree = { cwd: join(cwd, 'tree'), createdAt: new Date(3000).toISOString() }
+    const root = { id: 'old', cwd, nativeId: 'one', role: 'bot', status: 'idle', revision: 2, provider: 'codex',
+      messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nAIO_REQUEST_WORKTREE\n\nUser task:\nedit', timestamp: 1000 }, { role: 'assistant', text: 'AIO_REQUEST_WORKTREE', timestamp: 2000 }] }
+    const child = { ...root, id: 'new', nativeId: 'two', cwd: tree.cwd, messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nAIO_REPLACE_WORKTREE\n\nUser task:\nedit', timestamp: 4000 }] }
+    try {
+      for (const [rows, matches] of [
+        [[root, child], true], [[root, child, { ...child, id: 'other' }], false],
+        [[root, { ...child, provider: 'claude' }], false],
+        [[root, { ...child, status: 'failed' }], false],
+        [[root, { ...child, messages: [{ role: 'user', text: 'edit', timestamp: 4000 }] }], false],
+        [[root, { ...child, messages: [{ ...child.messages[0], imageRefs: [
+          { sha256: '1'.repeat(64), mimeType: 'image/png', byteLength: 12, bytes: 12 },
+        ] }] }], false],
+        [[root, { ...child, messages: [{ role: 'user', text: 'other', timestamp: 4000 }] }], false],
+      ] as const) {
+        await writeFile(file, JSON.stringify(rows))
+        const service = new CodingCliService(file, async path => path, () => {})
+        expect(await service.worktreeHistoryLinks([cwd], [tree])).toEqual(matches ? new Map([['old', 'new']]) : new Map())
+        expect(await service.worktreeHistoryLinks([], [tree])).toEqual(new Map())
+        await service.stopAll()
+      }
+    } finally { await rm(cwd, { recursive: true, force: true }) }
+  })
+
   it('hides Bot sessions and deltas from ordinary history while using an isolated runner', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-coding-bot-'))
     const cwd = join(directory, 'project')
