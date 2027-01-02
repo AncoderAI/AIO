@@ -91,6 +91,8 @@ export class OmpHeadlessExecution {
       check?.()
       return this.options.agents.startUnattended(
         { cwd, sessionPath: resume, ...(model ? { model } : {}) },
+        // The Tauri RPC adapter installs agent-safety.cjs on every launch.
+        // The headless process has no terminal to answer native approval prompts.
         'yolo',
         { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}), ...(configOverlayPath ? { configOverlayPath } : {}) },
       )

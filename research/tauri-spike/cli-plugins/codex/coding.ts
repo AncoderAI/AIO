@@ -1,3 +1,5 @@
+import { automaticApproval } from '../../platform/agent-review'
+import { agentEnvironment } from '../../platform/agent-safety'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { stat } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
@@ -443,15 +445,15 @@ class CodexRpcClient {
             threadId: turn.nativeId,
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: turn.onApproval ? 'on-request' : 'never',
-            sandbox: turn.onApproval ? 'workspace-write' : 'danger-full-access',
+            approvalPolicy: 'on-request',
+            sandbox: 'workspace-write',
             excludeTurns: true,
           }
         : {
             cwd: turn.cwd,
             model: turn.model,
-            approvalPolicy: turn.onApproval ? 'on-request' : 'never',
-            sandbox: turn.onApproval ? 'workspace-write' : 'danger-full-access',
+            approvalPolicy: 'on-request',
+            sandbox: 'workspace-write',
             ephemeral: false,
           },
       REQUEST_TIMEOUT_MS,
@@ -483,6 +485,11 @@ class CodexRpcClient {
     if (this.activeTurn) throw new CodexAdapterError('invalid-input', 'A Codex turn is already active')
     if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
     if (this.terminalError) throw this.terminalError
+    if (!turn.onApproval) {
+      const original = turn
+      turn = { ...original, onApproval: request => automaticApproval(request, original.cwd,
+        this.actualModel ?? original.model ?? 'gpt', original.signal) }
+    }
     this.activeTurn = turn
     if (turn.model) this.actualModel = turn.model
     this.deliveredText = ''
@@ -505,8 +512,8 @@ class CodexRpcClient {
       model: turn.model,
       effort: turn.codexReasoningEffort,
       cwd: turn.cwd,
-      approvalPolicy: turn.onApproval ? 'on-request' : 'never',
-      sandboxPolicy: turn.onApproval ? { type: 'workspaceWrite' } : { type: 'dangerFullAccess' },
+      approvalPolicy: 'on-request',
+      sandboxPolicy: { type: 'workspaceWrite', ...(turn.environment?.AIO_BOT_API_URL ? { networkAccess: true } : {}) },
       input: [
         { type: 'text', text: turn.prompt, text_elements: [] },
         ...(turn.images ?? []).map((image) => ({
@@ -940,10 +947,7 @@ async function requireDirectory(path: string): Promise<void> {
 }
 
 function sanitizedEnvironment(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  const environment = { ...process.env, ...extra }
-  delete environment.NODE_OPTIONS
-  delete environment.NODE_PATH
-  return environment
+  return agentEnvironment(process.env, extra)
 }
 
 function readString(value: unknown, path: string[]): string | undefined {

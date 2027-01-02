@@ -1,3 +1,4 @@
+import { agentSafetyArgs } from './platform/agent-safety'
 import { DatabaseSync } from 'node:sqlite'
 import { lstatSync as projectRootStat, readFileSync, realpathSync as projectRealpath, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { RootBudget } from './headless/root-budget'
@@ -87,8 +88,8 @@ import { projectContext } from './project-bot/context'
 import { initializeProject } from './project-bot/onboarding'
 import { instructions, metadataPath, projectPolicy, readProjectPolicy } from './project-bot/tools'
 import { trackReceipt } from './project-bot/tracking'
-import { ProjectApprovals, type NativeRequest } from './project-bot/approvals'
-import { overviewPage, projectIdForTaskOwner, ProjectResults, taskReceiptId } from './project-bot/results'
+import { ProjectApprovals } from './project-bot/approvals'
+import { overviewPage, projectIdForTaskOwner, ProjectResults } from './project-bot/results'
 import { ProjectDirectoryIsolation } from './project-bot/isolation'
 import { ProjectBotLifecycle } from './project-bot/lifecycle'
 import { ProjectBotControl } from './project-bot/control'
@@ -355,7 +356,8 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
-const BOT_COORDINATION = `Coordinate only. Delegate all execution, including investigation, implementation, review and testing, to named Agents even for small requests. Use host controls to orchestrate, monitor and accept results. Request concise evidence and blockers, keep logs and execution details with the Agent, and briefly summarize verified outcomes. If blocked, report the gap without doing the work yourself.
+const AGENT_ISOLATION = 'Use only the assigned workspace. Existing AIO windows, workbench services, WebViews and other processes belong to the user. Never stop or restart them, including for UI verification. Use isolated test profiles. If an existing instance or port conflicts, report the conflict instead of cleaning it up. Never perform destructive Git cleanup or delete another workspace.'
+const BOT_COORDINATION = `${AGENT_ISOLATION} Coordinate only. Delegate all execution, including investigation, implementation, review and testing, to named Agents even for small requests. Use host controls to orchestrate, monitor and accept results. Request concise evidence and blockers, keep logs and execution details with the Agent, and briefly summarize verified outcomes. If blocked, report the gap without doing the work yourself.
 For every user input, including later turns and live updates, match intent to task scope and receipts. Status alone requires zero dispatch. Resume the relevant session for related work, create a new named task for independent work. Never duplicate running work or replay input already delivered to the target executor.`
 const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. ${BOT_COORDINATION} Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}\n${nativeDispatchGuide}`
 const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
@@ -399,6 +401,7 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
   if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })
   const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh, model })
+  if (agent === 'omp' || agent === 'pi') launch.args.push(...agentSafetyArgs())
   const usesNode = agent === 'pi' && /\.[cm]?js$/i.test(executable)
   // Codex is the only CLI that ignores the WinINET proxy browsers use. Claude
   // Code and OMP talk to their own relays, which reset when sent abroad.
@@ -2376,7 +2379,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const agents = new TrackedAgentRpcManager(
     launchLedger,
     executable, (cwd) => authorizedCwd(context, cwd), (path) => sessions.requireSessionPath(path),
-    catalog, () => new Set(store.getSettings().ompDisabledProviders), OMP_RPC_ADAPTER,
+    catalog, () => new Set(store.getSettings().ompDisabledProviders), {
+      ...OMP_RPC_ADAPTER,
+      buildStartArgs: input => [...OMP_RPC_ADAPTER.buildStartArgs(input), ...agentSafetyArgs()],
+    },
     () => store.getSettings().ompApprovalMode === 'inherit' ? undefined : store.getSettings().ompApprovalMode,
   )
   const git = new GitService((cwd) => authorizedCwd(context, cwd))
@@ -2955,7 +2961,7 @@ async function main(): Promise<void> {
     return context.headlessCapacity.acquire({ ...request, ownerProjectId })
   }
   const namedTaskPrompt = (prompt: string, recoveryId?: string, projectOwned = false): string =>
-    `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}\n\nYou are the named execution Agent. Execute the assigned work directly. Do not recursively delegate it. Return concise evidence, blockers and any follow-up to the coordinator.${projectOwned ? ' Nested dispatch is unavailable.' : ''}`
+    `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}\n\nYou are the named execution Agent. ${AGENT_ISOLATION} Execute the assigned work directly. Do not recursively delegate it. Return concise evidence, blockers and any follow-up to the coordinator.${projectOwned ? ' Nested dispatch is unavailable.' : ''}`
   const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const { onDelta, onActivity, onProgress } = turn
     // The first progress event arms the named-task stall timer. Grok Build
@@ -2982,11 +2988,6 @@ async function main(): Promise<void> {
     if (receipt && (!coordinatorId || !projectId)) throw new Error('Project task owner unavailable')
     const input = {
       codexReasoningEffort: turn.codexReasoningEffort,
-      onApproval: receipt && coordinatorId && projectId && agent === 'codex' ? (native: NativeRequest) =>
-        projectApprovals.offer(coordinatorId, JSON.stringify([receipt.owner, receipt.task, receipt.generation]), native, () => {
-          projectActivity.record(coordinatorId, 'approval', taskReceiptId(receipt.owner, receipt.task), 'changed', randomUUID())
-          emit({ event: 'headless:bot-results-changed', payload: null })
-        }, { projectId, cwd: workspace }) : undefined,
       executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
       role: 'bot' as const, signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta, onActivity, onProgress,
     }

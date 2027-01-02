@@ -1,3 +1,4 @@
+import { agentEnvironment } from '../../platform/agent-safety'
 import { fork, type ChildProcess, type ForkOptions } from 'node:child_process'
 import { appendFileSync, mkdirSync, statSync, truncateSync } from 'node:fs'
 import { join } from 'node:path'
@@ -213,7 +214,7 @@ export class GrokBuildProvider {
 
   private spawnWorker(scopedEnvironment?: Record<string, string>): ChildProcess {
     if (this.closed) throw new Error('The Grok Build worker is closed.')
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => {
+    const env = Object.fromEntries(Object.entries(agentEnvironment(process.env)).filter(([name]) => {
       const key = name.toUpperCase()
       return !EXCLUDED_ENVIRONMENT.has(key) && !key.startsWith('AIO_BOT_')
     }))

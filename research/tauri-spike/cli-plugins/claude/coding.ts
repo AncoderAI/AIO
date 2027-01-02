@@ -1,3 +1,4 @@
+import { agentEnvironment, agentSafetyEntry } from '../../platform/agent-safety'
 import { parseClaudeCommand } from './command'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -100,9 +101,14 @@ async function botSettingsFile(): Promise<string | undefined> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
   }
-  if (!isRecord(settings.env) && Object.keys(settings).length === 0) return undefined
+  const entry = agentSafetyEntry()
+  if (!entry && !isRecord(settings.env) && Object.keys(settings).length === 0) return undefined
+  const hooks = entry ? { PreToolUse: [{
+    matcher: 'Bash|PowerShell|Write|Edit|MultiEdit',
+    hooks: [{ type: 'command', command: '"' + process.execPath.replaceAll('\\', '/') + '" "' + entry.replaceAll('\\', '/') + '" --claude-hook' }],
+  }] } : {}
   const path = join(tmpdir(), `aio-claude-bot-${randomUUID()}.json`)
-  await writeFile(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: 'utf8', mode: 0o600 })
+  await writeFile(path, JSON.stringify({ ...settings, hooks }), { encoding: 'utf8', mode: 0o600 })
   return path
 }
 
@@ -124,13 +130,15 @@ async function commandArgs(turn: CodingTurn, options?: ClaudeOptions): Promise<C
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
-    '--permission-mode', turn.diffReview ? 'dontAsk' : 'bypassPermissions', '--permission-prompts', 'none',
+    '--permission-mode', turn.diffReview ? 'dontAsk' : 'acceptEdits', '--permission-prompts', 'none',
     '--tools', tools, ...(turn.diffReview ? ['--no-session-persistence'] : ['--allowedTools', tools]),
+    '--disallowedTools', 'Bash(*Stop-Process*),Bash(*taskkill*),Bash(*.Kill*),Bash(*kill *),Bash(*killall*),Bash(*pkill*),Bash(*shutdown*),Bash(*git reset --hard*),Bash(*git clean -f*)',
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   ]
   let settingsFile: string | undefined
-  if (bot) {
-    args.push('--forward-subagent-text')
+  if (bot || (!turn.diffReview && agentSafetyEntry())) {
+    if (bot) args.push('--forward-subagent-text')
+    else if (!options?.nativeCommand) args.push('--disable-slash-commands')
     settingsFile = await botSettingsFile()
     if (settingsFile) args.push('--settings', settingsFile)
     else args.push('--settings', '{"hooks":{}}')
@@ -300,7 +308,7 @@ class ClaudeConnection {
     }
     turn.onProgress?.('connecting')
     const child = spawn(turn.executable, command.args, {
-      cwd: turn.cwd, env: safeChildEnvironment(turn.environment), shell: false, stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: turn.cwd, env: agentEnvironment(safeChildEnvironment(), { ...turn.environment, AIO_EXECUTION_MODEL: turn.model ?? 'claude-sonnet' }), shell: false, stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     })
     await new Promise<void>((resolveSpawn, reject) => {

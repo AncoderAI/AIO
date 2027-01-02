@@ -127,6 +127,12 @@ it('isolates SQLite event tails, deletes both logs and recovers abandoned runs i
       cwd: (await realpath(profile)).toLowerCase(), account: createHash('sha256').update('key:fixture').digest('hex'),
     }))
     expect(await request(1, agentId)).toMatchObject({ event: 'result', value: { text: 'answer', finalText: 'answer' } })
+    const guarded = resume.mock.calls[0][1].local as unknown as {
+      resourceProviderOptions: { shellCoreWrapper: unknown; writeFileMutationGuard: unknown }
+      subagentInherit: { resourceProviderOptions: unknown }
+    }
+    expect(guarded.resourceProviderOptions.shellCoreWrapper).toBeTypeOf('function')
+    expect(guarded.subagentInherit.resourceProviderOptions).toBe(guarded.resourceProviderOptions)
     const events = resume.mock.calls[0][1].local.store.runEvents
     for (let index = 0; index < 60; index++) {
       await events.append({ runId: 'new', eventType: index < 58 ? 'tool_call' : 'assistant', payload: { index } })

@@ -36,6 +36,7 @@ await stageGrokBuildRuntime()
 await buildMemory(local('sidecar/'))
 await esbuild.build({
   entryPoints: {
+    'agent-safety': local('platform/agent-safety-extension.cts'),
     'workbench-service': local('workbench-service.ts'),
     'usage-worker': local('usage/usage-worker.ts'),
     'gateway-usage': local('usage/gateway-preload.ts'),
@@ -53,6 +54,7 @@ await esbuild.build({
   format: 'cjs',
   define: {
     ...await readProjectDefines(),
+    AIO_AGENT_SAFETY_ENTRY: JSON.stringify('agent-safety.cjs'),
     AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
     AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),

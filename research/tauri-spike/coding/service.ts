@@ -2,7 +2,7 @@ import { predictionRequestId, visibleAnswer, visiblePrompt } from '../../../src/
 import { createHash, randomUUID } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, statfs, unlink, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSessionProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
@@ -978,7 +978,12 @@ export class CodingCliService {
       session.revision += 1
       session.updatedAt = new Date().toISOString()
       try { await this.persist() }
-      catch { session.error = 'AIO could not save this coding CLI session.'; session.status = 'failed' }
+      catch (error) {
+        session.error = (error as NodeJS.ErrnoException).code === 'ENOSPC'
+          ? 'AIO could not save this session because the disk is full. Check delivery before retrying.'
+          : 'AIO could not save this coding CLI session.'
+        session.status = 'failed'
+      }
       this.active.delete(session.id)
       // While streaming, delta indexes address the complete live snapshot.
       // Once finished, expose the same tail and archive cursor as coding:read.
@@ -1384,6 +1389,11 @@ export class CodingCliService {
   private persist(): Promise<void> {
     return this.enqueueWrite(async () => {
       const { data, displaced } = this.persistenceSnapshot()
+      // Do not start a second full snapshot if the volume cannot hold it.
+      const disk = await statfs(this.file).catch(() => undefined)
+      if (disk && disk.bsize > 0 && disk.bavail * disk.bsize < Buffer.byteLength(data)) {
+        throw Object.assign(new Error('AIO cannot save session history: insufficient free disk space. Free space and check delivery before retrying.'), { code: 'ENOSPC' })
+      }
       const pendingArchives = new Map([...this.pendingMessageArchives].map(([id, batches]) => [id, batches.slice()]))
       await this.archivePendingMessages(pendingArchives)
       await this.archiveSessions(displaced)

@@ -1,3 +1,5 @@
+import { needsReview, reviewOperation } from '../../platform/agent-review'
+import { createAgentGuard, safetyMessage } from '../../platform/agent-safety'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import type { AgentOptions, LocalAgentStore, Run, SDKAgent } from '@cursor/sdk'
@@ -300,12 +302,52 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
   const { lock, reconcile } = storage
   let published = Boolean(turn.nativeId)
   const model = { id: turn.model ?? 'grok-4.7' }
-  // AIO has authorized the session directory. The provider uses the SDK's
-  // full-access mode with built-in tools and without ambient MCP servers.
+  // SDK 1.4.2 has no Windows filesystem sandbox. Install the same pre-execution
+  // guard in the parent and each Task session, including on native resume.
+  let blocked: string | undefined
+  const guardedResources = {
+    suppressDefaultShellExecutor: false,
+    ...createAgentGuard(cwd, reason => {
+      if (blocked) return
+      blocked = reason
+      console.warn('[agent-safety] denied ' + reason)
+      send(id, 'activity', { type: 'upsert', activity: { id: 'safety-' + id, kind: 'tool', name: safetyMessage, status: 'failed' } })
+      const pending = runs.get(id)
+      pending?.controller.abort()
+      void pending?.run?.cancel().catch(() => undefined)
+    }, async command => {
+      if (!needsReview(command)) return true
+      return reviewOperation('Run command', command, model.id, signal, {
+        model: model.id,
+        async run(prompt, reviewSignal) {
+          const reviewer = await Agent.create({
+            apiKey: credential.apiKey, model, tools: [], mcpServers: {},
+            local: { cwd, settingSources: [], resourceProviderOptions: { suppressDefaultShellExecutor: true } },
+          })
+          try {
+            reviewSignal.throwIfAborted()
+            const review = await reviewer.send(prompt, { model })
+            const stop = () => { void review.cancel().catch(() => undefined) }
+            reviewSignal.addEventListener('abort', stop, { once: true })
+            try {
+              if (reviewSignal.aborted) stop()
+              const result = await review.wait()
+              return result.status === 'finished' ? result.result ?? '' : ''
+            } finally { reviewSignal.removeEventListener('abort', stop) }
+          } finally { reviewer.close() }
+        },
+      })
+    }),
+  }
   const options: AgentOptions = {
     apiKey: credential.apiKey,
     model,
-    local: { cwd, store: storage.store, sandboxOptions: { enabled: false }, settingSources: [] },
+    local: {
+      cwd, store: storage.store, settingSources: [],
+      resourceProviderOptions: guardedResources,
+      subagentInherit: { resourceProviderOptions: guardedResources },
+    },
+    disallowedTools: ['delete'],
     mcpServers: {},
   }
   let agent: SDKAgent | undefined
@@ -392,6 +434,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
       }
     }
     stage = 'waiting for the result'
+    if (blocked) throw new GrokBuildRunError(safetyMessage)
     const result = await run.wait()
     if (signal.aborted || result.status === 'cancelled') throw new GrokBuildRunError('Grok Build run cancelled.')
     if (result.status !== 'finished') {
@@ -425,6 +468,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (run?.status === 'running') await run.cancel().catch(() => undefined)
     // Agent.create can leave a queued record before send returns a Run handle.
     if (!run && !turn.nativeId && lease && agent) await reconcile(agent.agentId).catch(() => undefined)
+    if (blocked) throw new GrokBuildRunError(safetyMessage)
     // SDK errors may contain credentials or request headers.
     if (signal.aborted) throw new GrokBuildRunError('Grok Build run cancelled.')
     if (error instanceof GrokBuildRunError || stage === 'preparing the local session') throw error

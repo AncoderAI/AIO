@@ -39,6 +39,7 @@ describe('AdaptiveCapacityController', () => {
     const controller = new AdaptiveCapacityController({
       getConfiguredLimit: () => 100,
       getAutomatic: () => true,
+      readMemory: healthy,
       readResources: () => healthy({ parallelism: 64 }),
     })
     try {
@@ -53,6 +54,25 @@ describe('AdaptiveCapacityController', () => {
     } finally {
       controller.close()
     }
+  })
+
+  it('holds expansion on limited RAM and drains immediately after a base slot releases', async () => {
+    const sample = vi.fn(healthy)
+    const controller = new AdaptiveCapacityController({
+      baseline: 2, getAutomatic: () => true, getConfiguredLimit: () => 100,
+      readMemory: () => healthy({ totalMemoryBytes: 8 * 1024 ** 3, freeMemoryBytes: 800 * 1024 ** 2 }),
+      readResources: sample,
+    })
+    try {
+      const first = await controller.acquire({ projectId: 'first' })
+      const second = await controller.acquire({ projectId: 'second' })
+      const queued = controller.acquire({ projectId: 'third' })
+      expect(controller.stats()).toMatchObject({ effectiveLimit: 2, pendingCount: 1 })
+      first.release()
+      expect(controller.stats().pendingCount).toBe(0)
+      ;(await queued).release()
+      second.release()
+    } finally { controller.close() }
   })
 
   it('refreshes the effective limit after a setting changes with no jobs queued', () => {
