@@ -253,6 +253,7 @@ export default function App() {
   const [browserGeneration, setBrowserGeneration] = useState(0)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [railPage, setRailPage] = useState<'trash' | 'subscriptions' | null>(null)
+  const [tokenConsuming, setTokenConsuming] = useState(false)
   const [trashBusy, setTrashBusy] = useState(false)
   const worktreeTrashOpen = railPage === 'trash'
   const subscriptionsOpen = railPage === 'subscriptions'
@@ -260,6 +261,37 @@ export default function App() {
   useEffect(() => {
     void prewarmSubscriptionUsage()
   }, [])
+  useEffect(() => {
+    if (!bridge?.usage) return
+    let cancelled = false
+    let latest = 0
+    let timer: number | undefined
+    const apply = (at: number) => {
+      if (!Number.isFinite(at) || at <= 0) return
+      latest = Math.max(latest, at)
+      const remaining = 60_000 - (Date.now() - latest)
+      if (timer !== undefined) window.clearTimeout(timer)
+      timer = undefined
+      if (remaining <= 0) {
+        setTokenConsuming(false)
+        return
+      }
+      setTokenConsuming(true)
+      timer = window.setTimeout(() => {
+        timer = undefined
+        setTokenConsuming(false)
+      }, remaining)
+    }
+    const unsubscribe = bridge.usage.onActivity?.((at) => { if (!cancelled) apply(at) })
+    void bridge.usage.activity?.().then((at) => {
+      if (!cancelled && typeof at === 'number') apply(at)
+    }).catch(() => undefined)
+    return () => {
+      cancelled = true
+      unsubscribe?.()
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [bridge])
   const [submitting, setSubmitting] = useState(false)
   const { toast, setToast } = useToast()
   const [changesCardDismissed, setChangesCardDismissed] = useState(false)
@@ -2022,7 +2054,7 @@ export default function App() {
         onClick={() => setView('memory')}><BookOpen size={17} /></IconButton>
       <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(subscriptionsOpen ? null : 'subscriptions') }}><Wallet size={17} /></IconButton>
       {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(worktreeTrashOpen ? null : 'trash') }}><Trash2 size={17} /></IconButton> : null}
-      <IconButton id="workbench-usage-button" label={t('usage.title')} className={activeRailView === 'usage' ? 'is-active' : ''} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
+      <IconButton id="workbench-usage-button" label={t('usage.title')} className={[activeRailView === 'usage' ? 'is-active' : '', tokenConsuming ? 'is-consuming' : ''].filter(Boolean).join(' ')} data-token-active={tokenConsuming ? 'true' : undefined} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton
         id="workbench-gateway-button"
         label={t(gatewayAlert ? 'gateway.navStopped' : 'gateway.title')}

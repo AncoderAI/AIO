@@ -73,6 +73,10 @@ body.is-resizing-horizontal, body.is-resizing-horizontal * { cursor: row-resize 
 .icon-button { position: relative; display: inline-grid; place-items: center; flex: 0 0 auto; width: 28px; height: 28px; padding: 0; border-radius: 6px; color: var(--text-secondary); background: transparent; transition: color 130ms ease-out, background 130ms ease-out; }
 .icon-button:hover { color: var(--text); background: var(--surface-hover); }
 .icon-button.is-active { color: var(--text); background: var(--surface-selected); }
+#workbench-usage-button.is-consuming,
+#workbench-usage-button.is-consuming:hover,
+#workbench-usage-button.is-consuming.is-active,
+#workbench-usage-button.is-consuming.is-active:hover { color: var(--focus); }
 .icon-button--small { width: 25px; height: 25px; border-radius: 5px; }
 .button { min-height: 30px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border: var(--border-width) solid var(--border-strong); border-radius: 8px; color: var(--text); background: var(--surface-raised); font-size: 12.5px; font-weight: 520; transition: background 130ms ease-out, border-color 130ms ease-out; }
 .button:hover { background: var(--surface-hover); }
