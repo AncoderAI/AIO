@@ -838,9 +838,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab, prefetch = false) => {
     const projectBot = isProjectBot(tab, tab.ownerProjectId)
     const pendingHandoff = tab.role === 'bot' && tab.handoffPendingResume ? tab.botConversationId : undefined
-    const boundBot = tab.role === 'bot' && !projectBot && !pendingHandoff && tab.botConversationId && tab.resume
+    const boundSession = !projectBot && !pendingHandoff && tab.resume
+      && (tab.role === 'bot' ? tab.botConversationId : !tab.botConversationId)
     if ((prefetch && tab.archiveOnly) || tab.closed || (projectBot ? tab.historyChecked : !tab.resume && !historyId(tab) && !pendingHandoff)
-      || tab.initialSession || (tab.running && !boundBot) || tab.preparing || tab.preparationError || tab.hydrationError) return
+      || tab.initialSession || (tab.running && !boundSession) || tab.preparing || tab.preparationError || tab.hydrationError) return
     const runtimeKey = runtimeTabKey(key, tab.id)
     const pending = hydratingTabs.current.get(runtimeKey)
     if (pending) {
@@ -854,14 +855,15 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       setScopes((current) => {
         const scope = current[key]
         const latest = scope?.tabs.find((candidate) => candidate.id === tab.id)
-        // An adopted Bot can start streaming before the saved transcript arrives.
+        if (!scope || !latest || latest.closed || latest.initialSession || latest.provider !== tab.provider) return current
+        // An adopted turn can start streaming before the saved transcript arrives.
         // Settlement also updates lastActivityAt while the same read is pending.
         const session = changes.initialSession
-        const matchingBot = boundBot && session?.role === 'bot' && session.resume === tab.resume
-          && session.projectId === tab.ownerProjectId && session.cwd === tab.cwd && session.pluginId === tab.provider
-          && session.botConversationId === tab.botConversationId && latest?.botConversationId === tab.botConversationId
-        if (!scope || !latest || latest.closed || latest.initialSession || latest.provider !== tab.provider
-          || ((latest.running || latest.lastActivityAt !== tab.lastActivityAt) && !matchingBot)
+        const matchingSession = boundSession && session && session.resume === tab.resume
+          && matchesHistoryScope(session, tab) && session.pluginId === tab.provider
+          && session.botConversationId === tab.botConversationId && latest.botConversationId === tab.botConversationId
+          && latest.role === tab.role && latest.ownerProjectId === tab.ownerProjectId
+        if (((latest.running || latest.lastActivityAt !== tab.lastActivityAt) && !matchingSession)
           || latest.resume !== tab.resume || latest.handoffPendingResume !== tab.handoffPendingResume
           || latest.projectId !== tab.projectId || (!projectBot && latest.cwd !== tab.cwd)) return current
         return { ...current, [key]: { ...scope, tabs: scope.tabs.map((candidate) => candidate === latest ? { ...candidate, ...changes } : candidate) } }

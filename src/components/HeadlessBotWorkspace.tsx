@@ -738,10 +738,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     // An adopted turn can already contain follow-ups when the first page arrives.
     // Keep the whole local turn, including its split points and queue references.
     const job = live?.job
-    const adoptedTurn = (!previous || receivedFirstPage) && role === 'bot' && job && !live.handoff
+    // Ordinary tabs can share a directory and provider. Bind the page to
+    // the adopted native session, never just to the current worktree.
+    const sameConversation = role === 'bot'
+      ? initialSession.botConversationId && initialSession.botConversationId === (live?.botConversationId ?? botConversationId)
+      : initialSession.role !== 'bot' && !initialSession.botConversationId && job?.role !== 'bot'
+        && initialSession.resume && initialSession.resume === (job?.resume ?? live?.resume)
+    const adoptedTurn = (!previous || receivedFirstPage) && sameConversation && job && !live.handoff
       && live.messages[0]?.role === 'assistant' && live.messages[0].headlessJobId === job.id
-      && initialSession.messages.length && initialSession.botConversationId
-      && initialSession.botConversationId === (live.botConversationId ?? botConversationId)
+      && initialSession.messages.length
       && initialSession.projectId === (ownerProjectId ?? projectId) && sameCwd(initialSession.cwd, cwd)
       && initialSession.pluginId === job.pluginId
       && (!initialSession.resume || !live.resume || initialSession.resume === live.resume)

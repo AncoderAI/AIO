@@ -841,6 +841,47 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="status"]')?.textContent).toBe('OMP is running. No text response yet.')
   })
 
+  it.each([false, true])('merges delayed ordinary history only for the adopted session (settled=%s)', async (settled) => {
+    role = 'ordinary'
+    const job: HeadlessJob = {
+      id: 'active', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
+      status: 'running', text: 'current answer', resume: 'native-a',
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    const session: HeadlessSession = {
+      id: 'ordinary-a', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
+      title: 'Saved', resume: 'native-a', updatedAt: '2027-01-02T11:52:00Z',
+      messages: [
+        { role: 'user', text: 'first request' },
+        { role: 'assistant', text: 'previous answer', headlessJobId: 'old' },
+        { role: 'user', text: 'latest request' },
+        { role: 'assistant', text: 'current', headlessJobId: job.id },
+      ],
+    }
+    const show = (changes: Partial<HeadlessSession>) => render('project-a', '/repo', undefined, { ...session, ...changes })
+    await show({ messages: [] })
+    await act(async () => emit(job))
+    expect(container.textContent).toContain('current answer')
+    if (settled) await act(async () => emit({ ...job, status: 'completed' }))
+    for (const mismatch of [{ resume: 'other' }, { cwd: '/other' }, { projectId: 'other' },
+      { pluginId: 'omp' as const }, { role: 'bot' as const, botConversationId: 'other' }]) {
+      await show(mismatch)
+      expect(container.textContent).not.toContain('previous answer')
+    }
+    await show({})
+    expect(container.textContent).toMatch(/first request.*previous answer.*latest request.*current answer/s)
+    expect(container.textContent?.match(/current/g)).toHaveLength(1)
+    if (!settled) {
+      await act(async () => emit({ ...job, status: 'completed', text: 'finished answer' }))
+      expect(container.textContent).toMatch(/previous answer.*finished answer/s)
+    }
+    expect(run).not.toHaveBeenCalled()
+  })
+
   it.each([
     { settled: false, saved: '' },
     { settled: false, saved: 'live reply' },

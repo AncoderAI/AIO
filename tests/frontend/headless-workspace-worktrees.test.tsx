@@ -826,7 +826,7 @@ it.each(['id', 'owner and cwd', 'failed check'])('guards stale tabs on restart b
   }
 })
 
-function seedRestoredTab(botConversationId?: string) {
+function seedRestoredTab(botConversationId?: string, ordinary = false) {
   window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
     version: 1,
     scopes: {
@@ -834,7 +834,7 @@ function seedRestoredTab(botConversationId?: string) {
         activeId: 'restored',
         tabs: [{
           id: 'restored', projectId: 'tree-project', cwd: '/tree/1', ownerProjectId: 'source',
-          sourceCwd: '/source', provider: 'claude', role: 'bot', resume: 'resume-1', ordinal: 1, botConversationId,
+          sourceCwd: '/source', provider: 'claude', role: ordinary ? undefined : 'bot', resume: 'resume-1', ordinal: 1, botConversationId,
         }],
       },
     },
@@ -873,20 +873,26 @@ it('hydrates a restored tab transcript on startup', async () => {
   }
 })
 
-it.each([false, true])('restores earlier turns after Bot adoption (settled before history = %s)', async (settled) => {
-  seedRestoredTab('bot-live')
+it.each([
+  { ordinary: true, settled: false }, { ordinary: true, settled: true },
+  { ordinary: false, settled: false }, { ordinary: false, settled: true },
+])('restores earlier turns after adoption %o', async ({ ordinary, settled }) => {
+  const botConversationId = ordinary ? undefined : 'bot-live'
+  const role = ordinary ? undefined : 'bot' as const
+  const summary = { ...restoredSummary, role, botConversationId }
+  seedRestoredTab(botConversationId, ordinary)
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const history = deferred<HeadlessSession>()
   const job: HeadlessJob = {
     id: 'live', pluginId: 'claude', projectId: 'tree-project', cwd: '/tree/1',
-    role: 'bot', status: 'running', text: 'live reply', resume: 'resume-1', botConversationId: 'bot-live',
+    role, status: 'running', text: 'live reply', resume: 'resume-1', botConversationId,
   }
   const listeners = new Set<(job: HeadlessJob) => void>()
   const emit = (event: HeadlessJob) => { for (const listener of listeners) listener(event) }
   const headless = {
     onEvent: (listener: typeof emit) => { listeners.add(listener); return () => listeners.delete(listener) },
-    listSessions: async () => [restoredSummary],
+    listSessions: async () => [summary],
     readSession: () => history.promise,
     active: async () => [{ projectId: job.projectId, state: 'running', jobId: job.id, pluginId: job.pluginId, job }],
   }
@@ -900,7 +906,7 @@ it.each([false, true])('restores earlier turns after Bot adoption (settled befor
       expect(container.textContent).toContain('live reply finished')
     }
     await act(async () => history.resolve({
-      ...restoredSummary, botConversationId: 'bot-live', messages: [
+      ...summary, messages: [
         { role: 'user', text: 'old question' }, { role: 'assistant', text: 'old answer' },
         { role: 'user', text: 'current question' },
       ],
