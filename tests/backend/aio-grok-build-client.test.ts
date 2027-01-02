@@ -56,17 +56,19 @@ it('isolates simultaneous Bot turns from each other and from ordinary Grok Build
     return worker
   })
   vi.stubEnv('AIO_BOT_CAPABILITY', 'ambient-secret')
+  vi.stubEnv('AIO_BOT_CLI', 'untrusted')
   vi.stubEnv('CURSOR_API_KEY', 'ambient-cursor-key')
   const provider = new GrokBuildProvider('fixture-profile')
   const turn: CodingTurn = {
     executable: process.execPath, cwd: process.cwd(), prompt: 'fixture',
     signal: new AbortController().signal, onDelta: vi.fn(),
   }
-  const first = provider.run({ ...turn, environment: { AIO_BOT_CAPABILITY: 'first', NODE_OPTIONS: 'ignored' } })
+  const first = provider.run({ ...turn, environment: { AIO_BOT_CAPABILITY: 'first', AIO_BOT_CLI: '共享入口', NODE_OPTIONS: 'ignored' } })
   const second = provider.run({ ...turn, environment: { AIO_BOT_CAPABILITY: 'second' } })
   const ordinary = provider.run(turn)
   expect(workers).toHaveLength(3)
   expect(fork.mock.calls.map(([, , options]) => options.env.AIO_BOT_CAPABILITY)).toEqual(['first', 'second', undefined])
+  expect(fork.mock.calls.map(([, , options]) => options.env.AIO_BOT_CLI)).toEqual(['共享入口', undefined, undefined])
   expect(fork.mock.calls.every(([, , options]) => !options.env.NODE_OPTIONS && !options.env.CURSOR_API_KEY)).toBe(true)
   const firstId = workers[0].requests[0].id
   workers[1].result(firstId, 'wrong worker')

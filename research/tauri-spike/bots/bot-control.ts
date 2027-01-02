@@ -60,8 +60,10 @@ interface BotAuthorization {
   workerId?: string
   delegatedNamedTasks?: true
   projectDelegate?: boolean
+  assistant?: boolean
   /** Ordinary headless turns may only read and decide their follow-up inputs. */
   inputsOnly?: true
+  workspaceAgent?: true
   projectBot?: true
 }
 
@@ -421,6 +423,7 @@ export class BotControlService {
     options?: {
       budgetRoot?: RootTicket
       inputsOnly?: boolean
+      workspaceAgent?: boolean
       projectBot?: boolean
       attachments?: ProjectAttachments
       withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
@@ -428,6 +431,7 @@ export class BotControlService {
     withYieldedCapacity = options?.withYieldedCapacity,
   ): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
+    if (options?.workspaceAgent && (options.inputsOnly || options.projectBot || !projectId || !ownerId)) throw new TypeError('Invalid workspace Agent scope')
     if (options?.projectBot && (options.inputsOnly || !projectId)) throw new TypeError('Invalid Project Bot scope')
     const budgetRoot = options?.budgetRoot && Object.freeze({ ...options.budgetRoot })
     await this.start()
@@ -449,6 +453,7 @@ export class BotControlService {
     this.tokens.set(session.token, {
       session,
       ...(inputsOnly ? { inputsOnly: true } : {}),
+      ...(options?.workspaceAgent ? { workspaceAgent: true } : {}),
       ...(options?.projectBot ? { projectBot: true } : {}),
     })
     return { id: session.id, env: {
@@ -643,7 +648,7 @@ export class BotControlService {
       budgetRoot: parent.budgetRoot,
     }
     const authorization: BotAuthorization = {
-      session, delegatedNamedTasks: true, projectDelegate: parent.ownerId.startsWith('project:'),
+      session, delegatedNamedTasks: true, projectDelegate: parent.ownerId.startsWith('project:'), assistant: parent.ownerId.startsWith('agent:'),
     }
     this.tokens.set(token, authorization)
     return {
@@ -1114,6 +1119,12 @@ export class BotControlService {
         error: 'Invalid Bot token (HTTP 401). Use a fresh authorized Bot turn or renew CLI pairing. Do not reuse credentials from a closed turn.',
       })
       const { session } = authorization
+      if (authorization.workspaceAgent) {
+        const allowed = request.method === 'GET'
+          ? /^\/v1\/(?:inputs|agents(?:\/[a-z-]+\/models)?|tasks(?:\/[A-Za-z0-9_-]+)?)$/.test(url.pathname)
+          : request.method === 'POST' && /^\/v1\/(?:inputs\/(?:handled|next-turn)|task-plans|tasks(?:\/[A-Za-z0-9_-]+\/input)?)$/.test(url.pathname)
+        if (!allowed) return json(response, 403, { error: 'Outside workspace Agent scope' })
+      }
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
@@ -1233,6 +1244,7 @@ export class BotControlService {
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(taskPath)
       const planRoute = taskPath === '/v1/task-plans'
       // Descendants use a separate owner and cannot be counted against project receipts.
+      if (authorization.assistant && request.method === 'POST') return json(response, 403, { error: 'Assistant tasks cannot delegate further' })
       if (authorization.projectDelegate && request.method === 'POST' && (taskRoute || planRoute)) {
         return json(response, 403, { error: 'Project tasks cannot delegate further' })
       }

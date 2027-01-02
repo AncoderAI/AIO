@@ -353,10 +353,11 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
   return context.terminals
 }
 
+declare const AIO_AGENT_SKILL_TEXT: string
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
-const BOT_COORDINATION = `Coordinate only. Delegate all execution, including investigation, implementation, review and testing, to named Agents even for small requests. Use host controls to orchestrate, monitor and accept results. Request concise evidence and blockers, keep logs and execution details with the Agent, and briefly summarize verified outcomes. If blocked, report the gap without doing the work yourself.
-For every user input, including later turns and live updates, match intent to task scope and receipts. Status alone requires zero dispatch. Resume the relevant session for related work, create a new named task for independent work. Never duplicate running work or replay input already delivered to the target executor.`
+const BOT_COORDINATION = `Complete ordinary work directly in this Bot conversation. Use assistants only when helpful or requested. Assistance alone does not change your role. Only when the user requests division of labor or independent deliverables genuinely require multiple Agents, delegate all execution and only orchestrate, monitor, assess evidence and summarize until that split ends. Respect explicit limits and executor choices. Never bypass workspace isolation or approvals.
+For every user input, including later turns and live updates, match intent to scope and receipts. Status alone requires zero dispatch. Continue related work with its actual executor. Reassess independent work. Never duplicate running work or replay input already delivered to the target executor.`
 const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. ${BOT_COORDINATION} Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}\n${nativeDispatchGuide}`
 const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
 
@@ -1459,7 +1460,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         signal?.throwIfAborted()
         if (!known) {
           if (options.worktreeId) throw new Error('The session worktree is unavailable')
-          return context.headless.start(options, undefined, signal, undefined, root)
+          return context.headless.start(options, undefined, signal, undefined, root, true)
         }
         await context.settlingWorktreeProjects.get(projectId)
         const record = await context.agentWorktrees.findByProjectId(projectId)
@@ -1490,7 +1491,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           if (context.shuttingDown) throw new Error('Workbench is shutting down')
           context.admission.check(root)
           await context.headlessRecovery.checkpoint(active, options, root)
-          try { return await context.headless.start(options, active.ownerProjectId, signal, active.recoveryWarning ?? known.recoveryWarning, root) }
+          try { return await context.headless.start(options, active.ownerProjectId, signal, active.recoveryWarning ?? known.recoveryWarning, root, true) }
           catch (error) {
             if (!context.shuttingDown) await context.headlessRecovery.clearProject(projectId)
             throw error
@@ -2520,6 +2521,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const budget = new RootBudget(ledger)
   budget.recoverUnsettled()
   const headlessRecovery = new HeadlessWorktreeRecovery(resolve(appDataPath, 'headless-worktree-recovery-v1.json'))
+  const agentConversations = new BotConversationIndex(resolve(appDataPath, 'agent-conversations-v1.json'))
   const botConversations = new BotConversationIndex(resolve(appDataPath, 'bot-conversations-v1.json'))
   const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
     context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
@@ -2668,15 +2670,26 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         commitMemory: memory.commit,
       }
     },
-    prepareFollowUp: async (cwd, projectId, conversationId, inputHandled) => {
+    prepareFollowUp: async (cwd, projectId, conversationId, inputHandled, workspace) => {
+      // A managed Agent tab owns one verified worktree across restart and native fallback.
+      // Unmanaged tabs may share a directory, so bind them separately by native session.
+      const agent = workspace && typeof AIO_AGENT_SKILL_TEXT === 'string' ? workspace : undefined
+      const identity = agent?.managed ? projectId : agent?.resume
+        ? await agentConversations.find(agent.pluginId, agent.resume, cwd, projectId) ?? conversationId
+        : conversationId
+      const owner = botConversationOwnerId(projectId, cwd, identity)
       const inbox = await context.botControl?.prepare(
-        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, undefined, { inputsOnly: true },
+        cwd, projectId, agent ? 'agent:' + owner : owner, inputHandled, agent?.dispatchSummary,
+        agent ? { workspaceAgent: true, withYieldedCapacity: agent.withYieldedCapacity, budgetRoot: agent.budgetRoot } : { inputsOnly: true },
       )
       if (!inbox) throw new Error('Headless follow-up input is unavailable')
       return {
         id: inbox.id,
         environment: { ...inbox.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
-        systemPrompt: FOLLOW_UP_SYSTEM_PROMPT,
+        systemPrompt: agent ? FOLLOW_UP_SYSTEM_PROMPT + '\nExecute in this main session. Optional assistance leaves you executing. Only for genuine multi-Agent division of labor, coordinate, monitor and summarize without executing. Respect user restrictions.\n' + AIO_AGENT_SKILL_TEXT : FOLLOW_UP_SYSTEM_PROMPT,
+        bindAgent: agent && !agent.managed
+          ? (resume: string) => agentConversations.bind(agent.pluginId, resume, projectId, cwd, identity)
+          : undefined,
       }
     },
     closeBot: async (id) => {
@@ -3559,7 +3572,7 @@ async function main(): Promise<void> {
           }
           context.recoveringHeadlessProjects.add(pending.projectId)
           try {
-            await context.headless.start(options, active.ownerProjectId, recoveryAbort.signal, active.recoveryWarning, root)
+            await context.headless.start(options, active.ownerProjectId, recoveryAbort.signal, active.recoveryWarning, root, true)
           } catch (error) {
             if (!pending.resume || !/no native resume point|session not found|resume token.*(?:missing|not found)/i.test(errorMessage(error))) throw error
             recoveryAbort.signal.throwIfAborted()
@@ -3568,7 +3581,7 @@ async function main(): Promise<void> {
             await context.headless.start({
               ...options, resume: undefined,
               prompt: `Continue this interrupted task in the same worktree. Inspect its current files and Git status before repeating any changes.\n\n${pending.prompt}`,
-            }, retry.active.ownerProjectId, recoveryAbort.signal, retry.active.recoveryWarning ?? active.recoveryWarning, root)
+            }, retry.active.ownerProjectId, recoveryAbort.signal, retry.active.recoveryWarning ?? active.recoveryWarning, root, true)
           } finally {
             context.recoveringHeadlessProjects.delete(pending.projectId)
           }
