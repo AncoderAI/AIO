@@ -467,6 +467,25 @@ fn main() {
     let workflow_verification = cfg!(debug_assertions)
         || std::env::var("AIO_WINDOWS_VERIFICATION").as_deref() == Ok("workflow08");
     let workflow_probe = workflow_verification && flag == Some("--smoke-workflow");
+    // Never silently turn an unsupported verification invocation into the user's desktop.
+    if !cfg!(debug_assertions)
+        && !workflow_probe
+        && matches!(
+            flag,
+            Some(
+                "--smoke"
+                    | "--smoke-ui"
+                    | "--smoke-omp"
+                    | "--smoke-workflow"
+                    | "--terminal-automation"
+                    | "--live-codex-ui"
+                    | "--live-claude-ui"
+            )
+        )
+    {
+        eprintln!("This AIO build does not support the requested verification mode.");
+        std::process::exit(2);
+    }
     let ui_profile = if (cfg!(debug_assertions) || workflow_probe)
         && (flag == Some("--smoke-ui")
             || workflow_probe

@@ -1,3 +1,4 @@
+import { agentEnvironment } from '../../platform/agent-safety'
 import { fork, type ChildProcess, type ForkOptions } from 'node:child_process'
 import { appendFileSync, mkdirSync, statSync, truncateSync } from 'node:fs'
 import { join } from 'node:path'
@@ -12,6 +13,7 @@ export type { GrokBuildStatus } from './protocol'
 type WithoutRequestId<T> = T extends unknown ? Omit<T, 'id'> : never
 type Request = WithoutRequestId<WorkerRequest>
 class WorkerFailure extends Error {}
+class WorkerLost extends Error {}
 
 function captureStderr(child: ChildProcess, directory: string, capability?: string) {
   const file = join(directory, 'grok-build-worker.log')
@@ -159,6 +161,7 @@ export class GrokBuildProvider {
     }))
     // A cancelled turn can be terminated without killing unrelated sessions.
     const worker = this.spawnWorker(environment)
+    let runId: string | undefined
     try {
       turn.onProgress?.(turn.nativeId ? 'reconnecting' : 'connecting')
       const { cwd, prompt, model, nativeId, images } = turn
@@ -170,11 +173,24 @@ export class GrokBuildProvider {
         if (turn.signal.aborted) return
         if (event === 'delta' && typeof value === 'string') turn.onDelta(value)
         if (event === 'activity') turn.onActivity?.(value as CodingActivityUpdate)
+        if (event === 'progress') turn.onProgress?.('waiting')
+        if (event === 'reconnecting') turn.onProgress?.('reconnecting')
         if (event === 'ready') {
+          runId = typeof value === 'string' ? value : undefined
           turn.onProgress?.('waiting')
           turn.onSteerReady?.((text) => this.request<boolean>({ method: 'steer', runId: id, text }, undefined, undefined, worker, turn.signal))
         }
       }, id, worker, turn.signal)
+    } catch (error) {
+      if (!(error instanceof WorkerLost) || !job.nativeId || !runId || turn.signal.aborted || this.closed || this.signingOut) throw error
+      // No prompt is sent to a replacement worker. Only the exact completed run can settle this turn.
+      turn.onProgress?.('reconnecting')
+      const receiptWorker = this.spawnWorker({})
+      try {
+        return await this.request<CodingReceipt>({
+          method: 'receipt', nativeId: job.nativeId, runId, cwd: turn.cwd, model: turn.model,
+        }, undefined, undefined, receiptWorker, turn.signal)
+      } finally { await this.stopWorker(receiptWorker) }
     } finally {
       await this.stopWorker(worker)
     }
@@ -213,7 +229,7 @@ export class GrokBuildProvider {
 
   private spawnWorker(scopedEnvironment?: Record<string, string>): ChildProcess {
     if (this.closed) throw new Error('The Grok Build worker is closed.')
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => {
+    const env = Object.fromEntries(Object.entries(agentEnvironment(process.env)).filter(([name]) => {
       const key = name.toUpperCase()
       return !EXCLUDED_ENVIRONMENT.has(key) && !key.startsWith('AIO_BOT_')
     }))
@@ -231,7 +247,7 @@ export class GrokBuildProvider {
       for (const [id, entry] of this.pending) {
         if (entry.child !== child) continue
         this.pending.delete(id)
-        entry.reject(new Error('The Grok Build worker stopped.'))
+        entry.reject(new WorkerLost('The Grok Build worker stopped.'))
       }
     }
     child.once('error', lost)

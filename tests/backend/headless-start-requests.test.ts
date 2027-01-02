@@ -50,3 +50,16 @@ describe('headless start receipts', () => {
     expect(requests.read(requestId)).toEqual({ error: 'Cancelled in queue' })
   })
 })
+
+it('allows repeated transport reads by request ID without retaining the transcript or relaunching', async () => {
+  const requests = new HeadlessStartRequests()
+  let launches = 0
+  const { requestId } = requests.start(async () => { launches++; return started })
+  await Promise.resolve()
+  expect(requests.read(requestId, undefined, () => started)).toEqual({ job: started })
+  const done = { ...started, status: 'idle' as const }
+  expect(requests.read(requestId, undefined, id => { expect(id).toBe(started.id); return done })).toEqual({ job: done })
+  expect(launches).toBe(1)
+  requests.close()
+  expect(() => requests.read(requestId, undefined, () => started)).toThrow('unavailable')
+})

@@ -61,3 +61,20 @@ it('removes the listener when a missing plugin rejects a launch', async () => {
   }, input)).rejects.toThrow('disabled')
   expect(unsubscribe).toHaveBeenCalledOnce()
 })
+
+it('retries a transient snapshot failure and reconciles a lost final event without resending', async () => {
+  vi.useFakeTimers()
+  try {
+    const start = vi.fn(async () => running)
+    const get = vi.fn().mockRejectedValueOnce(new Error('no response')).mockResolvedValueOnce(running).mockResolvedValueOnce(completed)
+    const cancel = vi.fn()
+    const pending = runHeadlessTask({ start, get, cancel, listen: async () => () => {} }, input)
+    await vi.advanceTimersByTimeAsync(300)
+    const task = await pending
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(await task.result).toEqual(completed)
+    expect(start).toHaveBeenCalledOnce()
+    expect(cancel).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  } finally { vi.useRealTimers() }
+})

@@ -1,3 +1,5 @@
+import { needsReview, reviewOperation } from '../../platform/agent-review'
+import { createAgentGuard, safetyMessage } from '../../platform/agent-safety'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import type { AgentOptions, LocalAgentStore, Run, SDKAgent } from '@cursor/sdk'
@@ -17,6 +19,22 @@ import { diagnosticLine, isGrokBuildLoginUrl, sdkExecutionFailure, type GrokBuil
 type Sdk = typeof import('@cursor/sdk')
 const MAX_REPLY_BYTES = 4 * 1024 * 1024
 class GrokBuildRunError extends Error {}
+class RetryConnection extends Error {
+  constructor(readonly nativeId?: string) { super('Grok Build lost its connection.') }
+}
+
+function networkFailure(error: unknown) {
+  return error instanceof Error && (error.name === 'NetworkError' ||
+    /connection stalled|network request failed|fetch failed|ECONNRESET|ETIMEDOUT|socket hang up/i.test(error.message))
+}
+
+function completedReceipt(record: { status: string; runId: string; agentId: string; result?: string | null; model?: { id: string } | null } | null | undefined,
+  nativeId: string, runId: string, model: string): CodingReceipt | undefined {
+  if (record?.status !== 'finished' || record.agentId !== nativeId || record.runId !== runId ||
+    !record.result?.trim() || Buffer.byteLength(record.result) > MAX_REPLY_BYTES ||
+    (record.model?.id && record.model.id !== model) || (model.startsWith('claude-') && !record.model?.id)) return
+  return { nativeId, text: record.result, finalText: record.result, actualModel: record.model?.id }
+}
 
 const profile = process.argv[2]
 if (!profile || !process.send) throw new Error('Missing Grok Build worker connection')
@@ -27,7 +45,7 @@ let sdk: Promise<Sdk> | undefined
 let login: { controller: AbortController; done: Promise<GrokBuildStatus> } | undefined
 let loginUrl: string | undefined
 let signingOut = false
-const runs = new Map<number, { controller: AbortController; done: Promise<CodingReceipt>; run?: Run }>()
+const runs = new Map<number, { controller: AbortController; done: Promise<CodingReceipt>; run?: Run; steered?: boolean }>()
 const localId = /^agent-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const send = (id: number, event: string, value?: unknown): void => {
   if (process.connected) process.send?.({ id, event, value }, () => undefined)
@@ -262,12 +280,22 @@ async function startLogin(id: number): Promise<GrokBuildStatus> {
 async function startRun(id: number, turn: WireTurn): Promise<CodingReceipt> {
   if (signingOut) throw new GrokBuildRunError('Grok Build is signing out.')
   const controller = new AbortController()
-  const done = executeRun(id, turn, controller.signal)
+  const done = (async () => {
+    try { return await executeRun(id, turn, controller.signal, true) }
+    catch (error) {
+      if (!(error instanceof RetryConnection) || controller.signal.aborted) throw error
+      send(id, 'reconnecting')
+      await delay(1_000, undefined, { signal: controller.signal })
+      const pending = runs.get(id)
+      if (pending) pending.run = undefined
+      return executeRun(id, { ...turn, nativeId: error.nativeId ?? turn.nativeId }, controller.signal)
+    }
+  })()
   runs.set(id, { controller, done })
   try { return await done } finally { runs.delete(id) }
 }
 
-async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Promise<CodingReceipt> {
+async function executeRun(id: number, turn: WireTurn, signal: AbortSignal, retry = false, receiptId?: string): Promise<CodingReceipt> {
   const credential = await credentials.load()
   if (!credential || credentialStatus(credential).status !== 'logged-in') throw new GrokBuildRunError('Sign in to Grok Build in Providers first.')
   const cwd = await realpath(turn.cwd)
@@ -300,12 +328,71 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
   const { lock, reconcile } = storage
   let published = Boolean(turn.nativeId)
   const model = { id: turn.model ?? 'grok-4.7' }
-  // AIO has authorized the session directory. The provider uses the SDK's
-  // full-access mode with built-in tools and without ambient MCP servers.
+  // SDK 1.4.2 has no Windows filesystem sandbox. Install the same pre-execution
+  // guard in the parent and each Task session, including on native resume.
+  let blocked = false
+  let observedAction = false
+  let lastOutputAt = 0
+  const denied = new Map<string, number>()
+  const guardedResources = {
+    suppressDefaultShellExecutor: false,
+    ...createAgentGuard(cwd, (reason, operation) => {
+      if (blocked) return
+      observedAction = true
+      const key = createHash('sha256').update(reason + ':' + operation.trim().toLowerCase()).digest('hex')
+      const count = (denied.get(key) ?? 0) + 1
+      denied.set(key, count)
+      console.warn('[agent-safety] denied ' + reason)
+      send(id, 'activity', { type: 'upsert', activity: { id: 'safety-' + id, kind: 'tool', name: safetyMessage, status: 'failed' } })
+      // The SDK reports a rejected tool to the agent so it can choose a safe alternative.
+      if (count < 3 && denied.size < 32) return
+      blocked = true
+      const pending = runs.get(id)
+      pending?.controller.abort()
+      void pending?.run?.cancel().catch(() => undefined)
+    }, async command => {
+      observedAction = true
+      signal.throwIfAborted()
+      if (!needsReview(command)) return true
+      return reviewOperation('Run command', command, model.id, signal, {
+        model: model.id,
+        async run(prompt, reviewSignal) {
+          const reviewer = await Agent.create({
+            apiKey: credential.apiKey, model, tools: [], mcpServers: {},
+            local: { cwd, settingSources: [], resourceProviderOptions: { suppressDefaultShellExecutor: true } },
+          })
+          try {
+            reviewSignal.throwIfAborted()
+            const review = await reviewer.send(prompt, { model })
+            const stop = () => { void review.cancel().catch(() => undefined) }
+            reviewSignal.addEventListener('abort', stop, { once: true })
+            try {
+              if (reviewSignal.aborted) stop()
+              const result = await review.wait()
+              return result.status === 'finished' ? result.result ?? '' : ''
+            } finally { reviewSignal.removeEventListener('abort', stop) }
+          } finally { reviewer.close() }
+        },
+      })
+    }, () => {
+      const now = Date.now()
+      if (now - lastOutputAt < 30_000 || signal.aborted) return
+      lastOutputAt = now
+      send(id, 'progress')
+    }),
+  }
   const options: AgentOptions = {
     apiKey: credential.apiKey,
     model,
-    local: { cwd, store: storage.store, sandboxOptions: { enabled: false }, settingSources: [] },
+    local: {
+      cwd, store: storage.store, settingSources: [], enableAgentRetries: true,
+      onConnectionStateChange: state => {
+        if (state.state === 'reconnecting' && !signal.aborted) send(id, 'reconnecting')
+      },
+      resourceProviderOptions: guardedResources,
+      subagentInherit: { resourceProviderOptions: guardedResources },
+    },
+    disallowedTools: ['delete'],
     mcpServers: {},
   }
   let agent: SDKAgent | undefined
@@ -316,6 +403,12 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (turn.nativeId) lease = await lock(turn.nativeId)
     await storage.openEventStore()
     signal.throwIfAborted()
+    if (receiptId && turn.nativeId) {
+      const saved = await storage.store.runs.get({ agentId: turn.nativeId, runId: receiptId })
+      const receipt = completedReceipt(saved, turn.nativeId, receiptId, model.id)
+      if (receipt) return receipt
+      throw new GrokBuildRunError('Grok Build worker stopped. Delivery is uncertain; the request was not repeated.')
+    }
     if (turn.nativeId) {
       await reconcile(turn.nativeId)
       signal.throwIfAborted()
@@ -351,7 +444,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     const pending = runs.get(id)
     if (pending) pending.run = run
     signal.throwIfAborted()
-    send(id, 'ready')
+    send(id, 'ready', run.id)
     let failureMessage = ''
     let streamModel: string | undefined
     const exactClaude = model.id === 'claude-opus-5-6' || model.id === 'claude-sonnet-5-6'
@@ -361,6 +454,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     stage = 'reading SDK events'
     for await (const event of run.stream()) {
       if (signal.aborted) break
+      if (!['usage', 'status', 'thinking', 'request', 'system'].includes(event.type)) observedAction = true
       if (exactClaude && event.type === 'system' && event.agent_id === agent.agentId && event.run_id === run.id && event.model) {
         streamModel = event.model.id
         if (streamModel !== model.id) throw new GrokBuildRunError('Grok Build selected a different model than ' + model.id + '.')
@@ -392,7 +486,9 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
       }
     }
     stage = 'waiting for the result'
+    if (blocked) throw new GrokBuildRunError(safetyMessage)
     const result = await run.wait()
+    if (blocked) throw new GrokBuildRunError(safetyMessage)
     if (signal.aborted || result.status === 'cancelled') throw new GrokBuildRunError('Grok Build run cancelled.')
     if (result.status !== 'finished') {
       const error = result.error ?? run.error
@@ -422,9 +518,24 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     return { nativeId: agent.agentId, text, finalText: text, ...(exactClaude ? { actualModel: model.id } : {}) }
   } catch (error) {
     const run = runs.get(id)?.run
+    if (!receiptId && !blocked && !signal.aborted && networkFailure(error)) {
+      if (!run && (stage === 'creating the session' || stage === 'resuming the session') && retry) throw new RetryConnection()
+      if (run && agent) {
+        const saved = await storage.store.runs.get({ agentId: agent.agentId, runId: run.id }).catch(() => null)
+        signal.throwIfAborted()
+        const receipt = completedReceipt(saved, agent.agentId, run.id, model.id)
+        if (receipt && !denied.size) return receipt
+        // Only retry a terminal failed run with a fully consumed, tool-free stream.
+        // Never re-send on a broken stream, a lost submit acknowledgement, or a steered turn.
+        if (retry && !observedAction && stage === 'waiting for the result' && run.status === 'error'
+          && saved?.status === 'error' && saved.agentId === agent.agentId && saved.runId === run.id
+          && saved.endedAt != null && !saved.result && !runs.get(id)?.steered) throw new RetryConnection(agent.agentId)
+      }
+    }
     if (run?.status === 'running') await run.cancel().catch(() => undefined)
     // Agent.create can leave a queued record before send returns a Run handle.
     if (!run && !turn.nativeId && lease && agent) await reconcile(agent.agentId).catch(() => undefined)
+    if (blocked) throw new GrokBuildRunError(safetyMessage)
     // SDK errors may contain credentials or request headers.
     if (signal.aborted) throw new GrokBuildRunError('Grok Build run cancelled.')
     if (error instanceof GrokBuildRunError || stage === 'preparing the local session') throw error
@@ -490,6 +601,11 @@ async function handle(request: WorkerRequest): Promise<unknown> {
         return { status: 'logged-out' }
       } finally { signingOut = false }
     }
+    case 'receipt': {
+      if (!request.nativeId || !request.runId) throw new GrokBuildRunError('Grok Build receipt unavailable.')
+      return executeRun(request.id, { nativeId: request.nativeId, cwd: request.cwd, model: request.model, prompt: '' },
+        new AbortController().signal, false, request.runId)
+    }
     case 'run': return startRun(request.id, request.turn)
     case 'cancel': {
       const pending = runs.get(request.runId)
@@ -497,7 +613,11 @@ async function handle(request: WorkerRequest): Promise<unknown> {
       await pending?.run?.cancel()
       return Boolean(pending)
     }
-    case 'steer': return await runs.get(request.runId)?.run?.steer?.(request.text) === 'complete_delivered'
+    case 'steer': {
+      const pending = runs.get(request.runId)
+      if (pending) pending.steered = true
+      return await pending?.run?.steer?.(request.text) === 'complete_delivered'
+    }
   }
 }
 

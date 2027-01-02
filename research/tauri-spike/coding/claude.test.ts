@@ -108,7 +108,7 @@ it('gives ordinary Claude full file access and loads user settings for login', a
       signal: new AbortController().signal, onDelta: () => undefined })
     const args = start.mock.calls[0][1] as string[]
     expect(args).not.toContain('--restricted')
-    expect(args[args.indexOf('--permission-mode') + 1]).toBe('bypassPermissions')
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
     expect(args).toContain('stream-json')
     expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'claude-test-model'])
@@ -187,7 +187,7 @@ it('gives a trusted Bot the same file tools and passes its scoped environment', 
   const args = start.mock.calls[0][1] as string[]
   const options = start.mock.calls[0][2]
   expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
-  expect(args[args.indexOf('--permission-mode') + 1]).toBe('bypassPermissions')
+  expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
   expect(args[args.indexOf('--permission-prompts') + 1]).toBe('none')
   expect(options?.env?.AIO_BOT_CAPABILITY).toBe('secret')
 })

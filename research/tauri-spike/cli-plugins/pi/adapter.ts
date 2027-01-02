@@ -1,3 +1,4 @@
+import { agentEnvironment, agentSafetyArgs } from '../../platform/agent-safety'
 import { spawn } from 'node:child_process'
 import { access, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -120,14 +121,14 @@ export async function runPi(turn: CodingTurn, command?: string, decorate?: (prom
     throw new Error(`Use /pi with an existing session and one of: ${[...sessionCommands, 'set_session_name <name>', 'get_entries [sinceEntryId]', 'think <level> <prompt>'].join(', ')}`)
   }
   const prompt = think ? decorate?.(think[2]) ?? think[2] : turn.prompt
-  const args = ['--mode', 'rpc']
+  const args = ['--mode', 'rpc', ...agentSafetyArgs()]
   if (turn.nativeId) args.push('--session', turn.nativeId)
   if (turn.model) args.push('--model', turn.model)
   // Run the package entry directly so cancellation owns the actual Pi process.
   const launcher = /\.[cm]?js$/i.test(turn.executable)
   const child = spawn(launcher ? process.execPath : turn.executable, launcher ? [turn.executable, ...args] : args, {
     cwd: turn.cwd,
-    env: { ...process.env, ...turn.environment },
+    env: agentEnvironment(process.env, turn.environment),
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   })

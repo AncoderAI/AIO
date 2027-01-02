@@ -12,10 +12,12 @@ interface StartRequest {
 
 /** Keep queued starts off the native bridge's request timeout. */
 export class HeadlessStartRequests {
+  private readonly acknowledged = new Map<string, { jobId: string; expiresAt: number }>()
   private readonly requests = new Map<string, StartRequest>()
 
   start(run: (signal: AbortSignal) => Promise<HeadlessJob>, beforeCancel?: (job?: HeadlessJob) => void): { requestId: string } {
     const now = Date.now()
+    for (const [id, entry] of this.acknowledged) if (entry.expiresAt <= now) this.acknowledged.delete(id)
     for (const [id, request] of this.requests) {
       if (request.expiresAt !== undefined && request.expiresAt <= now) this.requests.delete(id)
     }
@@ -30,9 +32,17 @@ export class HeadlessStartRequests {
     return { requestId }
   }
 
-  read(id: string, isWaiting?: (signal: AbortSignal) => boolean): Receipt {
+  read(id: string, isWaiting?: (signal: AbortSignal) => boolean, getJob?: (id: string) => HeadlessJob): Receipt {
     const request = this.requests.get(id)
-    if (!request) throw new Error('Headless start request is unavailable')
+    if (!request) {
+      const ack = this.acknowledged.get(id)
+      if (ack && getJob && ack.expiresAt > Date.now()) return { job: getJob(ack.jobId) }
+      throw new Error('Headless start request is unavailable')
+    }
+    if (getJob && 'job' in request.receipt) {
+      if (this.acknowledged.size >= 10_000) this.acknowledged.delete(this.acknowledged.keys().next().value!)
+      this.acknowledged.set(id, { jobId: request.receipt.job.id, expiresAt: Date.now() + 120_000 })
+    }
     if (!('pending' in request.receipt)) this.requests.delete(id)
     else if (isWaiting?.(request.controller.signal)) return { pending: true, queued: true }
     return request.receipt
@@ -48,5 +58,6 @@ export class HeadlessStartRequests {
   close(): void {
     for (const request of this.requests.values()) request.controller.abort()
     this.requests.clear()
+    this.acknowledged.clear()
   }
 }

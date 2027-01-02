@@ -42,6 +42,15 @@ export async function stageGrokBuildRuntime() {
   }
 
   await collect('@cursor/sdk', '')
+  // SDK-private interception points must be revalidated before changing SDK versions.
+  const sdkDir = resolve(repository, 'node_modules/@cursor/sdk')
+  const sdkVersion = JSON.parse(await readFile(resolve(sdkDir, 'package.json'), 'utf8')).version
+  const runtimeCode = await readFile(resolve(sdkDir, 'dist/esm/977.js'), 'utf8')
+  if (sdkVersion !== '1.4.2' || !runtimeCode.includes('e.shellCoreWrapper&&(c=e.shellCoreWrapper(c))')
+    || !runtimeCode.includes('this.writeFileMutationGuard.runExclusive(')
+    || !runtimeCode.includes('r.options.localResourceProviderOptions')) {
+    throw new Error('Grok Build SDK safety hooks need verification before packaging')
+  }
   await mkdir(runtime, { recursive: true })
   const expectedRuntime = resolve(await realpath(repository), 'research/tauri-spike/sidecar/grok-build-runtime')
   if (await realpath(runtime) !== expectedRuntime) {

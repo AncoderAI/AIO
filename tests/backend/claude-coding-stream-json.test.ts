@@ -93,7 +93,7 @@ it('passes an inline schema and turn limit without changing permissions and retu
   const args = start.mock.calls[0]?.[1] as string[]
   expect(args.slice(-4)).toEqual(['--json-schema', schema, '--max-turns', '3'])
   expect(args.slice(args.indexOf('--permission-mode'), args.indexOf('--tools')))
-    .toEqual(['--permission-mode', 'bypassPermissions', '--permission-prompts', 'none'])
+    .toEqual(['--permission-mode', 'acceptEdits', '--permission-prompts', 'none'])
   expect(JSON.parse(cli.input()).message.content[0].text).toBe('check')
 })
 

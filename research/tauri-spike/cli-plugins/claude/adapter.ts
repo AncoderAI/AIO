@@ -65,7 +65,7 @@ export const claudeAdapter: CodingCliAdapter = {
   restoreSelectionRequired: () => false,
   detectExecutable: (options, host) => host.detectClaude(options),
   launch: ({ session, restoring, fresh, model }) => {
-    const selected = ['--permission-mode', 'bypassPermissions', ...(model ? ['--model', model] : [])]
+    const selected = ['--permission-mode', 'acceptEdits', ...(model ? ['--model', model] : [])]
     if (session?.sessionId) return { args: [...selected, restoring ? '--resume' : '--session-id', session.sessionId] }
     if (restoring) return { args: [...selected, '--resume'] }
     return fresh ? { args: selected } : { args: [...selected, '--continue'], retryWithoutArgsOnExit: 'No conversation found to continue', retryArgs: selected }

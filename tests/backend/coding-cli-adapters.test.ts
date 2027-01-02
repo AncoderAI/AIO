@@ -25,7 +25,7 @@ describe('coding CLI adapters', () => {
     expect(omp.headless).toEqual({ transport: 'omp-rpc' })
     expect(omp.executable).toMatchObject({ configurable: false, preferCached: true })
     expect(omp.restoreSelectionRequired({})).toBe(false)
-    const ompPermissions = ['--approval-mode', 'yolo']
+    const ompPermissions = ['--approval-mode', 'write']
     expect(omp.launch({ restoring: false }).args).toEqual(ompPermissions)
     expect(omp.launch({ sessionDirectory: 'D:/sessions/omp', restoring: false }).args).toEqual([...ompPermissions, '--session-dir', 'D:/sessions/omp'])
     expect(omp.launch({ sessionDirectory: 'D:/sessions/omp', restoring: true }).args).toEqual([...ompPermissions, '--session-dir', 'D:/sessions/omp', '--continue'])
@@ -40,7 +40,7 @@ describe('coding CLI adapters', () => {
     expect(claude.executable).toMatchObject({ configurable: true, preferCached: false })
     if (!claude.executable.configurable) throw new Error('Claude executable policy must be configurable')
     expect(claude.executable.issueMessage('script-only')).toMatch(/launcher script/)
-    const claudePermissions = ['--permission-mode', 'bypassPermissions']
+    const claudePermissions = ['--permission-mode', 'acceptEdits']
     expect(identity.sessionId).toMatch(/^[0-9a-f-]{36}$/)
     expect(claude.launch({ session: identity, sessionDirectory: '', restoring: false }).args).toEqual([...claudePermissions, '--session-id', identity.sessionId])
     expect(claude.launch({ session: identity, sessionDirectory: '', restoring: true }).args).toEqual([...claudePermissions, '--resume', identity.sessionId])
@@ -54,7 +54,7 @@ describe('coding CLI adapters', () => {
     expect(codex.restoreSelectionRequired({})).toBe(true)
     expect(codex.executable).toMatchObject({ configurable: false, preferCached: true })
     expect(codex.restoreSelectionRequired({ sessionId: 'thread-id' })).toBe(false)
-    expect(codex.launch({ session: { sessionId: 'thread-id' }, sessionDirectory: '', restoring: true }).args).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', '-c', 'disable_paste_burst=true', 'resume', 'thread-id'])
+    expect(codex.launch({ session: { sessionId: 'thread-id' }, sessionDirectory: '', restoring: true }).args).toEqual(['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request', '-c', 'disable_paste_burst=true', 'resume', 'thread-id'])
     expect(codex.interaction.readyTexts).toEqual(['Ask Codex to do anything', 'esc to edit previous message'])
     expect(codex.interaction.busyTexts).toEqual(['esc to interrupt'])
     expect(codex.interaction.formatSubmission('task', true)).toBe('\x1b[200~task\x1b[201~\x1b[C\r')
