@@ -2148,6 +2148,8 @@ export interface PrimeWorkApi {
   }
   usage?: {
     onRecent?(callback: (rows: UsageRequest[]) => void): () => void
+    onActivity?(callback: (at: number) => void): () => void
+    activity?(): Promise<number | null>
     snapshot?(): Promise<UsageResult | null>
     query(query?: UsageQuery): Promise<UsageResult>
   }

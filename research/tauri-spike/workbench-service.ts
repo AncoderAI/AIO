@@ -120,6 +120,7 @@ import { systemProxyEnvironment } from './platform/system-proxy'
 import type { UsageQuery } from '../../src/types/usage'
 import { readUsageSnapshot } from './usage/snapshot'
 import { createUsageWorker } from './usage/usage-worker-client'
+import { createUsageActivityMonitor, type UsageActivityMonitor } from './usage/activity'
 import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService } from './gateway/gateway-service'
 import { GatewayAgentConfig } from './gateway/gateway-agent-config'
 import { autoStartGateway } from './gateway/gateway-autostart'
@@ -195,6 +196,7 @@ interface ServiceContext {
   flushOmpMetadata(): Promise<void>
   smoke: boolean
   appDataPath: string
+  usageActivity: UsageActivityMonitor
   liveCli: boolean
   botControl?: BotControlService
   namedTasks?: NamedBotTaskService
@@ -2078,6 +2080,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return context.sessions.read(first)
     case 'usage:query': return usageWorker.query(first as UsageQuery | undefined)
     case 'usage:snapshot': return previewUsage(context.appDataPath)
+    case 'usage:activity': return context.usageActivity.latest()
     case 'gateway:status': return context.gateway.status()
     case 'gateway:config': return context.gateway.config()
     case 'gateway:save-config': return context.gateway.saveConfig(first)
@@ -2873,6 +2876,9 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     clearInterval(disposalTimer)
     return disposalTask ?? Promise.resolve()
   }, headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
+    usageActivity: createUsageActivityMonitor(appDataPath, {
+      onActivity: (at) => emit({ event: 'usage:activity', payload: at }),
+    }),
     headlessStarts: new HeadlessStartRequests(),
     headlessCapacity,
     startSessionChanges: () => {
@@ -3608,6 +3614,7 @@ async function main(): Promise<void> {
       }
     }
   }
+  context.usageActivity.start()
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
   const recovery = Promise.allSettled([
     recoverHeadless(),
@@ -3629,6 +3636,7 @@ async function main(): Promise<void> {
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['plugins:operation', 'subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
+    'usage:activity',
     'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
     'headless:set-prediction-enabled',
@@ -3719,6 +3727,7 @@ async function main(): Promise<void> {
   context.acp?.close()
   if (context.remote) await waitForShutdown('remote sharing', context.remote.service.close(), 750)
   context.feishu.disable()
+  context.usageActivity.stop()
   usageWorker.close()
   const admittedWrites = Promise.all([queue, context.stopWorktreeRetry()])
   context.worktreeAutomation.closeAdmission()
