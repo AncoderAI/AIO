@@ -2045,7 +2045,22 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [canonicalBotConversationId, reportBotConversationId, role])
 
   const historyMessages = useMemo(() => interleaveSteeredInputs(scope?.messages ?? []), [scope?.messages])
-  const historyLength = historyMessages.length
+  const displayedMessages = useMemo<HeadlessBotMessage[]>(() => {
+    const queued = scope?.queued?.filter(({ embeddedJobId }) => !embeddedJobId) ?? []
+    if (!queued.length) return historyMessages
+    // Preserve transcript order, including untimed fragments of split replies.
+    const messages = [...historyMessages]
+    for (const input of queued) {
+      const timestamp = input.submittedAt
+      const index = timestamp === undefined ? -1 : messages.findIndex(message =>
+        message.timestamp !== undefined && message.timestamp > timestamp)
+      messages.splice(index < 0 ? messages.length : index, 0, {
+        role: 'user', text: input.text, images: input.images, timestamp, queuedMessageId: input.id,
+      })
+    }
+    return messages
+  }, [historyMessages, scope?.queued])
+  const historyLength = displayedMessages.length
   // Freeze the first mounted index while visible so streaming and new turns
   // never evict the row being read. A tab switch starts at the recent tail.
   const session = scope?.history?.session
@@ -2062,16 +2077,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       setRenderedHistory({ key, session, start: historyStart })
     }
   }, [visible, initialSession, historyLength, renderedHistory, key, session, historyStart])
-  // Keep every queued follow-up in the transcript as a pending user message.
-  // A separate queue banner duplicates the same text and hides it from the
-  // conversation the user is reading.
-  const displayedMessages = useMemo<HeadlessBotMessage[]>(() => {
-    const messages = historyMessages
-    const queued = scope?.queued?.filter(({ embeddedJobId }) => !embeddedJobId) ?? []
-    return queued.length ? [...messages, ...queued.map((message): HeadlessBotMessage => ({
-      role: 'user', text: message.text, images: message.images, timestamp: message.submittedAt,
-    }))] : messages
-  }, [historyMessages, scope?.queued])
   const historyAnchors = useMemo(() => {
     const keys = displayedMessages.map(historyMessageKey)
     const occurrenceFromEnd = new Array<number>(keys.length)
@@ -2146,7 +2151,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
   }, [flushHistoryPosition])
   useLayoutEffect(() => { messageElements.current.length = displayedMessages.length }, [displayedMessages.length])
-  const returnToLatest = () => {
+  const returnToLatest = useStableCallback(() => {
     flushHistoryPosition()
     if (historyPositionKey) saveHistoryReadingPosition(window.localStorage, historyPositionKey)
     restoredHistoryPosition.current = historyPositionKey
@@ -2154,7 +2159,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     preserveOlderScroll.current = undefined
     followMessages.current = true
     setShowLatestMessages(false)
-  }
+  })
   useLayoutEffect(() => {
     followMessages.current = true
     localReadingTop.current = 0
@@ -2180,6 +2185,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       setShowLatestMessages(false)
     }
   })
+  const reply = scope?.job
+  const previousReply = useRef(reply)
+  useLayoutEffect(() => {
+    const previous = previousReply.current
+    previousReply.current = reply
+    if (visible && !readOnly && reply && !followMessages.current
+      && (previous?.text !== reply.text || previous?.status !== reply.status)) returnToLatest()
+  }, [visible, readOnly, reply, returnToLatest])
   useLayoutEffect(() => {
     if (preview && messagesRef.current) messagesRef.current.scrollTop = messagesRef.current.scrollHeight
     else followLatestMessage()
@@ -2341,8 +2354,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           || (previousUserTime !== undefined && date.getTime() - previousUserTime >= 30 * 60_000))
         if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
         const pendingInput = message.queuedMessageId === undefined
-          ? index >= historyLength ? scope?.queued?.filter(({ embeddedJobId }) => !embeddedJobId)[index - historyLength] : undefined
+          ? undefined
           : scope?.queued?.find(({ id }) => id === message.queuedMessageId)
+        const lastHistoryMessage = message === historyMessages.at(-1)
         const isPending = Boolean(pendingInput)
         const editableImages = message.images?.every(isDraftImage) ? message.images : undefined
         const editingAllowed = !readOnly && !isPending && isUser && Boolean(key && canSend && (message.text || editableImages?.length))
@@ -2378,14 +2392,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               ? `较早的 ${message.textStartOffset.toLocaleString(locale)} 个字符已从实时视图移除，任务仍在继续运行。`
               : `${message.textStartOffset.toLocaleString(locale)} earlier characters were removed from the live view while the task continues.`}
           </small> : null}
-          {pendingStart && index === historyLength - 1 && !message.text && !scope?.waitingForWorktree
+          {pendingStart && lastHistoryMessage && !message.text && !scope?.waitingForWorktree
             ? <small role="status">{pendingStart === 'queued'
               ? (locale === 'zh-CN' ? '正在排队，等待可用执行名额。可点击停止取消。' : 'Queued for an available slot. Select Stop to cancel.')
               : (locale === 'zh-CN' ? '正在启动…' : 'Starting…')}</small>
             : null}
-          <AssistantReply message={message} streaming={running && index === historyLength - 1} onOpenFileLink={openFileLink} />
+          <AssistantReply message={message} streaming={running && lastHistoryMessage} onOpenFileLink={openFileLink} />
         </> : <p>{message.text}</p>}
-        {isPending && preparing && index === historyLength ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
+        {isPending && preparing && pendingInput === scope?.queued?.[0] ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
         {pendingInput?.deliveryUncertain ? <>
           <small role="status">
             {locale === 'zh-CN' ? '需要确认投递状态，请核对后再发送。' : 'Delivery needs confirmation. Verify before sending again.'}
