@@ -129,22 +129,6 @@ internal static class AioHiddenLaunch
 }
 `
 
-const LIST_TASKS_SCRIPT = `$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$rows = @(Get-ScheduledTask | ForEach-Object {
-  $task = $_
-  $action = @($task.Actions) | Select-Object -First 1
-  [pscustomobject]@{
-    TaskName = [string]$task.TaskName
-    TaskPath = [string]$task.TaskPath
-    State = [string]$task.State
-    Execute = if ($action) { [string]$action.Execute } else { '' }
-    Arguments = if ($action) { [string]$action.Arguments } else { '' }
-    WorkingDirectory = if ($action) { [string]$action.WorkingDirectory } else { '' }
-  }
-})
-ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress`
-
 const LIST_REGISTERED_TASKS_SCRIPT = `$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $rows = @()
@@ -426,11 +410,95 @@ function parseTaskList(stdout: string): WindowsScheduledTask[] {
   return tasks
 }
 
+function decodeXmlText(value: string): string {
+  return value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (match, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const code = Number.parseInt(entity.slice(2), 16)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match
+    }
+    if (entity.startsWith('#')) {
+      const code = Number.parseInt(entity.slice(1), 10)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match
+    }
+    switch (entity) {
+      case 'amp': return '&'
+      case 'lt': return '<'
+      case 'gt': return '>'
+      case 'quot': return '"'
+      case 'apos': return "'"
+      default: return match
+    }
+  })
+}
+
+function xmlElementText(scope: string, name: string): string | undefined {
+  const match = new RegExp(`<${name}(?:\\s[^>]*)?\\s*(?:\\/>|>([\\s\\S]*?)<\\/${name}>)`).exec(scope)
+  if (!match) return undefined
+  return decodeXmlText(match[1] ?? '')
+}
+
+function xmlDirectChildText(scope: string, name: string): string | undefined {
+  const tag = /<(\/?)([A-Za-z_][\w:.-]*)([^>]*?)(\/?)>/g
+  let depth = 0
+  for (let match = tag.exec(scope); match; match = tag.exec(scope)) {
+    const closing = match[1] === '/'
+    const tagName = match[2]
+    const selfClosing = match[4] === '/'
+    if (closing) {
+      if (depth > 0) depth--
+      continue
+    }
+    if (depth === 0 && tagName === name) {
+      if (selfClosing) return ''
+      const closeIndex = scope.indexOf(`</${name}>`, tag.lastIndex)
+      return closeIndex === -1 ? undefined : decodeXmlText(scope.slice(tag.lastIndex, closeIndex))
+    }
+    if (!selfClosing) depth++
+  }
+  return undefined
+}
+
+export function parseTaskXmlList(stdout: string): WindowsScheduledTask[] {
+  const cleaned = stdout.replace(/<!--[\s\S]*?-->/g, '')
+  const tasks: WindowsScheduledTask[] = []
+  const block = /<Task(?:\s[^>]*)?>([\s\S]*?)<\/Task>/g
+  for (const match of cleaned.matchAll(block)) {
+    const body = match[1]
+    const uriMatch = /<URI>([\s\S]*?)<\/URI>/.exec(body)
+    if (!uriMatch) continue
+    const rawUri = decodeXmlText(uriMatch[1]).trim()
+    if (!rawUri) continue
+    const uri = rawUri.startsWith('\\') ? rawUri : `\\${rawUri}`
+    const lastSlash = uri.lastIndexOf('\\')
+    const taskName = uri.slice(lastSlash + 1)
+    if (!taskName) continue
+    const taskPath = lastSlash <= 0 ? '\\' : uri.slice(0, lastSlash + 1)
+    const execMatch = /<Exec(?:\s[^>]*)?>([\s\S]*?)<\/Exec>/.exec(body)
+    const execBody = execMatch?.[1] ?? ''
+    const settingsMatch = /<Settings(?:\s[^>]*)?>([\s\S]*?)<\/Settings>/.exec(body)
+    const settingsBody = settingsMatch?.[1] ?? ''
+    const enabled = xmlDirectChildText(settingsBody, 'Enabled')
+    const state = enabled !== undefined && /^false$/i.test(enabled.trim()) ? 'Disabled' : 'Ready'
+    const task: WindowsScheduledTask = {
+      taskName,
+      taskPath,
+      state,
+      execute: xmlElementText(execBody, 'Command') ?? '',
+      arguments: xmlElementText(execBody, 'Arguments') ?? '',
+      workingDirectory: xmlElementText(execBody, 'WorkingDirectory') ?? '',
+    }
+    const hidden = xmlDirectChildText(settingsBody, 'Hidden')
+    if (hidden !== undefined) task.hidden = /^true$/i.test(hidden.trim())
+    tasks.push(task)
+  }
+  return tasks
+}
+
 export function createWindowsScheduledTaskHost(localAppData = process.env.LOCALAPPDATA ?? ''): WindowsScheduledTaskHost {
   if (!localAppData) throw new Error('LOCALAPPDATA is unavailable')
   const launcherDirectory = join(localAppData, 'AIO', 'hidden-launcher')
   const launcherPath = join(launcherDirectory, 'aio-hidden-launch.exe')
-  const runPowerShell = async (script: string, env: Record<string, string> = {}, timeout = 5_000): Promise<string> => {
+  const runPowerShell = async (script: string, env: Record<string, string> = {}, timeout = 15_000): Promise<string> => {
     const { stdout } = await execFileAsync(powershellPath(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
       encoding: 'utf8',
       timeout,
@@ -442,7 +510,15 @@ export function createWindowsScheduledTaskHost(localAppData = process.env.LOCALA
   }
   return {
     async list() {
-      return parseTaskList(await runPowerShell(LIST_TASKS_SCRIPT))
+      const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? 'C:\\Windows'
+      const schtasks = join(systemRoot, 'System32', 'schtasks.exe')
+      const { stdout } = await execFileAsync(schtasks, ['/query', '/xml'], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        maxBuffer: 32 * 1024 * 1024,
+        windowsHide: true,
+      })
+      return parseTaskXmlList(stdout)
     },
     async listRegistered() {
       return parseTaskList(await runPowerShell(LIST_REGISTERED_TASKS_SCRIPT, {}, 30_000))
@@ -510,6 +586,8 @@ export class WindowsScheduledTasksService {
   private queue: Promise<unknown> = Promise.resolve()
   private started = false
   private stopped = false
+  private shutdownPromise?: Promise<void>
+  private cleanupCompleted = false
 
   constructor(options: WindowsScheduledTasksOptions = {}) {
     this.enabled = options.enabled ?? (options.platform ?? process.platform) === 'win32'
@@ -564,9 +642,9 @@ export class WindowsScheduledTasksService {
 
   shutdown(): Promise<void> {
     if (!this.enabled || !this.host) return Promise.resolve()
-    if (this.stopped) return this.queue.then(() => undefined)
     this.stopped = true
-    return this.enqueue(() => this.removeAllManagedTasks())
+    if (!this.shutdownPromise) this.shutdownPromise = this.enqueue(() => this.removeAllManagedTasks())
+    return this.shutdownPromise
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -596,19 +674,39 @@ export class WindowsScheduledTasksService {
 
   private async reconcileNow(): Promise<void> {
     const host = this.host
-    if (!host) return
+    if (!host || this.stopped) return
     const tasks = await host.list()
+    if (this.stopped) {
+      await this.cleanupFromList(tasks)
+      return
+    }
     const managed = tasks.filter(isManagedScheduledTask)
     const removals: WindowsScheduledTask[] = []
     const wraps: WindowsScheduledTask[] = []
     for (const task of managed) {
+      if (this.stopped) {
+        await this.cleanupFromList(tasks)
+        return
+      }
       if (isScheduledTaskDisabled(task) || (await this.referencesMissingWorktree(task))) {
+        if (this.stopped) {
+          await this.cleanupFromList(tasks)
+          return
+        }
         removals.push(task)
         continue
       }
       if (!isScheduledTaskHidden(task)) wraps.push(task)
     }
+    if (this.stopped) {
+      await this.cleanupFromList(tasks)
+      return
+    }
     if (removals.length) await this.removeTasks(removals)
+    if (this.stopped) {
+      await this.cleanupFromList(tasks)
+      return
+    }
     if (!wraps.length) return
     let launcher: string
     try {
@@ -617,7 +715,15 @@ export class WindowsScheduledTasksService {
       this.log(`hidden launcher unavailable: ${errorMessage(error)}`)
       return
     }
+    if (this.stopped) {
+      await this.cleanupFromList(tasks)
+      return
+    }
     for (const task of wraps) {
+      if (this.stopped) {
+        await this.cleanupFromList(tasks)
+        return
+      }
       try {
         const argumentsLine = buildHiddenLauncherArguments(task.execute, task.arguments)
         await host.wrap(task, launcher, argumentsLine)
@@ -626,25 +732,51 @@ export class WindowsScheduledTasksService {
         this.log(`wrap failed for ${taskKey(task)}: ${errorMessage(error)}`)
       }
     }
+    if (this.stopped) await this.cleanupFromList(tasks)
   }
 
   private async removeForWorktreeNow(worktreePath: string): Promise<void> {
     const host = this.host
-    if (!host) return
-    const tasks = (await host.list()).filter(isManagedScheduledTask)
+    if (!host || this.stopped) return
+    const allTasks = await host.list()
+    if (this.stopped) {
+      await this.cleanupFromList(allTasks)
+      return
+    }
+    const tasks = allTasks.filter(isManagedScheduledTask)
     const removals: WindowsScheduledTask[] = []
     for (const task of tasks) {
+      if (this.stopped) {
+        await this.cleanupFromList(allTasks)
+        return
+      }
       const fileContents = await this.readTaskFileContents(task)
+      if (this.stopped) {
+        await this.cleanupFromList(allTasks)
+        return
+      }
       if (scheduledTaskReferencesWorktree(task, worktreePath, fileContents)) removals.push(task)
     }
+    if (this.stopped) {
+      await this.cleanupFromList(allTasks)
+      return
+    }
     if (removals.length) await this.removeTasks(removals)
+    if (this.stopped) await this.cleanupFromList(allTasks)
   }
 
   private async removeAllManagedTasks(): Promise<void> {
+    if (this.cleanupCompleted) return
     const host = this.host
     if (!host) return
-    const tasks = (await host.list()).filter(isManagedScheduledTask)
-    if (tasks.length) await this.removeTasks(tasks)
+    await this.cleanupFromList(await host.list())
+  }
+
+  private async cleanupFromList(tasks: WindowsScheduledTask[]): Promise<void> {
+    if (this.cleanupCompleted) return
+    const managed = tasks.filter(isManagedScheduledTask)
+    if (managed.length) await this.removeTasks(managed)
+    this.cleanupCompleted = true
   }
 
   private async removeTasks(tasks: WindowsScheduledTask[]): Promise<void> {

@@ -57,7 +57,9 @@ describe('P0 OMP plugin installation through plugins:install', () => {
     const rust = readFileSync(`${root}src-tauri/src/workbench.rs`, 'utf8')
     expect(service).toMatch(/case 'plugins:install':\s*return pluginOperations\(context\)\.legacyInstall\(context\.plugins, first\)/)
     expect(service).toMatch(/case 'plugins:mutate-capability':\s*return pluginOperations\(context\)\.legacyMutate\(context\.plugins, first\)/)
-    const routing = rust.match(/let routed_channel = match channel\.as_str\(\) \{([\s\S]*?)\};\s*let service =/)?.[1]
+    const routing = rust.match(
+      /let routed_channel = match channel\.as_str\(\) \{([\s\S]*?)\};\s*(?:let platform_reply = platform_timeout\(routed_channel, &args\);\s*)?let service =/,
+    )?.[1]
     expect(routing).toContain('other => other')
     expect(routing).not.toContain('"plugins:install"')
     const deadlines = rust.match(/let timeout = match routed_channel \{([\s\S]*?)\};/)?.[1]
@@ -65,7 +67,7 @@ describe('P0 OMP plugin installation through plugins:install', () => {
     expect(deadlines).toContain('"coding-plugins:install-cli" => Duration::from_secs(480)')
     expect(deadlines).toContain(`_ => Duration::from_secs(${bridgeMs / 1000})`)
     expect(rust).toMatch(
-      /response\.recv_timeout\(timeout\)[\s\S]*?Err\(err\) => \{\s*pending\.lock\(\).*\.remove\(&id\);\s*Err\(format!\("No response from AIO service/,
+      /response\.recv_timeout\(timeout\)[\s\S]*?Err\(err\) => \{\s*pending\.lock\(\).*\.remove\(&id\);[\s\S]*?Err\(format!\("No response from AIO service/,
     )
   })
 })
