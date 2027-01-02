@@ -202,7 +202,16 @@ export class OmpHeadlessExecution {
 
   private startSmoke(cwd: string, prompt: string, resume?: string): OmpStartReceipt {
     const prefix = this.options.smokePromptPrefix
-    if (prefix && prompt.startsWith(prefix)) prompt = prompt.slice(prefix.length)
+    const marker = '\n\nUser task:\n'
+    if (prefix && prompt.startsWith(prefix)) {
+      prompt = prompt.slice(prefix.length)
+    } else if (prefix?.endsWith(marker)) {
+      const systemPrompt = prefix.slice(0, -marker.length)
+      if (prompt.startsWith(systemPrompt)) {
+        const boundary = prompt.indexOf(marker, systemPrompt.length)
+        if (boundary >= 0) prompt = prompt.slice(boundary + marker.length)
+      }
+    }
     const runtimeId = randomUUID()
     if (resume && (dirname(resolve(resume)) !== cwd || !/^\.aio-smoke-omp-[0-9a-f-]{36}\.jsonl$/.test(basename(resume)))) {
       throw new Error('OMP session belongs to a different project')

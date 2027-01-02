@@ -57,6 +57,21 @@ function stubBridge(initialActivity: number | null) {
     subscriptions: { list: empty },
     usage: {
       snapshot: async () => null,
+      query: async () => ({
+        snapshot: 'test',
+        asOf: start,
+        options: { apps: [], providers: [], models: [] },
+        overview: {
+          inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0,
+          requests: 0, cacheHitRate: 0, costUsd: 0, estimatedRequests: 0, unpricedRequests: 0,
+        },
+        intervalMs: 3_600_000,
+        trend: [],
+        providers: [],
+        models: [],
+        requests: { page: 1, pageSize: 50, total: 0, items: [] },
+        skippedFiles: 0,
+      }),
       onActivity: (callback: (at: number) => void) => {
         state.emit = callback
         return () => { if (state.emit === callback) state.emit = undefined }

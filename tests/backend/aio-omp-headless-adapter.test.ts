@@ -150,6 +150,14 @@ describe('OMP plugin headless execution', () => {
     await expect(execution.start(resolve(project, 'research'), 'other project', undefined, undefined, firstSession)).rejects.toThrow('different project')
   })
 
+  it('streams smoke replies when skill instructions precede the user task', async () => {
+    const marker = '\n\nUser task:\n'
+    const prefix = 'Follow-up system prompt' + marker
+    const { execution } = fixture({ smoke: true, smokePromptPrefix: prefix })
+    const receipt = await execution.start(project, 'Follow-up system prompt\n\nExtra skill instructions' + marker + 'AIO smoke stream')
+    await expect(receipt.done).resolves.toMatchObject({ text: 'AIO smoke streamed reply' })
+  })
+
   it('leaves a supplement queued during compaction and accepts it once streaming resumes', async () => {
     let compacting = true
     const { execution, agents } = fixture()
