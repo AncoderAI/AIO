@@ -459,6 +459,7 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   const [opId, setOpId] = useState('')
   const [status, setStatus] = useState<DistributionOp>()
   const [receipt, setReceipt] = useState<DistributionReceipt>()
+  const attempt = useRef<{ key: string; opId: string } | undefined>(undefined)
   const discover = grant.operations.includes('discover')
   const capabilities = normalizeDistributionCapabilities(api.capabilities)
   const repairMode = capabilities.repair && capabilities.mode === 'repair'
@@ -466,6 +467,7 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   const commitAction: 'apply' | 'promote' | 'rollback' =
     planMode === 'promote' || planMode === 'rollback' ? planMode : 'apply'
   const clearPlan = useCallback(() => {
+    attempt.current = undefined
     setPlan(undefined)
     setPlanMode(undefined)
     setConfirmed('')
@@ -572,7 +574,9 @@ function DistributionPanel({ grant, scope, zh, live, api, changed }: PanelProps 
   function commit(action: 'apply' | 'promote' | 'rollback') {
     if (!plan || !planMode || confirmed !== plan.planId || !live() || request.busy) return
     if (action !== commitAction || !planAllowsConfirm()) return
-    const id = crypto.randomUUID()
+    const key = JSON.stringify([plan.planId, action, plan.epoch])
+    if (attempt.current?.key !== key) attempt.current = { key, opId: crypto.randomUUID() }
+    const id = attempt.current.opId
     setOpId(id)
     setStatus(undefined)
     setReceipt(undefined)

@@ -976,6 +976,51 @@ describe('PluginProjectView project plugins', () => {
     expect(container.textContent).toContain('grant-1')
   })
 
+  it('reuses the same opId when retrying a distribution apply after an unknown result and keeps it for status and reconcile', async () => {
+    const events = eventBus()
+    let applyAttempts = 0
+    const distApi = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.action === 'preview' || input.action === 'confirm') return { ok: true, value: distributionPlan() }
+      if (input.action === 'apply') {
+        applyAttempts += 1
+        if (applyAttempts === 1) return { ok: false, code: 'timeout', requestId: 'req-timeout' }
+        return { ok: true, value: distributionReceipt(String(input.opId)) }
+      }
+      if (input.action === 'status' || input.action === 'reconcile') return { ok: true, value: distributionOp(String(input.opId)) }
+      return { ok: false, code: 'invalid', requestId: 'x' }
+    })
+    await renderProject({ projectGrants: grantMock(), distributionV1: distApi, ...events.handlers })
+    await authorize(['manage'])
+    await change(control('Distribution source'), 'lab')
+    await change(control('Release digest'), DIGEST)
+    await click(button('Preview distribution'))
+    await click(button('Confirm plan'))
+    await click(button('Apply distribution'))
+    const applyCalls = () => distApi.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((input) => input.action === 'apply')
+    expect(applyCalls()).toHaveLength(1)
+    const firstApply = applyCalls()[0]
+    expect(firstApply).toMatchObject({ ...SCOPE, action: 'apply', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('timed out')
+    expect(container.textContent).toContain('dist-plan-1')
+    expect(button('Apply distribution').disabled).toBe(false)
+
+    await click(button('Apply distribution'))
+    expect(applyCalls()).toHaveLength(2)
+    const secondApply = applyCalls()[1]
+    expect(secondApply).toMatchObject({ ...SCOPE, action: 'apply', planId: 'dist-plan-1', expectedEpoch: 2 })
+    expect(secondApply.opId).toBe(firstApply.opId)
+    expect(container.textContent).toContain('audit-dist')
+    expect(container.textContent).toContain(String(firstApply.opId))
+
+    await click(button('Check distribution status'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'status', opId: firstApply.opId })
+    expect(container.textContent).toContain('committed')
+    await click(button('Reconcile'))
+    expect(distApi).toHaveBeenCalledWith({ ...SCOPE, action: 'reconcile', opId: firstApply.opId })
+  })
+
   it('maps runCommand and readSkill without legacy static packages and keeps ordinary manage on apply', async () => {
     const events = eventBus()
     const distApi = vi.fn(async (input: Record<string, unknown>) => {
