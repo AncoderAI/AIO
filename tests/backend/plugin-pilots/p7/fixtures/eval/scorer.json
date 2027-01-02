@@ -1,0 +1,6 @@
+{
+  "schema": "aio.p7.eval.scorer.v1",
+  "id": "synthetic-exact",
+  "version": "1.0.0",
+  "comparator": "exact-trim"
+}

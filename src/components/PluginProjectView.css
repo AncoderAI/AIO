@@ -1,0 +1,84 @@
+.plugin-project {
+  display: grid;
+  gap: 12px;
+  margin-top: 24px;
+  color: var(--text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.plugin-project h2, .plugin-project h3, .plugin-project__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+.plugin-project h2 { font-size: 14px; }
+.plugin-project h3 { font-size: 12px; font-weight: 560; }
+.plugin-project__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.plugin-project__card, .plugin-project fieldset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.plugin-project__card {
+  padding: 14px;
+  border: var(--border-width) solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+.plugin-project legend, .plugin-project p {
+  margin: 0;
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.55;
+}
+.plugin-project legend { margin-bottom: 8px; }
+.plugin-project [role="alert"] { color: var(--danger); }
+.plugin-project label { display: grid; gap: 5px; font-size: 11px; }
+.plugin-project label:has(input[type="checkbox"]), .plugin-project label:has(select) {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.plugin-project input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
+.plugin-project input[type="text"], .plugin-project select, .plugin-project textarea, .plugin-project pre {
+  min-width: 0;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 7px 9px;
+  border: var(--border-width) solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.plugin-project textarea, .plugin-project pre, .plugin-project code {
+  font-family: ui-monospace, Consolas, monospace;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.plugin-project textarea { width: 100%; resize: vertical; }
+.plugin-project pre { max-height: 240px; overflow: auto; white-space: pre-wrap; }
+.plugin-project code { font-size: 10px; color: var(--text-secondary); }
+.plugin-project article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding-top: 10px;
+  border-top: var(--border-width) solid var(--border);
+}
+.plugin-project article > button { justify-self: start; }
+.plugin-project button[aria-pressed="true"] { border-color: var(--accent); }
+.plugin-project :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

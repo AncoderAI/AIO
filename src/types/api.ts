@@ -3,12 +3,506 @@
  * webview attribute must match the main process's will-attach-webview gate
  * exactly, or webview attach is silently blocked.
  */
+import type { Capability, CapabilityLock } from '../../research/tauri-spike/contracts/plugins/packages'
+import type { ProjectArtifactRequest, ProjectArtifactResponse } from '../../research/tauri-spike/contracts/plugins/project-artifacts'
 import type { HeadlessProvider, TerminalAgent } from '../../research/tauri-spike/contracts/plugins/providers'
+import type { GrantedScope, ProjectGrantRequest, ProjectReply, StaticPackageRequest } from '../../research/tauri-spike/contracts/plugins/static-packages'
 import type { CodingActivity, CodingMessage } from './coding'
 import type { ScheduledTaskRecord } from './scheduled-tasks'
 import type { UsageQuery, UsageRequest, UsageResult } from './usage'
 
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
+
+export interface ProjectGrantResults {
+  request: { grantId: string; expiresAt: number }
+  revoke: { revoked: true }
+}
+
+type StaticDiff = { bound: string[]; removed: string[]; retained: string[] }
+type StaticIdentity = { sourceId: 'aio'; publisher: string; id: string; version: string; digest: string }
+type StaticDegraded = Array<Capability & { consumer: string }>
+type StaticText<K extends 'panel' | 'command' | 'skill'> = {
+  kind: K; key: string; digest: string; text: string; epoch: number
+}
+
+export interface StaticPackageResults {
+  preview: {
+    planId: string; epoch: number; diff: StaticDiff; repair: boolean
+    locks: CapabilityLock[]; degraded: StaticDegraded; expiresAt: number
+  } & Partial<StaticIdentity & { permissions: never[] }>
+  apply: StaticDiff & { epoch: number }
+  status: { state: 'committed'; epoch: number } | { state: 'unknown' }
+  list: {
+    epoch: number
+    items: Array<StaticIdentity & {
+      handle: string; key: string; kind: 'panel' | 'command' | 'skill'; contributionId: string; degraded: StaticDegraded
+    }>
+    next?: string
+  }
+  openPanel: StaticText<'panel'>
+  runCommand: StaticText<'command'> & { auditId: string }
+  readSkill: StaticText<'skill'>
+}
+
+export type PluginProjectInvalidation = { projectId: string }
+export type StaticPackagesChanged = PluginProjectInvalidation & { epoch: number }
+
+export type DistributionAction = 'preview' | 'confirm' | 'apply' | 'status' | 'list' | 'openPanel'
+  | 'runCommand' | 'readSkill' | 'repair' | 'promote' | 'rollback' | 'reconcile'
+// Mirrors contracts/plugins/distribution.ts without node-only imports. Renderer
+// types expose requests and results only; native confirmation stays in the host.
+export type DistributionRequest = GrantedScope & (
+  | { action: 'preview'; sourceId: string; releaseDigest: string; select?: Record<string, string> }
+  | { action: 'preview' | 'repair'; sourceId: string; unbind: string[] }
+  | { action: 'confirm'; planId: string }
+  | { action: 'apply' | 'promote' | 'rollback'; planId: string; opId: string; expectedEpoch: number }
+  | { action: 'status' | 'reconcile'; opId: string }
+  | { action: 'list'; cursor?: string }
+  | { action: 'openPanel' | 'runCommand' | 'readSkill'; handle: string }
+)
+export type DistributionError = 'invalid' | 'too_large' | 'denied' | 'integrity' | 'incompatible'
+  | 'stale' | 'conflict' | 'busy' | 'read_only' | 'unavailable' | 'timeout'
+export type DistributionReply<T> = { ok: true; value: T } | { ok: false; code: DistributionError; requestId: string }
+export type DistributionMode = 'apply' | 'promote' | 'rollback' | 'repair'
+export interface DistributionCapabilities {
+  readonly repair: boolean
+  readonly mode: DistributionMode
+}
+export type DistributionApi = (<R extends DistributionRequest>(input: R) => Promise<DistributionReply<DistributionResults[R['action']]>>) & {
+  readonly capabilities?: DistributionCapabilities
+}
+
+export interface DistributionPlan {
+  planId: string
+  epoch: number
+  diff: { bound: string[]; removed: string[]; retained: string[] }
+  stamp: {
+    domain: string; rootRevision: number; sequence: number; policyDigest: string
+    denyGeneration: number; authEpoch: number; epoch: number; expiresAt: number
+  }
+  digest: string
+  expiresAt: number
+  proofs: unknown[]
+  locks: unknown[]
+}
+export interface DistributionReceipt {
+  opId: string; epoch: number; auditId: string
+  bound: string[]; removed: string[]; retained: string[]
+}
+export interface DistributionOp {
+  intent: unknown
+  state: 'planned' | 'confirmed' | 'pending' | 'committed' | 'unknown' | 'aborted'
+  receipt?: DistributionReceipt
+}
+type DistributionIdentity = {
+  sourceId: string; publisher: string; id: string; version: string; digest: string
+}
+export type DistributionDegraded = Array<Capability & { consumer: string }>
+type DistributionText<K extends 'panel' | 'command' | 'skill'> = {
+  kind: K; key: string; digest: string; text: string; epoch: number
+}
+export interface DistributionList {
+  epoch: number
+  items: Array<DistributionIdentity & {
+    handle: string; key: string; kind: 'panel' | 'command' | 'skill'; contributionId: string
+    degraded: DistributionDegraded
+  }>
+  next?: string
+}
+export interface DistributionResults {
+  preview: DistributionPlan
+  confirm: DistributionPlan
+  apply: DistributionReceipt
+  promote: DistributionReceipt
+  rollback: DistributionReceipt
+  repair: DistributionPlan
+  status: DistributionOp
+  reconcile: DistributionOp
+  list: DistributionList
+  openPanel: DistributionText<'panel'>
+  runCommand: DistributionText<'command'> & { auditId: string }
+  readSkill: DistributionText<'skill'>
+}
+export type DistributionChanged = PluginProjectInvalidation & { epoch: number }
+
+const distributionForbidden = new Set(['__proto__', 'constructor', 'prototype'])
+const distributionStates = new Set(['planned', 'confirmed', 'pending', 'committed', 'unknown', 'aborted'])
+const distributionIntentActions = new Set(['apply', 'promote', 'rollback', 'repair'])
+
+function rejectDistribution(): never {
+  throw new Error('Invalid distribution response')
+}
+
+function distributionRecord(value: unknown, max = 256): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) rejectDistribution()
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) rejectDistribution()
+  const keys = Reflect.ownKeys(value)
+  if (keys.length > max) rejectDistribution()
+  const copy = Object.create(null) as Record<string, unknown>
+  for (const key of keys) {
+    if (typeof key !== 'string' || distributionForbidden.has(key)) rejectDistribution()
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value') || descriptor.value === undefined) rejectDistribution()
+    copy[key] = descriptor.value
+  }
+  return copy
+}
+
+function distributionShape(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
+  const row = distributionRecord(value)
+  for (const key of Object.keys(row)) {
+    if (!required.includes(key) && !optional.includes(key)) rejectDistribution()
+  }
+  for (const key of required) if (!Object.hasOwn(row, key)) rejectDistribution()
+  return row
+}
+
+function distributionExact(value: unknown, fields: readonly string[]): Record<string, unknown> {
+  return distributionShape(value, fields)
+}
+
+function distributionList(value: unknown, max: number, min = 0): unknown[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) rejectDistribution()
+  const size: unknown = Object.getOwnPropertyDescriptor(value, 'length')?.value
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size < min || size > max) rejectDistribution()
+  if (Reflect.ownKeys(value).length !== size + 1) rejectDistribution()
+  const copy: unknown[] = []
+  for (let index = 0; index < size; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(index))
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) rejectDistribution()
+    copy.push(descriptor.value)
+  }
+  return copy
+}
+
+function distributionString(value: unknown, max: number): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) rejectDistribution()
+  if (value.includes('\0') || /[\uD800-\uDFFF]/u.test(value)) rejectDistribution()
+  return value
+}
+
+function distributionToken(value: unknown): string {
+  const text = distributionString(value, 128)
+  if (!/^[A-Za-z0-9_-]+$/.test(text)) rejectDistribution()
+  return text
+}
+
+function distributionId(value: unknown): string {
+  const text = distributionString(value, 64)
+  if (!/^[a-z][a-z0-9.-]{0,63}$/.test(text) || distributionForbidden.has(text)) rejectDistribution()
+  return text
+}
+
+function distributionDigest(value: unknown): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) rejectDistribution()
+  return value
+}
+
+function distributionVersion(value: unknown): string {
+  if (typeof value !== 'string' || !/^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/.test(value)) rejectDistribution()
+  return value
+}
+
+function distributionInteger(value: unknown, min = 0): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) rejectDistribution()
+  return value
+}
+
+function distributionContributionKey(value: unknown): string {
+  const text = distributionString(value, 194)
+  if (!/^[a-z][a-z0-9.-]{0,63}\/[a-z][a-z0-9.-]{0,63}#[a-z][a-z0-9.-]{0,63}$/.test(text)) rejectDistribution()
+  return text
+}
+
+function distributionDigestList(value: unknown, max = 256): void {
+  for (const item of distributionList(value, max)) distributionDigest(item)
+}
+
+function distributionLetters(value: unknown): void {
+  for (const item of distributionList(value, 256)) distributionString(item, 256)
+}
+
+function distributionTarget(value: unknown): void {
+  const row = distributionExact(value, ['os', 'arch', 'abi'])
+  if (row.os === 'any') {
+    if (row.arch !== 'any' || row.abi !== 'none') rejectDistribution()
+  } else if (row.os === 'windows') {
+    if ((row.arch !== 'x64' && row.arch !== 'arm64') || row.abi !== 'msvc') rejectDistribution()
+  } else if (row.os === 'linux') {
+    if ((row.arch !== 'x64' && row.arch !== 'arm64') || (row.abi !== 'gnu' && row.abi !== 'musl')) rejectDistribution()
+  } else rejectDistribution()
+}
+
+function distributionCapability(value: unknown): string {
+  const row = distributionExact(value, ['name', 'version'])
+  const name = distributionId(row.name)
+  distributionInteger(row.version, 1)
+  return name
+}
+
+function distributionCapabilities(value: unknown, seen: Set<string>, max = 32): void {
+  for (const item of distributionList(value, max)) {
+    const name = distributionCapability(item)
+    if (seen.has(name)) rejectDistribution()
+    seen.add(name)
+  }
+}
+
+function distributionManifest(value: unknown): void {
+  const row = distributionExact(value, ['publisher', 'id', 'version', 'hostApi', 'contributions'])
+  distributionId(row.publisher)
+  distributionId(row.id)
+  distributionVersion(row.version)
+  if (row.hostApi !== 1) rejectDistribution()
+  const ids = new Set<string>()
+  for (const item of distributionList(row.contributions, 64, 1)) {
+    const part = distributionExact(item, ['id', 'kind', 'entry', 'activation', 'permissions', 'provides', 'requires', 'optional'])
+    const id = distributionId(part.id)
+    if (ids.has(id)) rejectDistribution()
+    ids.add(id)
+    if (part.kind !== 'panel' && part.kind !== 'command' && part.kind !== 'skill') rejectDistribution()
+    distributionString(part.entry, 16384)
+    if (part.activation !== 'manual') rejectDistribution()
+    if (distributionList(part.permissions, 0).length) rejectDistribution()
+    distributionCapabilities(part.provides, new Set())
+    const needs = new Set<string>()
+    distributionCapabilities(part.requires, needs)
+    distributionCapabilities(part.optional, needs)
+  }
+}
+
+// Release descriptors negotiate with version arrays, but a negotiated Selection
+// records the single chosen version per interface (for example { openPanel: 2 }).
+function distributionSelectionMap(value: unknown): void {
+  for (const [name, version] of Object.entries(distributionRecord(value, 64))) {
+    if (!/^[a-zA-Z][a-zA-Z0-9.-]{0,63}$/.test(distributionString(name, 64))) rejectDistribution()
+    distributionInteger(version, 1)
+  }
+}
+
+function distributionCompatibility(value: unknown): void {
+  const row = distributionExact(value, ['compatible', 'hostApi', 'blocked', 'contributions'])
+  if (typeof row.compatible !== 'boolean') rejectDistribution()
+  if (row.hostApi !== 1 && row.hostApi !== null) rejectDistribution()
+  distributionLetters(row.blocked)
+  for (const [key, selection] of Object.entries(distributionRecord(row.contributions, 256))) {
+    distributionId(key)
+    const entry = distributionExact(selection, ['methods', 'events', 'blocked', 'degraded'])
+    distributionSelectionMap(entry.methods)
+    distributionSelectionMap(entry.events)
+    distributionLetters(entry.blocked)
+    for (const item of distributionList(entry.degraded, 32)) distributionId(item)
+  }
+}
+
+export function normalizeDistributionCapabilities(value: unknown): DistributionCapabilities {
+  try {
+    const row = distributionRecord(value)
+    if (row.mode === 'repair') return { repair: true, mode: 'repair' }
+    if (row.mode === 'promote' || row.mode === 'rollback' || row.mode === 'apply') {
+      return { repair: false, mode: row.mode }
+    }
+    if (row.repair === true) return { repair: true, mode: 'repair' }
+  } catch {
+    // Fail closed to ordinary management without repair capability.
+  }
+  return { repair: false, mode: 'apply' }
+}
+
+function distributionProof(value: unknown): void {
+  const row = distributionExact(value, [
+    'sourceId', 'publisher', 'id', 'target', 'version', 'sha256', 'domain', 'releaseDigest',
+    'keyId', 'sequence', 'policyDigest', 'originalRef', 'manifest', 'compatibility',
+  ])
+  distributionId(row.sourceId)
+  distributionId(row.publisher)
+  distributionId(row.id)
+  distributionTarget(row.target)
+  distributionVersion(row.version)
+  distributionDigest(row.sha256)
+  distributionId(row.domain)
+  distributionDigest(row.releaseDigest)
+  distributionDigest(row.keyId)
+  distributionInteger(row.sequence, 1)
+  distributionDigest(row.policyDigest)
+  distributionString(row.originalRef, 4096)
+  distributionManifest(row.manifest)
+  distributionCompatibility(row.compatibility)
+}
+
+function distributionLock(value: unknown): void {
+  const row = distributionExact(value, [
+    'name', 'version', 'consumer', 'provider', 'versionOfPackage', 'digest', 'optional',
+    'consumerProof', 'providerProof',
+  ])
+  distributionId(row.name)
+  distributionInteger(row.version, 1)
+  distributionContributionKey(row.consumer)
+  distributionContributionKey(row.provider)
+  distributionVersion(row.versionOfPackage)
+  distributionDigest(row.digest)
+  if (typeof row.optional !== 'boolean') rejectDistribution()
+  distributionProof(row.consumerProof)
+  distributionProof(row.providerProof)
+}
+
+function distributionDiff(value: unknown): void {
+  const row = distributionExact(value, ['bound', 'removed', 'retained'])
+  distributionDigestList(row.bound)
+  distributionDigestList(row.removed)
+  distributionDigestList(row.retained)
+}
+
+function distributionPlan(value: unknown): string {
+  const row = distributionExact(value, ['planId', 'epoch', 'diff', 'stamp', 'digest', 'expiresAt', 'proofs', 'locks'])
+  const planId = distributionToken(row.planId)
+  const epoch = distributionInteger(row.epoch)
+  distributionDiff(row.diff)
+  const stamp = distributionExact(row.stamp, [
+    'domain', 'rootRevision', 'sequence', 'policyDigest', 'denyGeneration', 'authEpoch', 'epoch', 'expiresAt',
+  ])
+  distributionId(stamp.domain)
+  distributionInteger(stamp.rootRevision, 1)
+  distributionInteger(stamp.sequence, 1)
+  distributionDigest(stamp.policyDigest)
+  distributionInteger(stamp.denyGeneration)
+  distributionInteger(stamp.authEpoch)
+  if (distributionInteger(stamp.epoch) !== epoch) rejectDistribution()
+  distributionInteger(stamp.expiresAt, 1)
+  distributionDigest(row.digest)
+  distributionInteger(row.expiresAt, 1)
+  for (const item of distributionList(row.proofs, 256)) distributionProof(item)
+  for (const item of distributionList(row.locks, 256)) distributionLock(item)
+  return planId
+}
+
+function distributionReceipt(value: unknown, match?: { opId?: string; epoch?: number }): { opId: string; epoch: number } {
+  const row = distributionExact(value, ['opId', 'epoch', 'auditId', 'bound', 'removed', 'retained'])
+  const opId = distributionToken(row.opId)
+  const epoch = distributionInteger(row.epoch)
+  distributionToken(row.auditId)
+  distributionDigestList(row.bound)
+  distributionDigestList(row.removed)
+  distributionDigestList(row.retained)
+  if (match?.opId !== undefined && opId !== match.opId) rejectDistribution()
+  if (match?.epoch !== undefined && epoch !== match.epoch) rejectDistribution()
+  return { opId, epoch }
+}
+
+function distributionIntent(value: unknown): { opId: string; expectedEpoch: number } {
+  const row = distributionExact(value, [
+    'v', 'identityDomain', 'projectInstance', 'subjectId', 'binding', 'action', 'opId', 'requestKey',
+    'parameterDigest', 'target', 'expectedEpoch', 'sourceId', 'publisher',
+  ])
+  if (row.v !== 1) rejectDistribution()
+  distributionString(row.identityDomain, 256)
+  distributionString(row.projectInstance, 256)
+  distributionString(row.subjectId, 256)
+  distributionString(row.binding, 256)
+  if (typeof row.action !== 'string' || !distributionIntentActions.has(row.action)) rejectDistribution()
+  const opId = distributionToken(row.opId)
+  distributionToken(row.requestKey)
+  distributionDigest(row.parameterDigest)
+  distributionTarget(row.target)
+  const expectedEpoch = distributionInteger(row.expectedEpoch)
+  distributionId(row.sourceId)
+  distributionId(row.publisher)
+  return { opId, expectedEpoch }
+}
+
+function distributionOp(value: unknown, expectedOpId?: string): void {
+  const row = distributionShape(value, ['intent', 'state'], ['receipt'])
+  if (typeof row.state !== 'string' || !distributionStates.has(row.state)) rejectDistribution()
+  const intent = distributionIntent(row.intent)
+  if (expectedOpId !== undefined && intent.opId !== expectedOpId) rejectDistribution()
+  if (row.state === 'committed') {
+    if (!Object.hasOwn(row, 'receipt')) rejectDistribution()
+    distributionReceipt(row.receipt, { opId: intent.opId, epoch: intent.expectedEpoch + 1 })
+  } else if (Object.hasOwn(row, 'receipt')) rejectDistribution()
+}
+
+function distributionResultList(value: unknown): void {
+  const row = distributionShape(value, ['epoch', 'items'], ['next'])
+  distributionInteger(row.epoch)
+  for (const item of distributionList(row.items, 256)) {
+    const entry = distributionExact(item, [
+      'sourceId', 'publisher', 'id', 'version', 'digest', 'handle', 'key', 'kind', 'contributionId', 'degraded',
+    ])
+    distributionId(entry.sourceId)
+    distributionId(entry.publisher)
+    distributionId(entry.id)
+    distributionVersion(entry.version)
+    distributionDigest(entry.digest)
+    distributionToken(entry.handle)
+    distributionContributionKey(entry.key)
+    if (entry.kind !== 'panel' && entry.kind !== 'command' && entry.kind !== 'skill') rejectDistribution()
+    distributionId(entry.contributionId)
+    for (const item of distributionList(entry.degraded, 32)) {
+      const degraded = distributionExact(item, ['name', 'version', 'consumer'])
+      distributionId(degraded.name)
+      distributionInteger(degraded.version, 1)
+      distributionContributionKey(degraded.consumer)
+    }
+  }
+  if (Object.hasOwn(row, 'next')) distributionToken(row.next)
+}
+
+function distributionText(value: unknown, kind: 'panel' | 'command' | 'skill'): void {
+  const row = kind === 'command'
+    ? distributionExact(value, ['kind', 'key', 'digest', 'text', 'epoch', 'auditId'])
+    : distributionExact(value, ['kind', 'key', 'digest', 'text', 'epoch'])
+  if (row.kind !== kind) rejectDistribution()
+  distributionContributionKey(row.key)
+  distributionDigest(row.digest)
+  distributionString(row.text, 16384)
+  distributionInteger(row.epoch)
+  if (kind === 'command') distributionToken(row.auditId)
+}
+
+export function isValidDistributionResult(
+  request: { action: DistributionAction; planId?: string; opId?: string; expectedEpoch?: number },
+  value: unknown,
+): boolean {
+  try {
+    switch (request.action) {
+      case 'preview':
+      case 'repair':
+        distributionPlan(value)
+        return true
+      case 'confirm':
+        return typeof request.planId === 'string' && distributionPlan(value) === request.planId
+      case 'apply':
+      case 'promote':
+      case 'rollback': {
+        if (typeof request.opId !== 'string' || typeof request.expectedEpoch !== 'number') return false
+        const receipt = distributionReceipt(value)
+        return receipt.opId === request.opId && receipt.epoch === request.expectedEpoch + 1
+      }
+      case 'status':
+      case 'reconcile':
+        if (typeof request.opId !== 'string') return false
+        distributionOp(value, request.opId)
+        return true
+      case 'list':
+        distributionResultList(value)
+        return true
+      case 'openPanel':
+        distributionText(value, 'panel')
+        return true
+      case 'runCommand':
+        distributionText(value, 'command')
+        return true
+      case 'readSkill':
+        distributionText(value, 'skill')
+        return true
+      default:
+        return false
+    }
+  } catch {
+    return false
+  }
+}
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type WorkspaceView = 'memory' | 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
@@ -1693,6 +2187,17 @@ export interface PrimeWorkApi {
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
+    projectGrants?<R extends ProjectGrantRequest>(input: R): Promise<ProjectReply<ProjectGrantResults[R['action']]>>
+    staticPackages?<R extends StaticPackageRequest>(input: R): Promise<ProjectReply<StaticPackageResults[R['action']]>>
+    projectArtifacts?<R extends ProjectArtifactRequest>(input: R): Promise<ProjectArtifactResponse<R['action']>>
+    distributionV1?: DistributionApi
+    onDistributionChanged?(callback: (event: DistributionChanged) => void): () => void
+    onDistributionInvalidated?(callback: () => void): () => void
+    onProjectGrantsInvalidated?(callback: (event: PluginProjectInvalidation) => void): () => void
+    onStaticPackagesChanged?(callback: (event: StaticPackagesChanged) => void): () => void
+    onStaticPackagesInvalidated?(callback: () => void): () => void
+    onProjectArtifactsChanged?(callback: (event: PluginProjectInvalidation) => void): () => void
+    onProjectArtifactsInvalidated?(callback: (event: PluginProjectInvalidation) => void): () => void
     cancelReview?(input: { projectId: string, projectPath: string, requestId: string }): Promise<boolean>
     review?(input: { projectId: string, projectPath: string, requestId?: string }): Promise<{
       truncated: boolean

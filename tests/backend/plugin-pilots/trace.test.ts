@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { parsePackage } from '../../../research/tauri-spike/contracts/plugins/packages'
 import { openPackages, packageDigest } from '../../../research/tauri-spike/platform/plugins/packages'
 import { createTracePilot, MAX_TRACE_BYTES, MAX_TRACE_LINE_LENGTH, MAX_TRACE_LINES, manifest, summarizeTrace, traceDigest } from './trace'
@@ -114,6 +114,26 @@ it('requires a real SQLite project binding for every call across bind, isolation
     store.apply('alpha', { bind: [manifest] })
     expect(pilot.run('alpha', sample)).toEqual(expected)
     expect(store.collect(reinstalled)).toBe(false)
+  } finally {
+    db.close()
+  }
+})
+
+it('rejects a read-only catalog before reading project data', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    const store = openPackages(db, new Set([traceDigest]))
+    const pilot = createTracePilot(store)
+    store.apply('alpha', { bind: [manifest] })
+    expect(store.readOnly).toBe(false)
+    expect(pilot.run('alpha', sample)).toEqual(summarizeTrace(sample))
+
+    db.exec('UPDATE catalog SET format=2')
+    expect(store.readOnly).toBe(true)
+    const project = vi.spyOn(store, 'project')
+    expect(() => pilot.run('alpha', sample)).toThrow(/read-only/i)
+    expect(project).not.toHaveBeenCalled()
+    project.mockRestore()
   } finally {
     db.close()
   }

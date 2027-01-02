@@ -27,6 +27,7 @@ export const MAX_TRACE_LINES = 2048
 export const MAX_TRACE_LINE_LENGTH = 8192
 
 export interface TraceStore {
+  readonly readOnly: boolean
   project(id: string): ProjectPackages
 }
 
@@ -130,6 +131,7 @@ export function createTracePilot(store: TraceStore) {
   return {
     digest: traceDigest,
     run(project: string, input: string | Uint8Array): TraceSummary {
+      if (store.readOnly) throw Error('Trace catalog is read-only')
       const binding = store
         .project(project)
         .packages.find(

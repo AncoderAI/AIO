@@ -1,0 +1,31 @@
+{
+  "schema": "aio.p7.engineering-quality.assessment.v1",
+  "now": "2026-02-15T00:00:00.000Z",
+  "modelAvailable": true,
+  "evaluator": {
+    "id": "synthetic-evaluator-1",
+    "role": "independent-evaluator",
+    "independent": true,
+    "attestationDigest": "9231761b448eb43551f3bd4408d492243f6a2db62bee4edce7e152e7b88a80f4",
+    "expiresAt": "2026-12-31T00:00:00.000Z"
+  },
+  "signoffs": [
+    {
+      "signoffId": "eq-signoff-old-1",
+      "scope": "engineering-quality-review",
+      "baselineId": "eq-baseline-1",
+      "baselineDigest": "41ab47abb9bbee12fcf6f66ac4d20ebedcb7ad8c2c432e1fc5eca18a44b3f030",
+      "workProductDigests": {
+        "DES-001": "2d35ffa9ff439f92adc120d3ab754ac26808d98942985a88bd8096c458911ffb",
+        "TST-001": "fd2c6e0f399db8990d0a949da86b00a312827e3320263f8811b3e45a44fd2dee"
+      },
+      "signer": "synthetic-evaluator-1",
+      "signerAttestationDigest": "9231761b448eb43551f3bd4408d492243f6a2db62bee4edce7e152e7b88a80f4",
+      "author": "synthetic-author-1",
+      "issuedAt": "2026-01-10T00:00:00.000Z",
+      "expiresAt": "2026-12-31T00:00:00.000Z",
+      "statement": "Synthetic historical review signoff for baseline eq-baseline-1.",
+      "evidenceDigest": "d7842db7ce5eead48f640785addfbdec683626646e129b584ee9646e2627a4e5"
+    }
+  ]
+}

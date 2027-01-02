@@ -1,0 +1,22 @@
+[
+  {
+    "ref": "verify-001",
+    "candidate": "v1",
+    "patchDigest": "cd2a4e9ac5e126799681bf8ce93511fcc5ac5bf85f52d7312e8209a6dfc5ac6a",
+    "status": "failed",
+    "improved": true,
+    "errorSignature": "ERR_SYNTHETIC_1",
+    "logs": ["synthetic verify v1 failed: ERR_SYNTHETIC_1"],
+    "logDigest": "8032000376718b323ec69e33f2f25e822cade0fc4692a0432bcd5b683863e1a2"
+  },
+  {
+    "ref": "verify-002",
+    "candidate": "v2",
+    "patchDigest": "32a3bb6882c858f8cb63b2217c225435a5a76ded4425c2c281cbd3790d42593e",
+    "status": "passed",
+    "improved": true,
+    "errorSignature": null,
+    "logs": ["synthetic verify v2 passed"],
+    "logDigest": "40a7ca1fb83dcb2d9dea60e0da549a4a8dc80125f5f352e8a1149b1dc513cf28"
+  }
+]

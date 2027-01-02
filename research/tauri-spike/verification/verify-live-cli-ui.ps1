@@ -17,6 +17,10 @@ $profile = Join-Path $run 'profile'
 $report = [ordered]@{ provider = $Provider; passed = $false; packageSha256 = $package.bundle.sha256; startedUtc = [datetime]::UtcNow.ToString('o') }
 $process = New-Object System.Diagnostics.Process
 try {
+    $sidecar = Join-Path (Split-Path -Parent $exe[0]) 'probe-sidecar'
+    $seed = & (Join-Path $sidecar 'node.exe') (Join-Path $PSScriptRoot 'seed-live-cli-profile.mjs') $profile $sidecar $Provider 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Could not seed the live $Provider profile: $($seed -join ' ')" }
+    $report.profileSeed = ($seed -join "`n").Trim()
     $process.StartInfo.FileName = $exe[0]
     $process.StartInfo.Arguments = "--live-$Provider-ui " + '"' + $profile + '"'
     $process.StartInfo.WorkingDirectory = Split-Path -Parent $exe[0]

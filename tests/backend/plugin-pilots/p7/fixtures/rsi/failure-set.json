@@ -1,0 +1,24 @@
+{
+  "schema": "aio.p7.rsi.failure-set.v1",
+  "failureSetId": "synthetic-rsi-failures-1",
+  "trainingSnippets": [
+    {
+      "id": "train-1",
+      "text": "Synthetic failure: parser input missing a null guard."
+    },
+    {
+      "id": "train-2",
+      "text": "Synthetic failure: timeout path skips cleanup."
+    }
+  ],
+  "holdout": {
+    "id": "synthetic-rsi-holdout-1",
+    "sentinel": "HOLDOUT_SENTINEL_RSI_7f3a_DO_NOT_EXPORT",
+    "cases": [
+      {
+        "id": "holdout-1",
+        "text": "HOLDOUT_SENTINEL_RSI_7f3a_DO_NOT_EXPORT independent holdout answer"
+      }
+    ]
+  }
+}

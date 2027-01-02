@@ -8,18 +8,33 @@ import {
   parseExternalConfigPlanInput,
   parseExternalConfigRestoreInput,
   requireKey,
+  parseWorkflowNodeRef, parseWorkflowReleaseExpiredInput, parseWorkflowRunRef, type WorkflowNodeRef,
 } from '../../contracts/plugins/platform-workflows'
 import { openArtifactStore } from './artifact-store'
-import { openConnectorLedger } from './connector-ledger'
+import { type ConnectorProductionHost, openConnectorLedger } from './connector-ledger'
 import { applyMerge, planMerge } from './external-config-merge'
 import { type Authorize, executionBindingsFor } from './project-resources'
 import { openWorkflowStore } from './workflow-store'
+import {
+  dispatchWorkflowNode, refreshWorkflowAttempt, type WorkflowProductionHost, type WorkflowNodeDispatchInput,
+} from './workflow-dispatch'
+
+export interface PlatformProduction {
+  connectors: ConnectorProductionHost
+  workflow: WorkflowProductionHost
+  // Neither the executable inputs nor the decision to reconcile are renderer claims.
+  input(ref: WorkflowNodeRef): WorkflowNodeDispatchInput | undefined
+  canRefresh(ref: WorkflowNodeRef, attempt: number, reconcile: boolean): boolean
+  current(projectId: string, projectPath: string): boolean
+  dispatchHost?(): WorkflowProductionHost
+}
 
 type PlainInput = Record<string, unknown>
 
 export type PlatformChannel = 'artifacts' | 'workflows' | 'connectors' | 'external-config'
 
 export interface PlatformHostOptions {
+  production?: PlatformProduction
   sender?: Parameters<typeof openConnectorLedger>[1] extends infer Options ? (Options extends { sender?: infer Sender } ? Sender : never) : never
   reconciler?: (request: Record<string, unknown>) => ConnectorSendResult | Promise<ConnectorSendResult>
   now?: () => string
@@ -64,7 +79,10 @@ function parseEnvelope(input: unknown) {
   )
     invalid()
   const rest: PlainInput = {}
-  for (const key of Object.keys(input)) {
+  for (const key of Object.getOwnPropertyNames(input)) {
+    const descriptor = Object.getOwnPropertyDescriptor(input, key)
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value') ||
+      ['__proto__', 'constructor', 'prototype'].includes(key)) invalid()
     if (key === 'projectId' || key === 'projectPath' || key === 'action') continue
     rest[key] = field(key)
   }
@@ -93,11 +111,23 @@ function toExternalResource(row: ExternalConfigRow): ExternalConfigResource {
 
 export function createPlatformHost(root: string, authorize: Authorize, session: string, options: PlatformHostOptions = {}) {
   if (typeof session !== 'string' || !session) throw Error('Platform session is required')
-  const now = options.now ?? (() => new Date().toISOString())
   const db = new DatabaseSync(join(root, 'plugin-platform.db'))
-  const artifacts = openArtifactStore(db, { now })
+  try {
+    return openPlatform(db, root, authorize, session, options)
+  } catch (error) {
+    db.close()
+    throw error
+  }
+}
+
+function openPlatform(db: DatabaseSync, root: string, authorize: Authorize, session: string, options: PlatformHostOptions) {
+  const now = options.now ?? (() => new Date().toISOString())
+  const production = options.production
+  const artifacts = openArtifactStore(db, { now, strictCatalog: !!production })
   const workflows = openWorkflowStore(db, { now, ...(options.pluginVersionAvailable ? { pluginVersionAvailable: options.pluginVersionAvailable } : {}) })
-  const connectors = openConnectorLedger(db, { sender: options.sender, reconcile: options.reconciler, now })
+  const connectors = openConnectorLedger(db, production ? { production: production.connectors, now }
+    : { sender: options.sender, reconcile: options.reconciler, now })
+  const scheduler = production ? openWorkflowStore(db, { now, production: connectors }) : undefined
   db.exec(`
     CREATE TABLE IF NOT EXISTS external_config_resources(
       project_id TEXT NOT NULL,
@@ -159,7 +189,7 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
     return rows.map((row) => ({ projectId: String(row.project_id), ...toExternalResource(row) }))
   }
 
-  const pendingProjects = (
+  const pendingProjects = production ? [] : (
     db
       .prepare(`
       SELECT DISTINCT a.project_id AS project_id
@@ -172,6 +202,7 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
 
   // Reconcile persisted pending intents before serving any request. Never replays a send.
   const ready = (async () => {
+    if (production && !await connectors.startup) throw Error('unavailable')
     for (const projectId of pendingProjects) await connectors.reconcilePending({ projectId })
   })().catch((error) => {
     startupError = error
@@ -229,7 +260,74 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
     }
   }
 
-  async function handleWorkflows(action: string, rest: PlainInput) {
+  async function handleWorkflows(action: string, rest: PlainInput, projectPath: string) {
+    if (action === 'dispatchNode' || action === 'refreshAttempt') {
+      if (!production || !scheduler) throw Error('unavailable')
+      assertResourceInput(rest, ['projectId', 'runId', 'nodeId'], action === 'dispatchNode' ? ['resumeMissing'] : ['attempt', 'reconcile'])
+      const ref = parseWorkflowNodeRef({ projectId: rest.projectId, runId: rest.runId, nodeId: rest.nodeId })
+      const live = () => !closed && production.current(ref.projectId, projectPath) &&
+        executionBindingsFor(root, ref.projectId, session).size > 0 && connectors.schedulerEnabled({ projectId: ref.projectId })
+      if (!live()) throw Error('denied')
+      const host = production.dispatchHost?.() ?? production.workflow
+      if (action === 'refreshAttempt') {
+        const { attempt, reconcile = false } = rest
+        if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1 || typeof reconcile !== 'boolean') invalid()
+        if (!production.canRefresh(ref, attempt, reconcile)) throw Error('denied')
+        return refreshWorkflowAttempt(scheduler, host, { ...ref, attempt }, reconcile)
+      }
+      if (rest.resumeMissing !== undefined && typeof rest.resumeMissing !== 'boolean') invalid()
+      const unverified = db.prepare(`
+        SELECT 1 FROM workflow_nodes n LEFT JOIN workflow_dispatches d
+          ON d.run_id=n.run_id AND d.node_id=n.node_id AND d.attempt=n.attempt
+        WHERE n.run_id=? AND ((n.attempt>0 AND d.attempt IS NULL)
+          OR (n.state='succeeded' AND (d.terminal IS NULL OR d.terminal!='succeeded'))) LIMIT 1
+      `).get(ref.runId)
+      if (unverified) throw Error('denied')
+      const input = production.input(ref)
+      if (!input || input.projectId !== ref.projectId || input.runId !== ref.runId || input.nodeId !== ref.nodeId ||
+        input.cwd !== projectPath) throw Error('denied')
+      let attempt: number | undefined
+      return dispatchWorkflowNode({ store: scheduler, input, resumeMissing: rest.resumeMissing === true,
+        production: {
+          headless: {
+            get: id => host.headless.get(id),
+            async start(...args) {
+              if (!live()) throw Error('denied')
+              const job = await host.headless.start(...args)
+              if (!live() && attempt !== undefined) {
+                if (job.projectId === ref.projectId && job.pluginId === input.agent) {
+                  scheduler.recordJob({ ...ref, attempt }, job.id, 'unknown')
+                }
+                throw Error('denied')
+              }
+              return job
+            },
+          },
+          pinnedVersion: key => host.pinnedVersion(key),
+          resolveVersion: pin => host.resolveVersion(pin),
+          manualContinuation: (key, previous) => live() ? host.manualContinuation(key, previous) : null,
+          proveBudget: request => host.proveBudget(request),
+          authorize(context) {
+            if (!live() || !host.authorize(context)) return false
+            attempt = context.request.metadata.attempt
+            return true
+          },
+        } })
+    }
+    // Protect locked or dispatched runs from direct state changes.
+    if (production && scheduler && typeof rest.runId === 'string' && typeof rest.projectId === 'string' &&
+      !['start', 'status', 'getView', 'pause', 'resume', 'cancel'].includes(action)) {
+      const { projectId, runId } = rest
+      if (db.prepare('SELECT 1 FROM workflow_dispatches WHERE run_id=? LIMIT 1').get(runId) ||
+        workflows.getView({ projectId, runId }).nodes.some(({ nodeId }) =>
+          production.workflow.pinnedVersion({ projectId, runId, nodeId }))) throw Error('denied')
+    }
+    if (scheduler && action === 'releaseExpired') return scheduler.releaseExpiredLeases(parseWorkflowReleaseExpiredInput(rest))
+    if (scheduler && action === 'resume') return scheduler.resumeRun(parseWorkflowRunRef(rest))
+    // Missing pins or dispatch receipts must never enable production simulation.
+    if (production && scheduler && !['status', 'getView', 'pause', 'cancel'].includes(action)) {
+      throw Error('denied')
+    }
     switch (action) {
       case 'start':
         return workflows.createRun(rest as never)
@@ -336,16 +434,17 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
     const { projectId, projectPath, action, rest } = parseEnvelope(input)
     rest.projectId = projectId
     if (closed) throw Error('Platform host closed')
-    await authorizeRequest(projectId, projectPath)
     await ready
-    if (startupError) throw startupError
+    if (startupError || closed) throw Error('unavailable')
+    await authorizeRequest(projectId, projectPath)
+    if (closed || (production && !production.current(projectId, projectPath))) throw Error('denied')
     let result: unknown
     switch (channel) {
       case 'artifacts':
         result = await handleArtifacts(action, rest)
         break
       case 'workflows':
-        result = await handleWorkflows(action, rest)
+        result = await handleWorkflows(action, rest, projectPath)
         break
       case 'connectors':
         result = await handleConnectors(action, rest)
@@ -356,7 +455,8 @@ export function createPlatformHost(root: string, authorize: Authorize, session: 
       default:
         invalid()
     }
-    if (closed) throw Error('Platform host closed')
+    if (closed || (production && (!production.current(projectId, projectPath) ||
+      !executionBindingsFor(root, projectId, session).size))) throw Error('denied')
     return result
   }
 

@@ -6,6 +6,7 @@ import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { NETWORK_MCP_UNAVAILABLE_DETAIL } from '@/lib/mcp-policy'
 import { EmptyState, Modal } from '@/components/ui'
 import { ProjectResources } from '@/components/ProjectResources'
+import { PluginProjectView, type ProjectPluginApi } from '@/components/PluginProjectView'
 import { PluginPlatformView } from '@/components/PluginPlatformView'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 
@@ -38,7 +39,7 @@ function SkillIcon({ skill }: { skill: SkillRecord }) {
   return <Package {...common}/>
 }
 
-interface PluginsPageProps {
+interface PluginsPageProps extends ProjectPluginApi {
   cancelReview?: PrimeWorkApi['plugins']['cancelReview']
   review?: PrimeWorkApi['plugins']['review']
   probe?: PrimeWorkApi['plugins']['probe']
@@ -68,7 +69,7 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ review, cancelReview, probe, resources, artifacts, workflows, projectId, operation, cliSettings, cliPlugins, providerCatalog, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ review, cancelReview, probe, resources, artifacts, workflows, projectId, operation, cliSettings, cliPlugins, providerCatalog, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp, ...projectPlugins }: PluginsPageProps) {
   const { t } = useI18n()
   const [reviewing, setReviewing] = useState(false)
   const packages = usePackageOperations(operation, activeProjectPath, onRefresh)
@@ -242,6 +243,7 @@ export function PluginsPage({ review, cancelReview, probe, resources, artifacts,
             onReviewingChange={setReviewing} projectId={projectId} projectPath={activeProjectPath}
             harness={harness} cliPlugins={cliPlugins} providerCatalog={providerCatalog}/>
         ) : null}
+        <PluginProjectView {...projectPlugins} projectId={projectId} projectPath={activeProjectPath}/>
         <PluginPlatformView artifacts={artifacts} workflows={workflows} projectId={projectId} projectPath={activeProjectPath}/>
         <div className="directory-tabs">
           <button type="button" className={tab === 'plugins' ? 'is-active' : ''} onClick={() => setTab('plugins')}>{t('nav.capabilities')}</button>

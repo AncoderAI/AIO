@@ -1,0 +1,1 @@
+{"publisher":"acme","id":"reader","version":"1.0.0","hostApi":1,"contributions":[{"id":"panel","kind":"panel","entry":"Example","activation":"manual","permissions":[],"provides":[],"requires":[],"optional":[{"name":"theme","version":1}]}]}

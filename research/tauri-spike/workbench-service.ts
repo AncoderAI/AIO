@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { lstatSync as projectRootStat, readFileSync, realpathSync as projectRealpath, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { RootBudget } from './headless/root-budget'
 import { dispatchProjectTool, isRestrictedTool } from './project-bot/dispatch'
 import { handoff, recoveryPrompt } from './project-bot/handoff'
@@ -45,7 +46,7 @@ import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
 import { loadPluginExecutionConfig } from './platform/plugins/plugin-runner'
 import { createProjectResourceHost } from './platform/plugins/project-resources'
-import { createPlatformHost } from './platform/plugins/platform-host'
+import { createProductionDistribution, createWorkbenchPluginHosts, projectChannels } from './platform/plugins/workbench-production'
 import { PluginOperations } from './integrations/omp/plugin-operations'
 import { userInfo as desktopUser } from 'node:os'
 import { PluginService } from '../../electron/main/plugins'
@@ -97,6 +98,7 @@ import { ProjectActivity } from './projects/project-activity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './bots/named-bot-tasks'
 import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from './bots/named-bot-native-recovery'
 import { resolveNamedBotWorkspaceIdentity } from './bots/named-bot-workspace'
+import { parseConnectorAccountListInput, parseConnectorOperationRef, parseWorkflowNodeRef } from './contracts/plugins/platform-workflows'
 import { isHeadlessProvider, officialProviders, parseWorktreeName } from './contracts/plugins/providers'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { detectPi, runPi } from './cli-plugins/pi/adapter'
@@ -142,7 +144,8 @@ interface ServiceContext {
   remote?: { projectId: string; service: RemoteService }
   plugins: PluginService
   resourceHost: ReturnType<typeof createProjectResourceHost>
-  platformHost: ReturnType<typeof createPlatformHost>
+  platformHost: ReturnType<typeof createWorkbenchPluginHosts>['platformHost']
+  projectHost: ReturnType<typeof createWorkbenchPluginHosts>['projectHost']
   pluginOperations?: PluginOperations
   store: JsonStateStore
   discovery: HarnessDiscoveryService
@@ -550,11 +553,98 @@ async function listProjects(context: ServiceContext, includeSessionCounts = true
     .map((project) => projectRecord(project, project.folders.reduce((total, folder) => total + (counts.get(resolve(folder)) ?? 0), 0)))
 }
 
+type ProjectRemovals = {
+  ids: Set<string>
+  deleting: Set<string>
+  unreadable: boolean
+  dirty: boolean
+}
+const projectRemovals = new WeakMap<ServiceContext, ProjectRemovals>()
+
+function removalFile(context: ServiceContext) {
+  return resolve(context.appDataPath, 'pending-project-removals-v1.json')
+}
+
+function pendingRemovals(context: ServiceContext): ProjectRemovals {
+  const cached = projectRemovals.get(context)
+  if (cached) return cached
+  const pending: ProjectRemovals = { ids: new Set(), deleting: new Set(), unreadable: false, dirty: false }
+  try {
+    const ids: unknown = JSON.parse(readFileSync(removalFile(context), 'utf8'))
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && id.trim() && id.length <= 128)) {
+      throw Error('unavailable')
+    }
+    pending.ids = new Set(ids)
+    pending.dirty = !ids.length
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      pending.unreadable = true
+      diagnostic('[plugin-project] pending removals unavailable')
+    }
+  }
+  projectRemovals.set(context, pending)
+  return pending
+}
+
+function saveRemovals(context: ServiceContext, pending: ProjectRemovals) {
+  if (!pending.dirty || pending.unreadable) return
+  try {
+    const file = removalFile(context)
+    if (pending.ids.size) {
+      const temporary = file + '.' + randomUUID() + '.tmp'
+      try {
+        writeFileSync(temporary, JSON.stringify([...pending.ids].sort()), { flag: 'wx' })
+        renameSync(temporary, file)
+      } catch (error) {
+        try { rmSync(temporary, { force: true }) } catch {}
+        throw error
+      }
+    } else {
+      rmSync(file, { force: true })
+    }
+    pending.dirty = false
+  } catch {
+    diagnostic('[plugin-project] could not persist pending removals')
+  }
+}
+
+function removeHostProject(context: ServiceContext, id: string, pending: ProjectRemovals) {
+  if (context.projectHost) {
+    try {
+      context.projectHost.remove(id)
+      if (pending.ids.delete(id)) pending.dirty = true
+      return true
+    } catch { /* Retry before the bridge can reuse this instance. */ }
+  }
+  if (!pending.ids.has(id)) {
+    pending.ids.add(id)
+    pending.dirty = true
+    diagnostic('[plugin-project] registry removal deferred')
+  }
+  return false
+}
+
+function flushProjectRemovals(context: ServiceContext, selecting?: string, adding = false) {
+  const pending = pendingRemovals(context)
+  const host = context.projectHost
+  if (host && !pending.unreadable) {
+    for (const id of [...pending.ids].sort()) {
+      if (pending.deleting.has(id) || !removeHostProject(context, id, pending)) continue
+      // remove() blocks the ID until added(), including projects restored offline.
+      if (!(adding && selecting === id) && context.store.getProjects().some(project => project.id === id)) host.added(id)
+    }
+  }
+  saveRemovals(context, pending)
+  if (host && selecting !== undefined && (pending.unreadable || pending.ids.has(selecting))) throw Error('unavailable')
+  return pending
+}
+
 async function addSelectedProject(context: ServiceContext, pathValue: unknown, projectId?: string): Promise<ProjectRecord> {
   const id = projectId === undefined ? undefined : requireId(projectId, 'project id')
   const captured = await captureFolder(pathValue)
   const now = new Date().toISOString()
   let createdHere = false
+  let replaced = false
   const project = await context.store.update((state): PersistedProject => {
     if (id !== undefined) {
       // A recovered worktree must never take over the id of another project:
@@ -571,6 +661,20 @@ async function addSelectedProject(context: ServiceContext, pathValue: unknown, p
       // A recovered session worktree may not claim a grant that now belongs to
       // a different project identity.
       if (id !== undefined && existing.id !== id) throw new Error('The session worktree path is already tracked by a different project')
+      const previous = existing.folderIdentities?.[captured.path]
+      replaced = !!previous && (previous.dev !== captured.identity.dev || previous.ino !== captured.identity.ino ||
+        previous.birthtimeNs !== captured.identity.birthtimeNs)
+      if (replaced) {
+        context.resourceHost.revokeProject(existing.id)
+        context.projectHost?.revokeProject(existing.id)
+      }
+      const retrying = pendingRemovals(context).ids.has(existing.id)
+      const pending = flushProjectRemovals(context, existing.id, true)
+      if (replaced && !retrying) {
+        const removed = removeHostProject(context, existing.id, pending)
+        saveRemovals(context, pending)
+        if (!removed && context.projectHost) throw Error('unavailable')
+      }
       existing.lastOpenedAt = now
       existing.folderIdentities = { ...existing.folderIdentities, [captured.path]: captured.identity }
       return existing
@@ -581,11 +685,20 @@ async function addSelectedProject(context: ServiceContext, pathValue: unknown, p
       pinned: false, createdAt: now, lastOpenedAt: now,
       folderIdentities: { [captured.path]: captured.identity },
     }
+    flushProjectRemovals(context, created.id, true)
     state.projects.push(created)
     createdHere = true
     return created
   })
-  if (!createdHere) context.resourceHost.revokeProject(project.id)
+  if (!createdHere && !replaced) {
+    context.resourceHost.revokeProject(project.id)
+    context.projectHost?.revokeProject(project.id)
+  }
+  // The host can become available while the store is persisting the draft.
+  const pending = pendingRemovals(context)
+  if (pending.unreadable || pending.ids.has(project.id)) flushProjectRemovals(context, project.id, true)
+  context.projectHost?.added(project.id)
+  context.projectHost?.switchProject(project.id)
   if (createdHere && !id && typeof AIO_PROJECT_TOOLS !== 'undefined') {
     void projectInitialization(context, project.id, captured.path, 'scan', new AbortController().signal)
       .catch(() => diagnostic('Project initialization unavailable. Use project-tool init to retry.'))
@@ -692,11 +805,19 @@ async function restoreHeadlessWorktree(context: ServiceContext, record: AgentWor
 
 async function removeStoredProject(context: ServiceContext, id: string) {
   context.resourceHost.revokeProject(id)
-  return context.store.update(state => {
-    const previousLength = state.projects.length
-    state.projects = state.projects.filter(project => project.id !== id)
-    return state.projects.length !== previousLength
-  })
+  const pending = pendingRemovals(context)
+  try {
+    return await context.store.update(state => {
+      pending.deleting.add(id)
+      removeHostProject(context, id, pending)
+      saveRemovals(context, pending)
+      const previousLength = state.projects.length
+      state.projects = state.projects.filter(project => project.id !== id)
+      return state.projects.length !== previousLength
+    })
+  } finally {
+    pending.deleting.delete(id)
+  }
 }
 
 async function projectHistoryScope(context: ServiceContext, value: unknown) {
@@ -1110,6 +1231,67 @@ function pluginOperations(context: ServiceContext) {
     resolve(context.appDataPath, 'plugin-operations.sqlite3'), JSON.stringify([process.env.USERDOMAIN, desktopUser().username, desktopUser().uid]),
     (path) => authorizedCwd(context, path),
   )
+}
+
+const PLATFORM_WAIT_MS = 4_500
+
+function platformWait(channel: 'workflows' | 'connectors', input: unknown) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return
+  const prototype = Object.getPrototypeOf(input)
+  if (prototype !== null && prototype !== Object.prototype) return
+  const field = (key: string): unknown => Object.getOwnPropertyDescriptor(input, key)?.value
+  const action = field('action')
+  if (channel === 'workflows'
+    ? action !== 'dispatchNode' && action !== 'refreshAttempt'
+    : action !== 'startWrite' && action !== 'reconcilePending' && action !== 'reconcile') return
+  const projectId = field('projectId')
+  const projectPath = field('projectPath')
+  if (typeof projectId !== 'string' || projectId.length > 256 || !projectId.trim() ||
+    typeof projectPath !== 'string' || projectPath.length > 4_096 || !projectPath.trim()) return
+  for (const key of Reflect.ownKeys(input)) {
+    if (typeof key !== 'string' || ['__proto__', 'constructor', 'prototype'].includes(key)) return
+    const descriptor = Object.getOwnPropertyDescriptor(input, key)
+    if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) return
+  }
+
+  // Snapshot only query keys. The host still validates and authorizes the full request.
+  const timeout = { ok: false, code: 'timeout' }
+  try {
+    if (channel === 'connectors') {
+      const ref = action === 'startWrite'
+        ? parseConnectorOperationRef({ projectId, operationId: field('operationId') })
+        : parseConnectorAccountListInput({ projectId })
+      return { ...timeout, operation: { channel, action, ...ref } }
+    }
+    const ref = parseWorkflowNodeRef({ projectId, runId: field('runId'), nodeId: field('nodeId') })
+    if (action === 'dispatchNode') return { ...timeout, operation: { channel, action, ...ref } }
+    const attempt = field('attempt')
+    const reconcile = field('reconcile')
+    if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1 ||
+      (reconcile !== undefined && typeof reconcile !== 'boolean')) return timeout
+    return { ...timeout, operation: { channel, action, ...ref, attempt } }
+  } catch {
+    return timeout
+  }
+}
+
+async function handlePlatform(context: ServiceContext, channel: 'workflows' | 'connectors', input: unknown) {
+  const timeout = platformWait(channel, input)
+  const pending = context.platformHost.handle(channel, input)
+  if (!timeout) return pending
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([pending, new Promise<typeof timeout>((resolve) => {
+      timer = setTimeout(() => {
+        // The host retains ownership of the operation after the caller stops waiting.
+        void pending.catch(() => {})
+        resolve(timeout)
+      }, PLATFORM_WAIT_MS)
+      timer.unref?.()
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 async function dispatch(context: ServiceContext, request: WireRequest, startSignal?: AbortSignal): Promise<unknown> {
@@ -1548,6 +1730,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       }
       const saved = await context.store.update((state) => Object.assign(state.settings, patch))
       context.resourceHost.reset()
+      context.projectHost?.reset()
       if (patch.headlessAutoConcurrency !== undefined || patch.headlessMaxActiveJobs !== undefined) {
         context.headlessCapacity.settingsChanged()
       }
@@ -1615,6 +1798,8 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return context.store.update((state) => {
         const project = state.projects.find((candidate) => candidate.harness === 'omp' && candidate.id === id)
         if (!project) return false
+        flushProjectRemovals(context, id)
+        context.projectHost?.switchProject(id)
         project.lastOpenedAt = new Date().toISOString()
         return true
       })
@@ -1624,6 +1809,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const project = context.store.getProjects().find((candidate) => candidate.harness === 'omp' && candidate.id === id)
       if (!project) return false
       context.resourceHost.revokeProject(id)
+      context.projectHost?.removing(id)
       await context.coding.stopForProject(project.folders)
       await context.agents.stopForProjectRoots(project.folders)
       await context.terminals?.killForProjectRoots(project.folders)
@@ -2033,9 +2219,19 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'plugins:bind-execution': return context.resourceHost.bindExecution(first)
     case 'plugins:execute': return context.resourceHost.execute(first)
     case 'plugins:cancel-execution': return context.resourceHost.cancelExecution(first)
+    case 'plugins:project-capabilities':
+    case 'plugins:project-confirm':
+    case 'plugins:project-grants':
+    case 'plugins:static-packages':
+    case 'plugins:distribution-v1':
+    case 'plugins:project-artifacts': {
+      const pending = flushProjectRemovals(context)
+      if (!context.projectHost || pending.unreadable || pending.ids.size) throw Error('unavailable')
+      return context.projectHost.handle(request.channel, request.args)
+    }
     case 'plugins:artifacts': return context.platformHost.handle('artifacts', first)
-    case 'plugins:workflows': return context.platformHost.handle('workflows', first)
-    case 'plugins:connectors': return context.platformHost.handle('connectors', first)
+    case 'plugins:workflows': return handlePlatform(context, 'workflows', first)
+    case 'plugins:connectors': return handlePlatform(context, 'connectors', first)
     case 'plugins:external-config': return context.platformHost.handle('external-config', first)
     case 'plugins:operation': return pluginOperations(context).handle(context.plugins, first)
     case 'plugins:install': return pluginOperations(context).legacyInstall(context.plugins, first)
@@ -2604,8 +2800,24 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }
   const resourceHost = createProjectResourceHost(appDataPath, authorizeResourceProject, currentResourceProject, pluginHostExe,
     (path, signal) => git.status(path, { signal, requireProjectRoot: true }), pluginExecutionConfig)
-  const platformHost = createPlatformHost(appDataPath, authorizeResourceProject, resourceHost.session)
-  context = { resourceHost, platformHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
+  const { platformHost, projectHost } = createWorkbenchPluginHosts({
+    distribution: createProductionDistribution(appDataPath, diagnostic),
+    root: appDataPath, session: resourceHost.session, headless, budget, diagnostic,
+    current: currentResourceProject, authorize: authorizeResourceProject,
+    canonicalRoot(id, path) {
+      if (!currentResourceProject(id, path)) return
+      const project = store.getProjects().find(item => item.id === id && item.harness === 'omp')
+      const root = projectRealpath.native(path)
+      const identity = project?.folderIdentities?.[resolve(path)] ?? project?.folderIdentities?.[root]
+      const info = projectRootStat(root, { bigint: true })
+      if (!identity || !info.isDirectory() || identity.dev !== String(info.dev) || identity.ino !== String(info.ino) ||
+        (identity.birthtimeNs !== undefined && identity.birthtimeNs !== String(info.birthtimeNs))) return
+      return root
+    },
+    projectRoots: () => store.getProjects().flatMap(project => project.folders),
+    emit: (event, payload) => emit({ event, payload }),
+  })
+  context = { resourceHost, platformHost, projectHost, pendingBotSessions, admission, budget, store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, windowsScheduledTasks, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
     { discover: discoverAioPlugins },
@@ -2628,6 +2840,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await ompMetadata.flush()
     await metadataPool.close()
   } }
+  flushProjectRemovals(context)
   if (smoke) {
     const project = resolve(appDataPath, 'smoke-project')
     await mkdir(project, { recursive: true })
@@ -3399,6 +3612,7 @@ async function main(): Promise<void> {
         || request.channel === 'plugins:review' || request.channel === 'plugins:cancel-review'
         || request.channel === 'plugins:bind-execution' || request.channel === 'plugins:execute'
         || request.channel === 'plugins:cancel-execution'
+        || projectChannels.has(request.channel)
         || request.channel === 'plugins:artifacts' || request.channel === 'plugins:workflows'
         || request.channel === 'plugins:connectors' || request.channel === 'plugins:external-config') startBackgroundRequest()
       else queue = queue.then(() => {
@@ -3447,6 +3661,7 @@ async function main(): Promise<void> {
     return completed
   }
   context.shuttingDown = true
+  try { context.projectHost?.close() } catch { diagnostic('[plugin-project] close failed') }
   context.resourceHost.close()
   context.platformHost.close()
   const scheduledTaskCleanup = context.windowsScheduledTasks.shutdown()

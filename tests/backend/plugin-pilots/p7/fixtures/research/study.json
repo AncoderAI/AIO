@@ -1,0 +1,76 @@
+{
+  "schema": "aio.p7.research.study.v1",
+  "hypothesisId": "HYP-SYNTH-001",
+  "source": {
+    "sourceId": "SRC-SYNTH-001",
+    "title": "Synthetic anonymous reproducibility note",
+    "sourceDigest": "298f4e21e9408f141d6cdfc82be837979f28020e816ef10cca77954f2e99f050",
+    "excerpts": [
+      {
+        "excerptId": "EX-1",
+        "locator": "p.12",
+        "digest": "4df4c696f6820c5f57738d09c8b1b5953920c138e2246fb69ef6c5fd1dfeefff"
+      },
+      {
+        "excerptId": "EX-2",
+        "locator": "p.24",
+        "digest": "4dbd4ff1f636cc01f8d61966470768afc4b16c7c1b2448c17cbe2ed94c202774"
+      }
+    ],
+    "projectId": "synthetic-research-alpha"
+  },
+  "citations": [
+    {
+      "citationId": "CIT-1",
+      "excerptId": "EX-1",
+      "locator": "p.12"
+    },
+    {
+      "citationId": "CIT-2",
+      "excerptId": "EX-2",
+      "locator": "p.42"
+    }
+  ],
+  "preregistration": {
+    "method": "synthetic deterministic comparison protocol v1",
+    "seed": "20270101",
+    "tolerance": "0.01",
+    "environment": {
+      "os": "windows-x64-synthetic",
+      "runtime": "node-24.15.0-synthetic",
+      "runtimeVersion": "24.15.0",
+      "tools": ["synthetic-tool-a@1.0.0", "synthetic-tool-b@2.0.0"]
+    }
+  },
+  "observed": {
+    "method": "synthetic deterministic comparison protocol v1",
+    "seed": "20270101",
+    "tolerance": "0.01",
+    "environment": {
+      "os": "windows-x64-synthetic",
+      "runtime": "node-24.15.0-synthetic",
+      "runtimeVersion": "24.15.0",
+      "tools": ["synthetic-tool-a@1.0.0", "synthetic-tool-b@2.0.0"]
+    }
+  },
+  "results": {
+    "baseline": {
+      "resultRef": "artifact://synthetic-research/base-1",
+      "artifactId": "research-result-base-1",
+      "revision": "1",
+      "digest": "9794ece2958415f3bf5602158d4d55afa11a21e85c90b81ed221a6c76d01ac18",
+      "value": "1.000",
+      "projectId": "synthetic-research-alpha"
+    },
+    "rerun": {
+      "resultRef": "artifact://synthetic-research/rerun-1",
+      "artifactId": "research-result-rerun-1",
+      "revision": "1",
+      "digest": "4c9ed0800cdc6998f62f679c87395b3c49bdb21b5165298e5ed854ae889e8bab",
+      "value": "1.010",
+      "projectId": "synthetic-research-alpha"
+    }
+  },
+  "requests": [],
+  "projectId": "synthetic-research-alpha"
+}

@@ -1,0 +1,30 @@
+{
+  "schema": "aio.p7.office.snapshot.v1",
+  "documentKind": "powerpoint",
+  "documentId": "synthetic-doc-ppt-1",
+  "sourceDocumentDigest": "dd75b613df69b5ee5e36531b115b30446203c41627d6f40bc64f3293f81df142",
+  "masters": [
+    {
+      "id": "master-1",
+      "name": "Synthetic Master"
+    }
+  ],
+  "slides": [
+    {
+      "objectId": "slide-1",
+      "masterId": "master-1",
+      "title": "Synthetic deck",
+      "elements": [
+        {
+          "objectId": "shape-1",
+          "kind": "text",
+          "text": "Synthetic status"
+        }
+      ]
+    }
+  ],
+  "macroMarkers": [],
+  "externalLinks": [],
+  "projectId": "synthetic-office-alpha",
+  "baseDigest": "e4604581a350f25292f4acce17948b1c38e882bdf1a9f5aaa392ddd674146374"
+}

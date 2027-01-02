@@ -1,0 +1,71 @@
+{
+  "schema": "aio.p7.engineering-quality.snapshot.v1",
+  "snapshotId": "synthetic-eq-snapshot-2",
+  "author": "synthetic-author-1",
+  "baseline": {
+    "id": "eq-baseline-2",
+    "parentId": "eq-baseline-1",
+    "revision": "2",
+    "frozenAt": "2026-02-01T00:00:00.000Z",
+    "workProductDigests": {
+      "DES-001": "2d35ffa9ff439f92adc120d3ab754ac26808d98942985a88bd8096c458911ffb",
+      "TST-001": "fd2c6e0f399db8990d0a949da86b00a312827e3320263f8811b3e45a44fd2dee"
+    }
+  },
+  "requirements": [
+    {
+      "id": "REQ-001",
+      "revision": "1",
+      "title": "Synthetic requirement alpha",
+      "digest": "f61b24fccda1bbe70b8be43b46b2d2042968965dd3af589118f766fa2b0ca1be"
+    },
+    {
+      "id": "REQ-002",
+      "revision": "1",
+      "title": "Synthetic requirement beta",
+      "digest": "9b1b49a0f6ef87873887bd8ff2a334da6fc1b9ddd2ce4577576282cf50d1fb41"
+    }
+  ],
+  "workProducts": [
+    {
+      "id": "DES-001",
+      "kind": "design",
+      "revision": "2",
+      "digest": "2d35ffa9ff439f92adc120d3ab754ac26808d98942985a88bd8096c458911ffb",
+      "requirementIds": ["REQ-001", "REQ-002"]
+    },
+    {
+      "id": "TST-001",
+      "kind": "test",
+      "revision": "1",
+      "digest": "fd2c6e0f399db8990d0a949da86b00a312827e3320263f8811b3e45a44fd2dee",
+      "requirementIds": ["REQ-001"]
+    }
+  ],
+  "testCases": [
+    {
+      "id": "TC-AUTH-001",
+      "workProductId": "TST-001",
+      "requirementId": "REQ-001",
+      "origin": "authored",
+      "status": "passed"
+    },
+    {
+      "id": "TC-GEN-001",
+      "workProductId": "TST-001",
+      "requirementId": "REQ-001",
+      "origin": "generated",
+      "status": "not_run"
+    }
+  ],
+  "relations": [
+    { "from": "DES-001", "relation": "satisfies", "to": "REQ-001" },
+    { "from": "DES-001", "relation": "satisfies", "to": "REQ-002" },
+    { "from": "REQ-001", "relation": "verifiedBy", "to": "TST-001" }
+  ],
+  "codeCoverage": {
+    "status": "measured",
+    "lineCoverage": 0.72,
+    "measuredAt": "2026-01-31T00:00:00.000Z"
+  }
+}

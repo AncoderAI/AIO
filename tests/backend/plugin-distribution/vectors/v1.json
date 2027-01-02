@@ -1,0 +1,449 @@
+{
+  "root": {
+    "keyId": "4540ecd841b0b1ce4b3d5dcd3a52cbaaf1d129737d75cc6b340aadaa06b3d08d",
+    "publicKey": "MCowBQYDK2VwAyEAeLnBlN0uLvH7wIRKceH1OZOkpmKey+bT+7a3xv4C+iw="
+  },
+  "delegations": [
+    {
+      "raw": "{\"domain\":\"lab\",\"rootRevision\":1,\"previousDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"purpose\":\"policy\",\"keyId\":\"4f5a5ce4cfaa1eb1adb647044ce7f3b109834748554c79a4320aec839e7c5369\",\"publicKey\":\"MCowBQYDK2VwAyEA++a4JYQFuuqdTiDtybmnv9To2J4hB/pRL4nVv9NJdwQ=\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"minSequence\":1,\"maxSequence\":1,\"revocations\":[],\"checkpoint\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+      "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"4540ecd841b0b1ce4b3d5dcd3a52cbaaf1d129737d75cc6b340aadaa06b3d08d\",\"signature\":\"srT/qwGahaJhPQl8UrZZeIyxDVpR2eT5R27wRV71Mv+J+JrWTZVZcqYm1QsdOlAmIddwH8yIzrWP6U2qgJTnCw==\"}"
+    },
+    {
+      "raw": "{\"domain\":\"lab\",\"rootRevision\":2,\"previousDigest\":\"6eabd830098d64679847afd17f5ecef0aab5df13af7aa2039a8a81ac7e311e0e\",\"purpose\":\"policy\",\"keyId\":\"5cb66de1858f3b03fe7d1327ea57742eaf9d9d2fe64d8b101df5dd2a6050fabb\",\"publicKey\":\"MCowBQYDK2VwAyEAlPYeMk0+kStoeIN2zX8CLWe4YDqtAzI4O8fWpeyWlOg=\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"minSequence\":2,\"maxSequence\":10,\"revocations\":[],\"checkpoint\":\"8a284400eaeaa0bcd567333c6b16665160d6bd6fc6435efdafc1db6a3e9efe4c\"}",
+      "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"4540ecd841b0b1ce4b3d5dcd3a52cbaaf1d129737d75cc6b340aadaa06b3d08d\",\"signature\":\"xJG9O/bJr5RdAkBVg3SK9zT/N6lOLZmx1fZ6Cs5lmZJT7mVh0KR9cfsuIRGPxNkdL/3cgeZF6m9SRxXw0Ep6Ag==\"}"
+    }
+  ],
+  "policies": [
+    {
+      "raw": "{\"format\":1,\"domain\":\"lab\",\"expiresAt\":1800172800000,\"publishers\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"publicKey\":\"MCowBQYDK2VwAyEA848yuARmQrPxNgwavf+G9PoaE1s4RuTH432Prci72Ag=\"}],\"approvals\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"target\":{\"os\":\"any\",\"arch\":\"any\",\"abi\":\"none\"},\"sha256\":\"fdd8c55c2ce9ae3cb1b21f9a42c869265e2cea8ffc40056e3bdea7ca2b191ab6\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"releaseDigest\":\"c909d9b6904864a056cf769b013a670eaa51b39c2c04cb9be0d776ea432d9a48\"}],\"rollouts\":[],\"rootRevision\":1,\"delegationDigest\":\"6eabd830098d64679847afd17f5ecef0aab5df13af7aa2039a8a81ac7e311e0e\",\"keyId\":\"4f5a5ce4cfaa1eb1adb647044ce7f3b109834748554c79a4320aec839e7c5369\",\"sequence\":1,\"previousDigest\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"publishedAt\":1799999998000,\"revocations\":[]}",
+      "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"4f5a5ce4cfaa1eb1adb647044ce7f3b109834748554c79a4320aec839e7c5369\",\"signature\":\"GExZUyEIIo/hcSbDSNyFBtBHLvkkwz6kNXgdUuxUJC/OFZM1lVvGQGRKFsAFX9uWXBKI9V5J5K41NBHPndseDw==\"}"
+    },
+    {
+      "raw": "{\"format\":1,\"domain\":\"lab\",\"expiresAt\":1800172800000,\"publishers\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"publicKey\":\"MCowBQYDK2VwAyEA848yuARmQrPxNgwavf+G9PoaE1s4RuTH432Prci72Ag=\"}],\"approvals\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"target\":{\"os\":\"any\",\"arch\":\"any\",\"abi\":\"none\"},\"sha256\":\"fdd8c55c2ce9ae3cb1b21f9a42c869265e2cea8ffc40056e3bdea7ca2b191ab6\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"releaseDigest\":\"c909d9b6904864a056cf769b013a670eaa51b39c2c04cb9be0d776ea432d9a48\"}],\"rollouts\":[],\"rootRevision\":2,\"delegationDigest\":\"58358de53199bd741fc26dd5b3a9e9166c0efdb13e584ee1716782fcbfb65481\",\"keyId\":\"5cb66de1858f3b03fe7d1327ea57742eaf9d9d2fe64d8b101df5dd2a6050fabb\",\"sequence\":2,\"previousDigest\":\"8a284400eaeaa0bcd567333c6b16665160d6bd6fc6435efdafc1db6a3e9efe4c\",\"publishedAt\":1799999999000,\"revocations\":[{\"ruleId\":\"r1\",\"scope\":{\"publisher\":\"acme\"},\"effectiveAt\":1800000001000,\"reasonCode\":\"review\"}]}",
+      "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"5cb66de1858f3b03fe7d1327ea57742eaf9d9d2fe64d8b101df5dd2a6050fabb\",\"signature\":\"75qeoXRTTzgbQHrBIhjNhE1MhfAKDL4/6Aq8qaZilLnSHRmbSSVOhSYQNi6yZO4L00bfu7rchsuvwW6kd2WbAA==\"}"
+    },
+    {
+      "raw": "{\"format\":1,\"domain\":\"lab\",\"expiresAt\":1800172800000,\"publishers\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"publicKey\":\"MCowBQYDK2VwAyEA848yuARmQrPxNgwavf+G9PoaE1s4RuTH432Prci72Ag=\"}],\"approvals\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"target\":{\"os\":\"any\",\"arch\":\"any\",\"abi\":\"none\"},\"sha256\":\"fdd8c55c2ce9ae3cb1b21f9a42c869265e2cea8ffc40056e3bdea7ca2b191ab6\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"releaseDigest\":\"c909d9b6904864a056cf769b013a670eaa51b39c2c04cb9be0d776ea432d9a48\"}],\"rollouts\":[],\"rootRevision\":2,\"delegationDigest\":\"58358de53199bd741fc26dd5b3a9e9166c0efdb13e584ee1716782fcbfb65481\",\"keyId\":\"5cb66de1858f3b03fe7d1327ea57742eaf9d9d2fe64d8b101df5dd2a6050fabb\",\"sequence\":3,\"previousDigest\":\"3152385e9bb08449073238506e87dda56928344deb1a6964a12d4e0331779092\",\"publishedAt\":1800000002000,\"revocations\":[{\"ruleId\":\"r1\",\"scope\":{\"publisher\":\"acme\"},\"effectiveAt\":1800000001000,\"reasonCode\":\"review\",\"liftApproval\":\"approval2\"}]}",
+      "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"5cb66de1858f3b03fe7d1327ea57742eaf9d9d2fe64d8b101df5dd2a6050fabb\",\"signature\":\"51rl4jA0SyBtEw6AvK/9Ou9Ao+gI1OGQPy7Cu9RXABcc76OaWW0x7FzzZQRh6EqOf+AfzuVOxYmPR1YCo8F0Bw==\"}"
+    }
+  ],
+  "manifest": "{\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"hostApi\":1,\"contributions\":[{\"id\":\"panel\",\"kind\":\"panel\",\"entry\":\"Example\",\"activation\":\"manual\",\"permissions\":[],\"provides\":[],\"requires\":[],\"optional\":[{\"name\":\"theme\",\"version\":1}]}]}",
+  "release": {
+    "raw": "{\"format\":1,\"sourceId\":\"lab\",\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"target\":{\"os\":\"any\",\"arch\":\"any\",\"abi\":\"none\"},\"sha256\":\"fdd8c55c2ce9ae3cb1b21f9a42c869265e2cea8ffc40056e3bdea7ca2b191ab6\",\"byteLength\":239,\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"issuedAt\":1799999995000,\"expiresAt\":1800172800000,\"manifestVersion\":1,\"sdkVersion\":\"1.0.0\",\"hostApiRange\":{\"min\":1,\"max\":2},\"interfaces\":{\"panel\":{\"methods\":{\"openPanel\":[2,1,3]},\"events\":{\"changed\":[1,2]}}},\"extensions\":{\"color\":\"blue\"},\"critical\":[]}",
+    "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"signature\":\"NTLyOp7UpIhaZF4aSsM/hn83ALS1iUIU6Qk8u7LqS2vr7MZUxrzQiB+HsQX+j9soibdSY6wyGnLkqlQ9DcyQDQ==\"}"
+  },
+  "host": {
+    "hostApiRange": {
+      "min": 1,
+      "max": 1
+    },
+    "methods": {
+      "openPanel": [
+        1,
+        2
+      ]
+    },
+    "events": {
+      "changed": [
+        1
+      ]
+    }
+  },
+  "initial": {
+    "epoch": 4,
+    "locks": [],
+    "subjectId": "alice",
+    "projectInstance": "p1",
+    "opId": "op1",
+    "lastSync": 1800000000000,
+    "lowerBound": 1800000000000
+  },
+  "cases": [
+    {
+      "name": "signed release",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {},
+      "expected": {
+        "code": null,
+        "state": "allow",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "one byte changed",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "raw": "{\"format\":1,\"sourceId\":\"lab\",\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"target\":{\"os\":\"any\",\"arch\":\"any\",\"abi\":\"none\"},\"sha256\":\"fdd8c55c2ce9ae3cb1b21f9a42c869265e2cea8ffc40056e3bdea7ca2b191ab6\",\"byteLength\":239,\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"issuedAt\":1799999995000,\"expiresAt\":1800172800000,\"manifestVersion\":1,\"sdkVersion\":\"1.0.0\",\"hostApiRange\":{\"min\":1,\"max\":2},\"interfaces\":{\"panel\":{\"methods\":{\"openPanel\":[2,1,3]},\"events\":{\"changed\":[1,2]}}},\"extensions\":{\"color\":\"Blue\"},\"critical\":[]}"
+      },
+      "expected": {
+        "code": "integrity",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "rotation N-1",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "cutover": 2
+      },
+      "expected": {
+        "code": null,
+        "state": "allow",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "rotation N",
+      "sequence": 2,
+      "now": 1800000000000,
+      "input": {
+        "cutover": 2
+      },
+      "expected": {
+        "code": null,
+        "state": "allow",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "compromised backdating",
+      "sequence": 2,
+      "now": 1800000000000,
+      "input": {
+        "backdated": {
+          "raw": "{\"format\":1,\"domain\":\"lab\",\"expiresAt\":1800172800000,\"publishers\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"publicKey\":\"MCowBQYDK2VwAyEA848yuARmQrPxNgwavf+G9PoaE1s4RuTH432Prci72Ag=\"}],\"approvals\":[{\"sourceId\":\"lab\",\"publisher\":\"acme\",\"id\":\"reader\",\"version\":\"1.0.0\",\"target\":{\"os\":\"any\",\"arch\":\"any\",\"abi\":\"none\"},\"sha256\":\"fdd8c55c2ce9ae3cb1b21f9a42c869265e2cea8ffc40056e3bdea7ca2b191ab6\",\"validFrom\":1799999994000,\"expiresAt\":1800172800000,\"channel\":\"trial\",\"keyId\":\"e4c3ab60f48fa308b2d4dd62180a65a947cf62b9332be150ad41190d1475382b\",\"releaseDigest\":\"c909d9b6904864a056cf769b013a670eaa51b39c2c04cb9be0d776ea432d9a48\"}],\"rollouts\":[],\"rootRevision\":2,\"delegationDigest\":\"58358de53199bd741fc26dd5b3a9e9166c0efdb13e584ee1716782fcbfb65481\",\"keyId\":\"4f5a5ce4cfaa1eb1adb647044ce7f3b109834748554c79a4320aec839e7c5369\",\"sequence\":2,\"previousDigest\":\"8a284400eaeaa0bcd567333c6b16665160d6bd6fc6435efdafc1db6a3e9efe4c\",\"publishedAt\":1799999998500,\"revocations\":[{\"ruleId\":\"r1\",\"scope\":{\"publisher\":\"acme\"},\"effectiveAt\":1800000001000,\"reasonCode\":\"review\"}]}",
+          "sig": "{\"alg\":\"Ed25519\",\"keyId\":\"4f5a5ce4cfaa1eb1adb647044ce7f3b109834748554c79a4320aec839e7c5369\",\"signature\":\"kV+X2VBxnWTfQB5stIfJPgsnpMJOw3Cz8fsRMDNg2e/vpLdyWWOk1G6DphDUzW9IRpNm9cnvMds5PY9w30wrDw==\"}"
+        },
+        "invalidFrom": 2
+      },
+      "expected": {
+        "code": "integrity",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "clock rollback",
+      "sequence": 1,
+      "now": 1799999999999,
+      "input": {},
+      "expected": {
+        "code": "stale",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "before offline limit",
+      "sequence": 1,
+      "now": 1800086399999,
+      "input": {},
+      "expected": {
+        "code": null,
+        "state": "allow",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "offline limit",
+      "sequence": 1,
+      "now": 1800086400000,
+      "input": {},
+      "expected": {
+        "code": "stale",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "scheduled",
+      "sequence": 2,
+      "now": 1800000000999,
+      "input": {},
+      "expected": {
+        "code": null,
+        "state": "allow",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "effective",
+      "sequence": 2,
+      "now": 1800000001000,
+      "input": {},
+      "expected": {
+        "code": "denied",
+        "state": "isolated",
+        "writes": 1,
+        "audits": 1,
+        "epoch": 5,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "lifted",
+      "sequence": 3,
+      "now": 1800000002000,
+      "input": {
+        "previous": "isolated"
+      },
+      "expected": {
+        "code": "denied",
+        "state": "pending_reapproval",
+        "writes": 1,
+        "audits": 1,
+        "epoch": 5,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "cross domain select",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "select": {
+          "acme/reader#panel:theme": "other/theme#provider"
+        }
+      },
+      "expected": {
+        "code": "denied",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "same op owner",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "query": "alice",
+        "opId": "op1"
+      },
+      "expected": {
+        "code": null,
+        "state": "committed",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "same op different subject",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "query": "bob",
+        "opId": "op1"
+      },
+      "expected": {
+        "code": "denied",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "commit race",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "order": [
+          "a",
+          "b"
+        ],
+        "epochs": [
+          4,
+          4
+        ]
+      },
+      "expected": {
+        "code": "stale",
+        "state": "committed",
+        "writes": 1,
+        "audits": 3,
+        "epoch": 5,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "audit interrupted",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "audit": false
+      },
+      "expected": {
+        "code": "unavailable",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 0,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "power before commit",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "marker": false,
+        "receipt": false
+      },
+      "expected": {
+        "code": null,
+        "state": "aborted",
+        "writes": 0,
+        "audits": 2,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "power after commit",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "marker": true,
+        "receipt": true
+      },
+      "expected": {
+        "code": null,
+        "state": "committed",
+        "writes": 1,
+        "audits": 3,
+        "epoch": 5,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "power ambiguous",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "marker": true,
+        "receipt": false
+      },
+      "expected": {
+        "code": null,
+        "state": "unknown",
+        "writes": 0,
+        "audits": 2,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": []
+      }
+    },
+    {
+      "name": "event mismatch",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "noEvent": true
+      },
+      "expected": {
+        "code": "incompatible",
+        "state": "blocked",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": false,
+        "degraded": []
+      }
+    },
+    {
+      "name": "optional missing",
+      "sequence": 1,
+      "now": 1800000000000,
+      "input": {
+        "optional": true
+      },
+      "expected": {
+        "code": null,
+        "state": "allow",
+        "writes": 0,
+        "audits": 1,
+        "epoch": 4,
+        "locks": [],
+        "compatible": true,
+        "degraded": [
+          "theme"
+        ]
+      }
+    }
+  ]
+}

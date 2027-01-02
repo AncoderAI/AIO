@@ -23,6 +23,7 @@ import {
   type WorkflowUpgradePluginVersionInput,
 } from '../../contracts/plugins/platform-workflows'
 import { evaluateNodeExecution } from './workflow-dag'
+import type { PluginVersionPin } from './plugin-version-resolution'
 
 const schema = `
   CREATE TABLE IF NOT EXISTS workflow_runs(
@@ -86,6 +87,11 @@ export interface WorkflowStoreOptions {
   now?: () => string
   leaseMs?: number
   pluginVersionAvailable?: (version: string) => boolean
+  production?: { schedulerEnabled(input: { projectId: string }): boolean }
+}
+
+export interface WorkflowAttemptRef extends WorkflowNodeRef {
+  attempt: number
 }
 
 export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOptions = {}) {
@@ -114,7 +120,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
         db.exec('CREATE TABLE catalog(format INTEGER, min_writer INTEGER, committed INTEGER)')
         db.exec('INSERT INTO catalog VALUES(1, 1, 1)')
         db.exec(schema)
-      } else if (hasCatalog) {
+      } else if (hasCatalog && compatible()) {
         db.exec(schema)
       }
     })
@@ -343,7 +349,32 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     db.prepare('UPDATE workflow_nodes SET state=?, attempt=?, attempt_lease=? WHERE run_id=? AND node_id=?').run(state, attempt, lease, runId, nodeId)
   }
 
-  return {
+  const production = options.production
+  if (production && compatible()) {
+    write(() => db.exec(`
+      CREATE TABLE IF NOT EXISTS workflow_dispatches(
+        run_id TEXT NOT NULL, node_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+        plugin_version TEXT NOT NULL, digest TEXT NOT NULL, input_digest TEXT NOT NULL,
+        job_id TEXT UNIQUE, terminal TEXT CHECK(terminal IN ('succeeded','failed')),
+        PRIMARY KEY(run_id,node_id,attempt),
+        FOREIGN KEY(run_id,node_id) REFERENCES workflow_nodes(run_id,node_id)
+      )
+    `))
+  }
+
+  function requireScheduler(projectId: string) {
+    if (production && production.schedulerEnabled({ projectId }) !== true) throw Error('Workflow scheduler disabled')
+  }
+
+  function stateOnly() {
+    if (production) throw Error('Trusted workflow receipt required')
+  }
+
+  function receipt(ref: WorkflowAttemptRef) {
+    return db.prepare('SELECT * FROM workflow_dispatches WHERE run_id=? AND node_id=? AND attempt=?').get(ref.runId, ref.nodeId, ref.attempt)
+  }
+
+  const store = {
     get readOnly() {
       return !compatible()
     },
@@ -418,23 +449,69 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     },
 
     startNode(input: WorkflowNodeRef): WorkflowNodeView {
+      stateOnly()
+      return store.beginDispatch(input)
+    },
+
+    recoverProject(input: { projectId: string }): WorkflowNodeView[] {
+      if (!production) throw Error('Production workflow store required')
+      const expired = store.releaseExpiredLeases(input)
+      requireScheduler(input.projectId)
+      return expired
+    },
+
+    checkDispatch(ref: WorkflowAttemptRef): void {
+      if (!production) throw Error('Production workflow store required')
+      requireScheduler(ref.projectId)
+      const run = getRunRow(ref.projectId, ref.runId)
+      const node = getNodeRow(ref.projectId, ref.runId, ref.nodeId)
+      const row = receipt(ref)
+      if (run.state !== 'active' || node.state !== 'executing' || node.attempt !== ref.attempt ||
+        !row || row.job_id !== null || !(Date.parse(String(node.attempt_lease)) > Date.parse(clock()))) {
+        throw Error('Invalid workflow lease')
+      }
+    },
+
+    // Host-only. Never route this method or recordJob through the state RPC.
+    beginDispatch(input: WorkflowNodeRef, dispatch?: {
+      attempt: number
+      pin: PluginVersionPin
+      inputDigest: string
+      available: boolean
+      manual: boolean
+    }): WorkflowNodeView {
       const value = parseWorkflowNodeRef(input)
+      if (!!production !== !!dispatch) throw Error('Workflow dispatch mode mismatch')
+      requireScheduler(value.projectId)
       const outcome = write(() => {
         const run = getRunRow(value.projectId, value.runId)
         if (run.state !== 'active') throw Error('Workflow run is not active')
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
         const edgeRows = db.prepare('SELECT from_node FROM workflow_edges WHERE run_id=? AND to_node=?').all(value.runId, value.nodeId) as Row[]
         const dependencies = edgeRows.map((edge) => getNodeRow(value.projectId, value.runId, String(edge.from_node)))
-        const available = options.pluginVersionAvailable ? options.pluginVersionAvailable(String(node.plugin_version)) : true
+        if (dispatch) {
+          if (dispatch.attempt !== Number(node.attempt) + 1 || !['waiting', 'missing_dependency', 'pending_approval'].includes(String(node.state))) {
+            throw Error('Workflow attempt unavailable')
+          }
+          if ((node.state === 'missing_dependency') !== dispatch.manual) throw Error('Manual continuation required')
+          if (node.state !== 'missing_dependency' && dispatch.pin.version !== node.plugin_version) throw Error('Workflow version mismatch')
+          for (const dep of dependencies) {
+            const result = receipt({ ...value, nodeId: String(dep.node_id), attempt: Number(dep.attempt) })
+            if (result?.terminal !== 'succeeded' || !result.job_id) throw Error('Unverified dependency')
+          }
+        }
+        const available = dispatch ? dispatch.available : options.pluginVersionAvailable ? options.pluginVersionAvailable(String(node.plugin_version)) : true
         const decision = evaluateNodeExecution(
-          { state: asState(node.state), pluginVersion: String(node.plugin_version) },
+          { state: dispatch && dispatch.manual && node.state === 'missing_dependency' ? 'waiting' : asState(node.state), pluginVersion: String(node.plugin_version) },
           dependencies.map((dep) => ({ state: asState(dep.state) })),
-          { pluginVersionAvailable: available },
+          { pluginVersionAvailable: available, approved: !!dispatch },
         )
         if (!available && node.state !== 'succeeded' && node.state !== 'missing_dependency') {
           const at = String(clock())
           updateNodeState(value.runId, value.nodeId, 'missing_dependency', Number(node.attempt), null)
-          const event = appendEvent(value.runId, 'node_missing_dependency', value.nodeId, { pluginVersion: String(node.plugin_version) }, at)
+          const event = appendEvent(value.runId, 'node_missing_dependency', value.nodeId, {
+            pluginVersion: String(node.plugin_version), ...(dispatch ? { digest: dispatch.pin.digest } : {}),
+          }, at)
           saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
           return { missing: true as const, view: publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView }
         }
@@ -442,8 +519,18 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
         const at = String(clock())
         const attempt = Number(node.attempt) + 1
         const lease = new Date(Date.parse(at) + leaseMs).toISOString()
+        if (dispatch) {
+          if (Date.parse(lease) <= Date.parse(at)) throw Error('Invalid dispatch lease')
+          if (dispatch.pin.version !== node.plugin_version) {
+            db.prepare('UPDATE workflow_nodes SET plugin_version=? WHERE run_id=? AND node_id=?').run(dispatch.pin.version, value.runId, value.nodeId)
+          }
+          db.prepare(`INSERT INTO workflow_dispatches(run_id,node_id,attempt,plugin_version,digest,input_digest)
+            VALUES(?,?,?,?,?,?)`).run(value.runId, value.nodeId, attempt, dispatch.pin.version, dispatch.pin.digest, dispatch.inputDigest)
+        }
         updateNodeState(value.runId, value.nodeId, 'executing', attempt, lease)
-        const event = appendEvent(value.runId, 'node_started', value.nodeId, { attempt, attemptLease: lease }, at)
+        const event = appendEvent(value.runId, 'node_started', value.nodeId, {
+          attempt, attemptLease: lease, ...(dispatch ? { previousVersion: node.plugin_version, ...dispatch.pin, inputDigest: dispatch.inputDigest } : {}),
+        }, at)
         saveSnapshot(value.runId, event.seq, pluginVersions(value.runId), at)
         return { missing: false as const, view: publicView(value.projectId, value.runId, value.nodeId) as WorkflowNodeView }
       })
@@ -451,7 +538,48 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
       return outcome.view
     },
 
+    dispatchStatus(ref: WorkflowAttemptRef) {
+      if (!production) throw Error('Production workflow store required')
+      return transaction(false, () => {
+        const node = publicView(ref.projectId, ref.runId, ref.nodeId) as WorkflowNodeView
+        const row = receipt(ref)
+        if (!row || node.attempt !== ref.attempt) throw Error('Workflow attempt not found')
+        return { node, jobId: row.job_id === null ? null : String(row.job_id), digest: String(row.digest), inputDigest: String(row.input_digest) }
+      })
+    },
+
+    recordJob(ref: WorkflowAttemptRef, jobId: string | null, status: 'running' | 'succeeded' | 'failed' | 'unknown', reconcile = false): WorkflowNodeView {
+      if (!production) throw Error('Production workflow store required')
+      return write(() => {
+        const node = getNodeRow(ref.projectId, ref.runId, ref.nodeId)
+        const row = receipt(ref)
+        if (!row || node.attempt !== ref.attempt || (row.job_id !== null && row.job_id !== jobId)) throw Error('Workflow receipt mismatch')
+        if (row.terminal) return publicView(ref.projectId, ref.runId, ref.nodeId) as WorkflowNodeView
+        if (jobId) {
+          db.prepare('UPDATE workflow_dispatches SET job_id=? WHERE run_id=? AND node_id=? AND attempt=?')
+            .run(jobId, ref.runId, ref.nodeId, ref.attempt)
+        }
+        const at = String(clock())
+        const expired = !(Date.parse(String(node.attempt_lease)) > Date.parse(at))
+        const terminal = jobId && (status === 'succeeded' || status === 'failed') ? status : null
+        const reconciled = reconcile && node.state === 'pending_reconcile' && row.job_id === jobId && !!terminal
+        if (reconciled || (node.state === 'executing' && (expired || !jobId || status === 'unknown' || terminal))) {
+          const state = expired && !reconciled ? 'pending_reconcile' : terminal ?? 'pending_reconcile'
+          updateNodeState(ref.runId, ref.nodeId, state, ref.attempt, null)
+          if (state !== 'pending_reconcile') {
+            db.prepare('UPDATE workflow_dispatches SET terminal=? WHERE run_id=? AND node_id=? AND attempt=?')
+              .run(state, ref.runId, ref.nodeId, ref.attempt)
+          }
+          const kind = state === 'succeeded' ? 'node_completed' : state === 'failed' ? 'node_failed' : 'node_reconcile_required'
+          const event = appendEvent(ref.runId, reconciled ? 'node_reconciled' : kind, ref.nodeId, { attempt: ref.attempt, jobId, state }, at)
+          saveSnapshot(ref.runId, event.seq, pluginVersions(ref.runId), at)
+        }
+        return publicView(ref.projectId, ref.runId, ref.nodeId) as WorkflowNodeView
+      })
+    },
+
     completeNode(input: WorkflowNodeRef): WorkflowNodeView {
+      stateOnly()
       const value = parseWorkflowNodeRef(input)
       return write(() => {
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -466,6 +594,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     },
 
     failNode(input: WorkflowNodeRef, error?: string): WorkflowNodeView {
+      stateOnly()
       const value = parseWorkflowNodeRef(input)
       return write(() => {
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -489,6 +618,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     },
 
     markPendingReconcile(input: WorkflowNodeRef, reason?: string): WorkflowNodeView {
+      stateOnly()
       const value = parseWorkflowNodeRef(input)
       return write(() => {
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -513,6 +643,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     },
 
     approveNode(input: WorkflowNodeRef): WorkflowNodeView {
+      stateOnly()
       const value = parseWorkflowNodeRef(input)
       return write(() => {
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -527,6 +658,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
 
     releaseExpiredLeases(input: WorkflowReleaseExpiredInput): WorkflowNodeView[] {
       const value = parseWorkflowReleaseExpiredInput(input)
+      if (production && value.now !== undefined) throw Error('Host clock required')
       return write(() => {
         const now = value.now ?? String(clock())
         const nowMs = Date.parse(now)
@@ -534,14 +666,14 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
         const rows = db
           .prepare(`
           SELECT n.* FROM workflow_nodes n JOIN workflow_runs r ON r.run_id = n.run_id
-          WHERE r.project_id=? AND n.state='executing' AND n.attempt_lease IS NOT NULL
+          WHERE r.project_id=? AND n.state='executing'
           ORDER BY n.run_id, n.node_id
         `)
           .all(value.projectId) as Row[]
         const changed: WorkflowNodeRef[] = []
         for (const node of rows) {
           const lease = String(node.attempt_lease)
-          if (!Number.isFinite(Date.parse(lease)) || Date.parse(lease) > nowMs) continue
+          if (Date.parse(lease) > nowMs || (!production && !Number.isFinite(Date.parse(lease)))) continue
           const runId = String(node.run_id)
           const nodeId = String(node.node_id)
           const at = String(clock())
@@ -555,6 +687,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     },
 
     reconcileNode(input: WorkflowReconcileInput): WorkflowNodeView {
+      stateOnly()
       const value = parseWorkflowReconcileInput(input)
       return write(() => {
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -568,6 +701,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
     },
 
     markMissingDependency(input: WorkflowNodeRef): WorkflowNodeView {
+      stateOnly()
       const value = parseWorkflowNodeRef(input)
       return write(() => {
         const node = getNodeRow(value.projectId, value.runId, value.nodeId)
@@ -608,6 +742,7 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
 
     resumeRun(input: WorkflowRunRef): WorkflowRunView {
       const value = parseWorkflowRunRef(input)
+      if (production) store.recoverProject({ projectId: value.projectId })
       return write(() => {
         const run = getRunRow(value.projectId, value.runId)
         if (run.state !== 'paused') throw Error('Workflow run is not paused')
@@ -633,4 +768,5 @@ export function openWorkflowStore(db: DatabaseSync, options: WorkflowStoreOption
       })
     },
   }
+  return store
 }

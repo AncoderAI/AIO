@@ -1,0 +1,38 @@
+{
+  "publisher": "aio",
+  "id": "auto-fix",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "propose",
+      "kind": "skill",
+      "entry": "将确认的发现转成待审补丁文本，冻结基线、差异摘要与代次。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "inspect",
+      "kind": "command",
+      "entry": "打开自动修复查看说明",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "patch-preview",
+      "kind": "panel",
+      "entry": "只读核对表：基线、允许路径、补丁摘要、尝试次数、验证引用与停止原因。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}

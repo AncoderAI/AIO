@@ -1,0 +1,68 @@
+{
+  "publisher": "aio",
+  "id": "office",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "contributions": [
+    {
+      "id": "draft",
+      "kind": "skill",
+      "entry": "对预先提供的合成结构化 JSON 快照列出跨格式差异与并发冲突，保留双方值，仅作只读草稿核对。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "inspect",
+      "kind": "command",
+      "entry": "查看 Office 快照复核说明：只比较预提供 JSON，不解析原生文件、不启动 COM、不刷新外链、不执行宏。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "fidelity",
+      "kind": "panel",
+      "entry": "只读核对表：样式检查、公式检查、母版检查、冲突与警告；JSON 对照不能证明原生 Office 往返保真。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "word",
+      "kind": "skill",
+      "entry": "Word 段落快照操作手册：核对段落对象 ID、文本与样式引用差异，提示缺失样式，不写回原文档。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "excel",
+      "kind": "skill",
+      "entry": "Excel 单元格快照操作手册：核对工作表单元格值与公式差异，标出公式变化与外部链接，不刷新外链或写回原工作簿。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    },
+    {
+      "id": "powerpoint",
+      "kind": "skill",
+      "entry": "PowerPoint 幻灯片快照操作手册：核对幻灯片与对象差异，检查母版引用与丢失，不修改母版或写回原演示文稿。",
+      "activation": "manual",
+      "permissions": [],
+      "provides": [],
+      "requires": [],
+      "optional": []
+    }
+  ]
+}
