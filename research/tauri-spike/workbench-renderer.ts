@@ -85,6 +85,7 @@ const eventMethods = new Map<string, string>([
   ['browser.onActivity', 'browser:activity'],
   ['gateway.onChanged', 'gateway:changed'],
   ['usage.onRecent', 'usage:recent'],
+  ['usage.onActivity', 'usage:activity'],
   ['gateway.onAgentsChanged', 'gateway:agents-changed'],
 ])
 
