@@ -24,7 +24,7 @@
 .project-tools > dialog .feishu-settings:last-child { margin-bottom: 0; }
 .scheduled-tasks { border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-raised); }
 .scheduled-tasks__toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 9px; background: transparent; color: var(--text); font-size: 13px; text-align: left; }
-.scheduled-tasks__toggle > svg:nth-child(2) { color: var(--accent); }
+.scheduled-tasks__toggle > svg:first-child { color: var(--accent); }
 .scheduled-tasks__toggle > span:first-of-type { flex: 1; }
 .scheduled-tasks__toggle:hover { background: var(--surface-hover); border-radius: 5px; }
 .scheduled-tasks__count { color: var(--text-tertiary); font-size: 11px; white-space: nowrap; }
