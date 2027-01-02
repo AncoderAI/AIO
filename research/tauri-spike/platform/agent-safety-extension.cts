@@ -1,5 +1,5 @@
 import { localCliReviewer, needsReview, reviewOperation } from './agent-review'
-import { agentCommandRisk, insideWorkspace, safetyMessage } from './agent-safety'
+import { scopedCommand, insideWorkspace, safetyMessage } from './agent-safety'
 
 interface ToolCall {
   toolName: string
@@ -13,15 +13,19 @@ interface ExtensionApi {
 async function denyTool(name: string, input: ToolCall['input'], cwd: string, model?: string, signal?: AbortSignal): Promise<boolean> {
   if (!input || typeof input !== 'object') return true
   if (/^(bash|powershell|shell|exec)$/i.test(name) && typeof input.command !== 'string') return true
-  if (typeof input.command === 'string' && agentCommandRisk(input.command)) return true
   const directory = input.workingDirectory ?? input.cwd
   if (directory && !await insideWorkspace(cwd, directory)) return true
   if (/^(?:write|edit|delete|write_file|edit_file|multiedit)$/i.test(name)) {
     const path = input.path ?? (input as { file_path?: string }).file_path
     if (!path || !await insideWorkspace(cwd, path)) return true
   }
-  if (typeof input.command === 'string' && needsReview(input.command)) {
-    return !await reviewOperation('Run command', input.command, model, signal, localCliReviewer(model))
+  if (typeof input.command === 'string') {
+    const check = await scopedCommand(cwd, input.command, directory)
+    if (check.reason) return true
+    if (needsReview(check.command)) {
+      if (!await reviewOperation('Run command', check.command, model, signal, localCliReviewer(model))) return true
+      if (check.command !== input.command && (await scopedCommand(cwd, input.command, directory)).reason) return true
+    }
   }
   return false
 }

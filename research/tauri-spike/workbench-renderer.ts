@@ -1,4 +1,4 @@
-import { runHeadlessTask } from '../../src/lib/headless-task'
+import { readHeadlessReceipt, runHeadlessTask } from '../../src/lib/headless-task'
 import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import {
@@ -459,7 +459,7 @@ function domainApi(domain: DesktopDomain): object {
             else signal?.addEventListener('abort', cancel, { once: true })
             try {
               for (;;) {
-                const status = await request<{ pending: true; queued?: boolean } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId])
+                const status = await readHeadlessReceipt(() => request<{ pending: true; queued?: boolean } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId]), signal)
                 if ('job' in status) return status.job
                 if ('error' in status) throw new Error(status.error)
                 if (!signal?.aborted) onUpdate?.onQueueChange?.(status.queued === true)

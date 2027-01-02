@@ -1509,7 +1509,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         if (job) void context.headless.cancel(job.id).catch(error => diagnostic(errorMessage(error)))
       }) : start(startSignal)
     }
-    case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'), signal => context.headlessCapacity.isWaiting(signal))
+    case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'), signal => context.headlessCapacity.isWaiting(signal), id => context.headless.get(id))
     case 'headless:cancel-start': return context.headlessStarts.cancel(requireId(first, 'headless start request'))
     case 'headless:dispatch-status': return context.headlessCapacity.stats()
     case 'headless:list-running-jobs': {

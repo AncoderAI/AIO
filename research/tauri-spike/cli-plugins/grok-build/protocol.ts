@@ -50,6 +50,7 @@ export function sdkExecutionFailure(stage: string, error: unknown, credential?: 
 export type WorkerRequest = { id: number } & (
   { method: 'status' | 'listModels' | 'login' | 'cancelLogin' | 'logout' | 'close' }
   | { method: 'run'; turn: WireTurn }
+  | { method: 'receipt'; nativeId: string; runId: string; cwd: string; model?: string }
   | { method: 'cancel'; runId: number }
   | { method: 'steer'; runId: number; text: string }
 )

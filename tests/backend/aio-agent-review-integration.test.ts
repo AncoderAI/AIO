@@ -99,5 +99,5 @@ it('keeps the executor untouched when the independent review fails and hard-deni
   }
   expect(review).toHaveBeenCalledOnce()
   expect(execute).not.toHaveBeenCalled()
-  expect(denied.mock.calls).toEqual([['process-control'], ['review-denied']])
+  expect(denied.mock.calls.map(([reason]) => reason)).toEqual(['process-control', 'review-denied'])
 })

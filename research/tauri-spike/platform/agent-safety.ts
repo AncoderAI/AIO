@@ -6,6 +6,12 @@ export const safetyMessage = 'AIO blocked an unsafe Agent operation. Use AIO can
 // Guard common accidental cleanup commands before the tool starts, including
 // compound scripts. This is not a sandbox for arbitrary programs or scripts.
 export function agentCommandRisk(command: string): string | undefined {
+  // Exempt only complete literal forms. Do not strip quoted subcommands from scripts.
+  const literal = command.trim()
+  if (/^(?:rg|grep) +(?:-[inF]+ +)?(?:"[\w .:/-]+"|'[\w .:/-]+'|[\w./-]+)(?: +[\w./-]+)*$/i.test(literal)
+    || /^git +log +--grep=(?:"[\w .:/-]+"|'[\w .:/-]+'|[\w./-]+)$/i.test(literal)
+    || /^git +commit +(?:-m|--message) +(?:"[\w .:/-]+"|'[\w .:/-]+')$/i.test(literal)
+    || /^npm +test +-- +[\w./-]+$/i.test(literal)) return
   const text = command.normalize('NFKC').replace(/[\x60^'"]/g, '').replace(/[–—]/g, '-')
   if (/\b(?:stop-process|taskkill|tskill|pskill|kill|pkill|killall|killprocess|terminateprocess|closemainwindow|stop-computer|restart-computer|shutdown|reboot|logoff|clear-recyclebin|format-volume|clear-disk|remove-partition)\b/i.test(text)
     || /\b(?:spps|kill-process|stop-service|restart-service|remove-service|stop-job|killall5)\b|\.\s*(?:terminate|kill|closemainwindow)\s*\(/i.test(text)
@@ -46,12 +52,25 @@ export async function insideWorkspace(root: string, target: string): Promise<boo
   return relative(resolve(base, relative(resolve(root), existing)), actual) === ''
 }
 
+// Reconsider only a single local file. Never relax the rule for scripts or recursive deletes.
+export async function scopedCommand(root: string, command: string, directory = root) {
+  const reason = agentCommandRisk(command)
+  if (reason !== 'unsafe-delete') return { reason, command }
+  const match = /^(?:remove-item|rm|del) +(?:-literalpath +)?(?:"([a-z]:[\\/][\w .\\/-]+)"|'([a-z]:[\\/][\w .\\/-]+)'|([a-z]:[\\/][\w.\\/-]+))$/i.exec(command.trim())
+  const path = match && (match[1] || match[2] || match[3])
+  if (!path || !await insideWorkspace(root, path) || relative(root, directory)) return { reason, command }
+  const rel = relative(root, path)
+  const info = await lstat(path).catch(() => undefined)
+  if (!rel || (info && !info.isFile()) || /(?:ai\.ancoder\.work\.spike|probe-sidecar|ancoder-tauri-spike)/i.test(rel)) return { reason, command }
+  return { reason: undefined, command: 'Remove-Item -LiteralPath "' + rel + '"' }
+}
+
 type ShellInput = { command: string; workingDirectory?: string }
 type ShellCore = { execute(context: unknown, input: ShellInput): AsyncIterable<unknown>; getCwd(...args: unknown[]): unknown }
 
-export function createAgentGuard(cwd: string, onBlock: (reason: string) => void, review?: (command: string) => Promise<boolean>) {
-  function block(reason: string): never {
-    onBlock(reason)
+export function createAgentGuard(cwd: string, onBlock: (reason: string, operation: string) => void, review?: (command: string) => Promise<boolean>, onOutput?: () => void) {
+  function block(reason: string, operation = reason): never {
+    onBlock(reason, operation)
     throw new Error(safetyMessage)
   }
   return {
@@ -62,11 +81,18 @@ export function createAgentGuard(cwd: string, onBlock: (reason: string) => void,
         get(target, key) {
           if (key === 'execute') return async function* (context: unknown, input: ShellInput) {
             if (!input || typeof input.command !== 'string') block('invalid-shell')
-            const reason = agentCommandRisk(input.command)
-            if (reason) block(reason)
-            if (input.workingDirectory && !await insideWorkspace(cwd, input.workingDirectory)) block('outside-cwd')
-            if (review && !await review(input.command)) block('review-denied')
-            yield* target.execute(context, input)
+            if (input.workingDirectory && !await insideWorkspace(cwd, input.workingDirectory)) block('outside-cwd', input.workingDirectory)
+            const check = await scopedCommand(cwd, input.command, input.workingDirectory)
+            if (check.reason) block(check.reason, input.command)
+            if (review && !await review(check.command)) block('review-denied', input.command)
+            if (check.command !== input.command && (!review || (await scopedCommand(cwd, input.command, input.workingDirectory)).reason)) {
+              block('unsafe-delete', input.command)
+            }
+            for await (const event of target.execute(context, input)) {
+              if (event && typeof event === 'object' && 'type' in event && (event.type === 'stdout' || event.type === 'stderr')
+                && 'data' in event && event.data) onOutput?.()
+              yield event
+            }
           }
           const value = Reflect.get(target, key, target)
           return typeof value === 'function' ? value.bind(target) : value
@@ -75,7 +101,7 @@ export function createAgentGuard(cwd: string, onBlock: (reason: string) => void,
     },
     writeFileMutationGuard: {
       async runExclusive<T>(path: string, write: () => Promise<T>) {
-        if (!await insideWorkspace(cwd, path)) block('outside-write')
+        if (!await insideWorkspace(cwd, path)) block('outside-write', path)
         return write()
       },
     },

@@ -105,3 +105,19 @@ it('refreshes the deadline on every event and leaves checkpoint-only OMP turns a
   }
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('keeps long tools alive past the quiet threshold, then restores the normal deadline', async () => {
+  vi.useFakeTimers()
+  const { tasks, turn } = await start()
+  const activity = (status: 'running' | 'completed') => turn.onActivity({
+    type: 'upsert', activity: { kind: 'tool', id: 'build', name: 'shell', status },
+  })
+  activity('running')
+  await vi.advanceTimersByTimeAsync(11 * 60_000)
+  expect(turn.signal.aborted).toBe(false)
+  activity('completed')
+  await vi.advanceTimersByTimeAsync(600_000)
+  await tasks.waitForProject('project')
+  expect(turn.signal.aborted).toBe(true)
+  expect(vi.getTimerCount()).toBe(0)
+})

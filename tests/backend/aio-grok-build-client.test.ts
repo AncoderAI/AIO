@@ -243,3 +243,22 @@ it('bounds control waits and cancels an unresponsive run on abort', async () => 
   expect(worker.requests[2]).toMatchObject({ method: 'cancel', runId: id })
   await provider.close()
 })
+
+it('recovers an interrupted worker by exact run receipt without submitting the prompt again', async () => {
+  const first = new Worker()
+  const recovery = new Worker()
+  fork.mockReturnValueOnce(first).mockReturnValueOnce(recovery)
+  const provider = new GrokBuildProvider('fixture-profile')
+  const result = provider.run({ executable: process.execPath, cwd: process.cwd(), prompt: 'do not repeat',
+    signal: new AbortController().signal, onDelta: vi.fn() })
+  const id = first.requests[0].id
+  first.emit('message', { id, event: 'native', value: 'agent-session' })
+  first.emit('message', { id, event: 'ready', value: 'run-123' })
+  first.kill()
+  void result.catch(() => undefined)
+  await vi.waitFor(() => expect(recovery.requests[0]).toMatchObject({ method: 'receipt', runId: 'run-123' }))
+  expect(JSON.stringify(recovery.requests)).not.toContain('do not repeat')
+  recovery.result(recovery.requests[0].id, { nativeId: 'agent-session', text: 'done', finalText: 'done' })
+  await expect(result).resolves.toMatchObject({ text: 'done' })
+  await provider.close()
+})

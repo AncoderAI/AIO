@@ -204,6 +204,73 @@ it('isolates SQLite event tails, deletes both logs and recovers abandoned runs i
     expect(kill).not.toHaveBeenCalled()
     expect(await store.runs.get({ agentId, runId: 'old' })).toMatchObject({ status: 'cancelled' })
 
+    // Recover the exact terminal receipt, never replay the task to obtain one.
+    await store.runs.create({ run: { ...old, runId: 'receipt-id', status: 'finished', endedAt: 400, result: 'saved result' } })
+    const receipt = async (id: number, runId: string) => {
+      ipc.emit('message', { id, method: 'receipt', cwd: profile, nativeId: agentId, runId })
+      return vi.waitFor(() => {
+        const reply = messages.find(item => item.id === id)
+        if (!reply) throw new Error('Waiting for receipt')
+        return reply
+      })
+    }
+    send.mockClear()
+    expect(await receipt(9101, 'receipt-id')).toMatchObject({ event: 'result', value: { text: 'saved result' } })
+    expect(await receipt(9102, 'missing')).toMatchObject({ event: 'error' })
+    expect(send).not.toHaveBeenCalled()
+
+    // SDK reports a tool failure to the model. A single refusal must leave it able to adapt.
+    const originalStream = run.stream
+    let attempts = 1
+    run.stream = async function* () {
+      const options = resume.mock.calls.at(-1)![1].local as unknown as {
+        resourceProviderOptions: ReturnType<typeof import('../../research/tauri-spike/platform/agent-safety').createAgentGuard>
+      }
+      const execute = vi.fn(async function* () { yield 'ok' })
+      const shell = options.resourceProviderOptions.shellCoreWrapper({ execute, getCwd: () => profile })
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        try {
+          for await (const _ of shell.execute({}, { command: 'Stop-Process -Id 42712' })) { /* never run */ }
+        } catch { /* emulate the SDK reporting a rejected tool */ }
+      }
+      expect(execute).not.toHaveBeenCalled()
+      yield* originalStream()
+    }
+    expect(await request(9103, agentId)).toMatchObject({ event: 'result', value: { text: 'answer' } })
+    attempts = 3
+    expect(await request(9104, agentId)).toMatchObject({ event: 'error', value: expect.stringContaining('AIO blocked') })
+    run.stream = originalStream
+
+    // A failed transport before submission can retry the same session, never the user prompt twice.
+    send.mockClear()
+    resume.mockRejectedValueOnce(new Error('Connection stalled repeatedly'))
+    expect(await request(9105, agentId)).toMatchObject({ event: 'result' })
+    expect(send).toHaveBeenCalledOnce()
+    send.mockClear()
+    run.wait.mockRejectedValueOnce(new Error('Connection stalled repeatedly'))
+    expect(await request(9106, agentId)).toMatchObject({ event: 'error' })
+    expect(send).toHaveBeenCalledOnce()
+
+    // A terminal network error with no output or tool side effects permits one same-session retry.
+    const failedId = 'retryable-run'
+    await store.runs.create({ run: { ...old, runId: failedId, status: 'error', endedAt: 500, error: 'Connection stalled repeatedly' } })
+    const silent = {
+      ...run, id: failedId, status: 'error',
+      async *stream(): AsyncGenerator<SDKMessage, void> {
+        yield { ...ids, run_id: failedId, type: 'status', status: 'ERROR', message: 'Connection stalled repeatedly' }
+      },
+      wait: vi.fn(async () => ({ status: 'error', result: '', error: { message: 'Connection stalled repeatedly' } })),
+    }
+    send.mockClear().mockResolvedValueOnce(silent)
+    expect(await request(9107, agentId)).toMatchObject({ event: 'result', value: { nativeId: agentId, text: 'answer' } })
+    expect(send).toHaveBeenCalledTimes(2)
+    send.mockClear().mockResolvedValueOnce(silent).mockResolvedValueOnce(silent)
+    expect(await request(9108, agentId)).toMatchObject({ event: 'error' })
+    expect(send).toHaveBeenCalledTimes(2)
+    send.mockClear().mockResolvedValueOnce({ ...silent, stream: originalStream })
+    expect(await request(9109, agentId)).toMatchObject({ event: 'error' })
+    expect(send).toHaveBeenCalledOnce()
+
     const queuedId = 'agent-22222222-2222-2222-2222-222222222222'
     create.mockImplementationOnce(async ({ local }) => {
       const shared = local.store

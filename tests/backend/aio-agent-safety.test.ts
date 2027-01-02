@@ -62,3 +62,25 @@ describe('Agent cleanup boundaries', () => {
     expect(env).toEqual({ PATH: 'bin', AIO_BOT_SESSION_ID: 'this' })
   })
 })
+
+it.each(['rg "Stop-Process" src', 'git log --grep=shutdown', 'git commit -m "fix: shutdown"', 'npm test -- shutdown.test.ts'])('does not treat a literal as an operation: %s', command => {
+  expect(agentCommandRisk(command)).toBeUndefined()
+})
+it.each(['rg "Stop-Process" src; Stop-Process -Id 1', 'git log --grep=shutdown | taskkill /PID 1', 'git commit -m "$(Stop-Process -Id 7)"', 'npm test -- shutdown.test.ts && kill 1'])('still rejects compound commands: %s', command => {
+  expect(agentCommandRisk(command)).toBe('process-control')
+})
+it('permits local cleanup to reach review and rejects escapes before review', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aio-local-clean-'))
+  const review = vi.fn(async () => true)
+  const execute = vi.fn(async function* () { yield 'simulated' })
+  const guard = createAgentGuard(dir, vi.fn(), review).shellCoreWrapper({ execute, getCwd: () => dir })
+  const attempt = async (path: string) => {
+    for await (const _ of guard.execute({}, { command: 'Remove-Item "' + path + '"' })) { /* simulated */ }
+  }
+  try {
+    await attempt(join(dir, 'build', 'test.tmp'))
+    await expect(attempt(join(dir, '..', 'other.tmp'))).rejects.toThrow('AIO')
+    expect(review).toHaveBeenCalledOnce()
+    expect(execute).toHaveBeenCalledOnce()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

@@ -168,6 +168,7 @@ const TASK_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MAX_RESULT_BYTES = 1024 * 1024
 const MAX_PROGRESS_BYTES = 64 * 1024
 const STALL_MINUTES = 10
+const TOOL_STALL_MINUTES = 30
 class NamedTaskStall extends Error {}
 
 // Live snapshots never enter durable checkpoints or recovery history.
@@ -954,6 +955,8 @@ export class NamedBotTaskService {
     input: Omit<NamedBotTaskRun, 'onDelta' | 'onActivity' | 'onProgress' | 'signal'>): Promise<NamedBotTaskResult> {
     const { signal } = controller
     let rejectStalled!: (error: Error) => void
+    const tools = new Set<string>()
+    let quietMinutes = 0
     const stalled = new Promise<never>((_, reject) => { rejectStalled = reject })
     let timer: ReturnType<typeof setTimeout> | undefined
     let finished = false
@@ -965,16 +968,19 @@ export class NamedBotTaskService {
     const report = (change: Partial<NamedTaskProgress>) => {
       if (finished) return
       liveProgress.set(task, { ...liveProgress.get(task), ...change, updatedAt: new Date().toISOString() })
-      if (timer) {
+      const limit = tools.size ? TOOL_STALL_MINUTES : STALL_MINUTES
+      if (timer && quietMinutes === limit) {
         timer.refresh()
         return
       }
+      clearTimeout(timer)
+      quietMinutes = limit
       timer = setTimeout(() => {
         const name = task.agent === 'grok-build' ? 'Grok Build' : task.agent
-        const error = new NamedTaskStall(`${name} produced no progress for ${STALL_MINUTES} minutes. Check the provider and retry.`)
+        const error = new NamedTaskStall(`${name} produced no progress for ${limit} minutes. Check the provider and retry.`)
         rejectStalled(error)
         controller.abort(error)
-      }, STALL_MINUTES * 60_000)
+      }, limit * 60_000)
       timer.unref()
     }
     signal.addEventListener('abort', clear, { once: true })
@@ -982,7 +988,17 @@ export class NamedBotTaskService {
       const running = this.runners[task.agent]({
         ...input, signal,
         onProgress: (phase) => report({ phase }),
-        onActivity: (update) => report({ activity: activityLabel(update), phase: undefined }),
+        onActivity: (update) => {
+          if (finished) return
+          if (update.type === 'upsert') {
+            const activity = update.activity
+            if (activity.kind !== 'reasoning' && !activity.id.endsWith(':status')) {
+              if (activity.status === 'running') tools.add(activity.id)
+              else tools.delete(activity.id)
+            }
+          }
+          report({ activity: activityLabel(update), phase: undefined })
+        },
         onDelta: (delta) => report({ text: progressTail((liveProgress.get(task)?.text ?? '') + delta), phase: undefined }),
         onResume: (resume) => {
           if (finished) return
