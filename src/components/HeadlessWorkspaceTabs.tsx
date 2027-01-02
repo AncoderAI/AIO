@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRightLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { officialProviders } from '../../research/tauri-spike/contracts/plugins/providers'
+import { officialProviders, parseWorktreeName } from '../../research/tauri-spike/contracts/plugins/providers'
 import { PROVIDER_NAMES } from '@/lib/headless-provider-names'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
@@ -138,6 +138,22 @@ function tabActivityTime(tab: HeadlessWorkspaceTab): number | undefined {
 
 function matchesWorktree(tab: HeadlessWorkspaceTab, target: { projectId: string; cwd: string }, id?: string) {
   return Boolean(id && tab.worktreeId === id && tab.projectId === target.projectId && tab.cwd === target.cwd)
+}
+
+function managedWorktreeDescriptor(tab: Pick<HeadlessWorkspaceTab, 'cwd' | 'branch'>) {
+  const folder = tab.cwd.replaceAll('\\', '/').split('/').filter(Boolean).at(-1)
+  const fromCwd = folder ? parseWorktreeName(folder) : undefined
+  if (fromCwd) return fromCwd
+  const branch = tab.branch?.startsWith('aio/session/') ? tab.branch.slice('aio/session/'.length) : undefined
+  return branch ? parseWorktreeName(branch) : undefined
+}
+
+function tabOwnsWorktree(tab: HeadlessWorkspaceTab, record?: Pick<AgentWorktreeRecord, 'agent' | 'role'> | null) {
+  if (record) return record.agent === tab.provider && record.role === tab.role
+  const descriptor = managedWorktreeDescriptor(tab)
+  // Unnamed checkouts keep the previous last-tab recycle rule.
+  if (!descriptor) return true
+  return descriptor.agent === tab.provider && descriptor.bot === (tab.role === 'bot')
 }
 
 function historyId(tab: HeadlessWorkspaceTab): string | undefined {
@@ -1088,8 +1104,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         : undefined
       const target = entry?.target ?? recorded
       const worktreeId = tab.readOnly ? undefined : target?.id ?? tab.worktreeId
+      // Ownership uses the ledger record for this id. The lookup must not rewrite the tab snapshot.
+      const owned = !worktreeId || tab.readOnly ? undefined
+        : recorded ?? (tab.worktreeId
+          ? (await projects?.listAgentWorktrees?.(tab.sourceCwd, false))?.find((record) => record.id === tab.worktreeId)
+          : undefined)
       // Separate histories can share a worktree. Only its last tab owns disposal.
-      if (worktreeId && !Object.entries(scopesRef.current).some(([key, scope]) =>
+      // A history card that merely references another Agent's tree closes without recycling it.
+      if (worktreeId && tabOwnsWorktree(tab, owned) && !Object.entries(scopesRef.current).some(([key, scope]) =>
         scope.tabs.some((other) => (key !== scopeKeyValue || other.id !== id) && !other.readOnly && !other.closed
           && (other.worktreeId ? other.worktreeId === worktreeId
             : other.projectId === (target?.projectId ?? tab.projectId) || other.cwd === (target?.cwd ?? tab.cwd))))) {

@@ -768,7 +768,7 @@ it('backfills the worktree id of a persisted tab from the host ledger', async ()
   }))
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
-  const list = vi.fn().mockResolvedValue([{ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1' }])
+  const list = vi.fn().mockResolvedValue([{ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1', agent: 'claude' }])
   const trash = vi.fn().mockResolvedValue(true)
   Object.defineProperty(window, 'prime', {
     configurable: true,
@@ -1350,6 +1350,219 @@ it('opens the exact Codex and OMP histories sharing a Bot and worktree in either
   } finally {
     act(() => root.unmount())
     container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+const foreignCodexCwd = 'D:\\Github\\Ancoder\\AIO.worktrees\\codex-bot-bc251f7a'
+const ownerOmpCwd = '/source.worktrees/omp-bot-af1496dc'
+const unnamedTreeCwd = '/tree'
+
+function historySession(pluginId: HeadlessSession['pluginId'], cwd: string, id = `${pluginId}:history`): HeadlessSession {
+  return {
+    id, pluginId, projectId: 'grant', cwd, role: 'bot', resume: `resume-${pluginId}`,
+    botConversationId: 'shared', updatedAt: new Date().toISOString(), title: pluginId,
+    messages: [{ role: 'user', text: `${pluginId} history` }],
+  }
+}
+
+function ledgerRecord(id: string, agent: HeadlessSession['pluginId'], cwd: string): AgentWorktreeRecord {
+  return {
+    id, ownerProjectId: 'source', projectId: 'grant', cwd, branch: `aio/session/${agent}-bot-deadbeef`,
+    baseCommit: 'base', kind: 'headless', agent, role: 'bot', status: 'ready',
+    createdAt: '', updatedAt: '', dirty: false, changeCount: 0,
+  }
+}
+
+async function closeOverviewCard(container: HTMLElement, title: string) {
+  const back = [...container.querySelectorAll('button')].find((button) => button.textContent?.includes('Back to sessions'))
+  if (back) await act(async () => back.click())
+  const close = container.querySelector<HTMLButtonElement>(`[aria-label="Close session: ${title}"]`)
+  if (!close) throw new Error(`Missing history card close button for ${title}`)
+  await act(async () => close.click())
+}
+
+it('closes an OMP history card that references a Codex Bot tree without recycling it', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const trash = vi.fn().mockRejectedValue(new TypeError('Invalid session tab for this worktree'))
+  const list = vi.fn().mockResolvedValue([ledgerRecord('codex-tree', 'codex', foreignCodexCwd)])
+  const onError = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listAgentWorktrees: list, trashAgentWorktree: trash },
+    headless: { run: vi.fn() },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" cardsLayout onError={onError} legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession(historySession('omp', foreignCodexCwd), '/source', 'source', 'codex-tree') })
+    expect(container.textContent).toContain('omp history')
+    await closeOverviewCard(container, 'omp history')
+    expect(list).toHaveBeenCalledWith('/source', false)
+    expect(trash).not.toHaveBeenCalled()
+    expect(onError).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-headless-tab="history-omp:history"]')).toBeNull()
+    expect(container.querySelector('.headless-workspace-card__close')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('closes a persisted non-owner history card after reopen without recycling the foreign tree', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const trash = vi.fn().mockRejectedValue(new TypeError('Invalid session tab for this worktree'))
+  const list = vi.fn().mockResolvedValue([ledgerRecord('codex-tree', 'codex', foreignCodexCwd)])
+  const onError = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listAgentWorktrees: list, trashAgentWorktree: trash },
+    headless: { run: vi.fn() },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" cardsLayout onError={onError} legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession(historySession('omp', foreignCodexCwd), '/source', 'source', 'codex-tree') })
+    await vi.waitFor(() => expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('codex-tree'))
+    act(() => root.unmount())
+    const reopened = createRoot(container)
+    try {
+      await act(async () => reopened.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+        projectId="source" cwd="/source" cardsLayout onError={onError} legacy={() => null} /></I18nProvider>))
+      expect(container.querySelector('[data-headless-tab="history-omp:history"]')).not.toBeNull()
+      await closeOverviewCard(container, 'OMP Bot')
+      expect(list).toHaveBeenCalledWith('/source', false)
+      expect(trash).not.toHaveBeenCalled()
+      expect(onError).not.toHaveBeenCalled()
+      expect(container.querySelector('[data-headless-tab="history-omp:history"]')).toBeNull()
+    } finally {
+      act(() => reopened.unmount())
+    }
+  } finally {
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('still recycles the owner history card and keeps a failed owner close open', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const trash = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+  const list = vi.fn().mockResolvedValue([ledgerRecord('omp-tree', 'omp', ownerOmpCwd)])
+  const onError = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listAgentWorktrees: list, trashAgentWorktree: trash },
+    headless: { run: vi.fn() },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" cardsLayout onError={onError} legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession(historySession('omp', ownerOmpCwd), '/source', 'source', 'omp-tree') })
+    await closeOverviewCard(container, 'omp history')
+    expect(list).toHaveBeenCalledWith('/source', false)
+    expect(trash).toHaveBeenCalledExactlyOnceWith('/source', 'omp-tree', expect.objectContaining({
+      provider: 'omp', role: 'bot', worktreeId: 'omp-tree', cwd: ownerOmpCwd, projectId: 'grant',
+    }))
+    expect(onError).toHaveBeenCalledOnce()
+    expect(container.querySelector('[data-headless-tab="history-omp:history"]')).not.toBeNull()
+    await closeOverviewCard(container, 'omp history')
+    await vi.waitFor(() => expect(trash).toHaveBeenCalledTimes(2))
+    expect(container.querySelector('[data-headless-tab="history-omp:history"]')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('lets the Codex owner recycle its tree after a foreign OMP history card is closed', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const trash = vi.fn().mockResolvedValue(true)
+  const list = vi.fn().mockResolvedValue([ledgerRecord('codex-tree', 'codex', foreignCodexCwd)])
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listAgentWorktrees: list, trashAgentWorktree: trash },
+    headless: { run: vi.fn() },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" cardsLayout legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession(historySession('codex', foreignCodexCwd, 'codex:history'), '/source', 'source', 'codex-tree') })
+    await act(async () => { ref.current!.restoreSession(historySession('omp', foreignCodexCwd), '/source', 'source', 'codex-tree') })
+    await closeOverviewCard(container, 'omp history')
+    expect(trash).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-headless-tab="history-codex:history"]')).not.toBeNull()
+    await closeOverviewCard(container, 'codex history')
+    expect(trash).toHaveBeenCalledExactlyOnceWith('/source', 'codex-tree', expect.objectContaining({
+      provider: 'codex', role: 'bot', worktreeId: 'codex-tree', cwd: foreignCodexCwd, projectId: 'grant',
+    }))
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('keeps a shared tree when the owner history card closes first', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const trash = vi.fn().mockResolvedValue(true)
+  const list = vi.fn().mockResolvedValue([ledgerRecord('codex-tree', 'codex', foreignCodexCwd)])
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listAgentWorktrees: list, trashAgentWorktree: trash },
+    headless: { run: vi.fn() },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" cardsLayout legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession(historySession('codex', foreignCodexCwd, 'codex:history'), '/source', 'source', 'codex-tree') })
+    await act(async () => { ref.current!.restoreSession(historySession('omp', foreignCodexCwd), '/source', 'source', 'codex-tree') })
+    await closeOverviewCard(container, 'codex history')
+    expect(trash).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-headless-tab="history-codex:history"]')).toBeNull()
+    expect(container.querySelector('[data-headless-tab="history-omp:history"]')).not.toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('closes a non-owner history card whose directory name cannot identify the tree owner', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const trash = vi.fn().mockRejectedValue(new TypeError('Invalid session tab for this worktree'))
+  const list = vi.fn().mockResolvedValue([ledgerRecord('codex-tree', 'codex', unnamedTreeCwd)])
+  const onError = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listAgentWorktrees: list, trashAgentWorktree: trash },
+    headless: { run: vi.fn() },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" cardsLayout onError={onError} legacy={() => null} /></I18nProvider>))
+    await act(async () => { ref.current!.restoreSession(historySession('omp', unnamedTreeCwd), '/source', 'source', 'codex-tree') })
+    await closeOverviewCard(container, 'omp history')
+    expect(list).toHaveBeenCalledWith('/source', false)
+    expect(trash).not.toHaveBeenCalled()
+    expect(onError).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-headless-tab="history-omp:history"]')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
     Reflect.deleteProperty(window, 'prime')
   }
 })
