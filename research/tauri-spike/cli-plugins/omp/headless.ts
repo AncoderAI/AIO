@@ -79,11 +79,12 @@ function treeSummary(data: unknown) {
 }
 
 export class OmpHeadlessExecution {
+  private readonly progress = new Map<string, (update: HeadlessOmpUpdate) => void>()
   private readonly smokeCancels = new Map<string, AbortController>()
 
   constructor(private readonly options: OmpHeadlessOptions) {}
 
-  async start(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void, check?: () => void): Promise<OmpStartReceipt> {
+  async start(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void, check?: () => void, onUpdate?: (update: HeadlessOmpUpdate) => void): Promise<OmpStartReceipt> {
     check?.()
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
@@ -113,6 +114,7 @@ export class OmpHeadlessExecution {
       await this.options.agents.stop(runtime.runtimeId).catch(() => false)
       throw error
     }
+    if (onUpdate) this.progress.set(runtime.runtimeId, onUpdate)
     const done = (async () => {
       try {
         check?.()
@@ -124,6 +126,7 @@ export class OmpHeadlessExecution {
           : {}
         return { outcome, text: responseText(response) }
       } finally {
+        this.progress.delete(runtime.runtimeId)
         await this.options.agents.stop(runtime.runtimeId).catch(() => false)
       }
     })()
@@ -180,7 +183,10 @@ export class OmpHeadlessExecution {
 
   onEvent(envelope: PrimeEventEnvelope): void {
     const update = decodeUpdate(envelope.event)
-    if (update) this.options.publishText(envelope.runtimeId, update)
+    if (!update) return
+    const listener = this.progress.get(envelope.runtimeId)
+    if (listener) listener(update)
+    else this.options.publishText(envelope.runtimeId, update)
   }
 
   private async validateResume(cwd: string, resume?: string): Promise<string | undefined> {

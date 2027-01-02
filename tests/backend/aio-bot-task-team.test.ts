@@ -19,7 +19,7 @@ async function team(results: Record<string, unknown>[], error?: string,
       for await (const chunk of request) body += chunk
       calls.push(body)
       response.end(JSON.stringify({
-        id: 'plan-1', status: error ? 'failed' : 'started', error, tasks: admitted,
+        id: JSON.parse(body).requestId, status: error ? 'failed' : 'started', error, tasks: admitted,
       }))
       return
     }
@@ -62,7 +62,7 @@ describe('task-team', () => {
 
   it('dispatches once and joins each admitted generation in plan order', async () => {
     const results = [done, { ...receipts[1], status: 'idle', result: 'reviewed' }]
-    expect(await team(results)).toMatchObject({ id: 'plan-1', status: 'completed', resultsConfirmed: true, tasks: results })
+    expect(await team(results)).toMatchObject({ id: expect.any(String), status: 'completed', resultsConfirmed: true, tasks: results })
   })
 
   it('joins only started members after partial dispatch failure', async () => {
@@ -73,7 +73,7 @@ describe('task-team', () => {
 
   it('returns terminal replay receipts without waiting again', async () => {
     const terminal = [done, { ...receipts[1], status: 'idle', result: 'reviewed' }]
-    expect(await team(terminal, undefined, terminal)).toMatchObject({ id: 'plan-1', status: 'completed', tasks: terminal })
+    expect(await team(terminal, undefined, terminal)).toMatchObject({ id: expect.any(String), status: 'completed', tasks: terminal })
   })
 
   it('preserves completed results and surfaces pending input', async () => {

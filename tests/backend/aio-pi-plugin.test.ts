@@ -50,6 +50,8 @@ beforeEach(async () => {
           emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'started' } })
           return
         }
+        emit({ type: 'tool_execution_start', toolName: 'read', toolCallId: 'a', args: { secret: true } })
+        emit({ type: 'tool_execution_end', toolName: 'read', toolCallId: 'a', result: 'private' })
         emit({ type: 'agent_end' })
         const args = process.argv.slice(2)
         const text = level ? level + ':' + command.message : args.includes('--session') && args.at(-1) === 'pi-session' ? 'resumed' : 'fresh'
@@ -120,10 +122,13 @@ describe('PI RPC adapter', () => {
   })
 
   it('waits for thinking level acknowledgement before streaming the decorated prompt', async () => {
-    const turn = session()
+    const turn = { ...session(), onActivity: vi.fn() }
     const result = await runPi(turn, 'think high solve\nthis', (body) => `wrapped ${body}`)
     expect(result.text).toBe('high:wrapped solve\nthis')
     expect(turn.onDelta).toHaveBeenCalledWith(result.text)
+    expect(turn.onActivity.mock.calls).toEqual(['running', 'completed'].map(status => [
+      { type: 'upsert', activity: { id: 'a', kind: 'tool', name: 'read', status } },
+    ]))
     await expect(runPi(session(), 'think low stop')).rejects.toThrow('unsupported level')
   })
 

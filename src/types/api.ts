@@ -1767,7 +1767,7 @@ export interface HeadlessJob {
 
 export interface HeadlessJobListener {
   (job: HeadlessJob): void
-  onQueueChange?(queued: boolean): void
+  onQueueChange?(queued: boolean, waitingForTask?: string): void
 }
 
 export interface HeadlessTask {
@@ -1782,6 +1782,7 @@ export interface HeadlessTask {
  * must still queue instead of failing.
  */
 export interface HeadlessActiveTurn {
+  waitingForTask?: string
   projectId: string
   state: 'starting' | 'settling' | 'running'
   jobId?: string

@@ -1235,7 +1235,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('streaming reply')
   })
 
-  it('keeps expanded local turns and reading scroll across hide/show while streaming without a session', async () => {
+  it('restores local reading position across hide/show until new output arrives', async () => {
     await render()
     for (let index = 0; index < 21; index++) {
       await typeAndSend(`local prompt ${index}`)
@@ -1257,11 +1257,12 @@ describe('HeadlessBotWorkspace', () => {
     expect(rows()).toHaveLength(count)
     expect(rows()[0].textContent).toContain('local prompt 0')
     expect(transcript().scrollTop).toBe(125)
+    Object.defineProperty(transcript(), 'scrollHeight', { value: 2100 })
     await act(async () => pending.get('job-claude-21')!.update!({
       id: 'job-claude-21', pluginId: 'claude', role: 'bot', status: 'running', text: 'still streaming',
     }))
     expect(container.textContent).toContain('still streaming')
-    expect(transcript().scrollTop).toBe(125)
+    expect(transcript().scrollTop).toBe(2100)
     expect(Object.keys(window.localStorage).some((key) => key.startsWith('aio:headless-history-position:'))).toBe(false)
   })
 
@@ -2442,6 +2443,33 @@ describe('HeadlessBotWorkspace', () => {
     }), expect.any(Function), expect.any(AbortSignal)))
   })
 
+  it('keeps an older unconfirmed input before a new send and its streamed and final replies', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'old', text: 'old input', status: 'uncertain', submittedAt: Date.now() - 60000 },
+    ], { cwd: '/repo', resume: 'native-1' })
+    await render()
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')
+    if (!transcript) throw new Error('Missing transcript')
+    Object.defineProperty(transcript, 'scrollHeight', { value: 1000 })
+    const rows = () => [...transcript.querySelectorAll('article.headless-bot-message')]
+    await typeAndSend('new input')
+    expect(rows()[0].querySelector('[aria-label="Retry sending: old input"]')).toBeTruthy()
+    expect(rows()[1].textContent).toContain('new input')
+    expect(transcript.scrollTop).toBe(1000)
+    const first = pending.get('job-claude-0')
+    if (!first) throw new Error('Missing job')
+    const job = { id: 'job-claude-0', pluginId: 'claude', role: 'bot' } as const
+    await act(async () => first.update?.({ ...job, status: 'running', text: 'streaming reply' }))
+    expect(rows().at(-1)?.textContent).toContain('streaming reply')
+    transcript.scrollTop = 0
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    await act(async () => first.result.resolve({ ...job, status: 'completed', text: 'final reply' }))
+    await vi.waitFor(() => expect(rows().at(-1)?.textContent).toContain('final reply'))
+    expect(transcript.scrollTop).toBe(1000)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
   it('starts a headless Bot turn, streams only its scope and resumes it', async () => {
     await render()
     await typeAndSend('inspect this')
@@ -2458,7 +2486,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(run.mock.calls[1][0]).toEqual(expect.objectContaining({ resume: 'resume-1', role: 'bot', botConversationId: 'conversation-1' }))
   })
 
-  it('loads Codex activity details on demand and follows output until the reader scrolls up', async () => {
+  it('loads Codex activity details and returns to the latest output after scrolling up', async () => {
     choice = 'codex'
     await render()
     await typeAndSend('inspect the failing test')
@@ -2501,7 +2529,7 @@ describe('HeadlessBotWorkspace', () => {
     transcript.scrollTop = 0
     await act(async () => transcript.dispatchEvent(new Event('scroll')))
     await update('More output')
-    expect(transcript.scrollTop).toBe(0)
+    expect(transcript.scrollTop).toBe(1000)
   })
 
   it('keeps drafts and transcripts separate by project and provider', async () => {
@@ -3070,6 +3098,29 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => vi.advanceTimersByTimeAsync(2_000))
     expect(run).toHaveBeenCalledTimes(1)
     expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'wait for the worktree' })
+  })
+
+  it('identifies the delegate blocking worktree delivery and sends the queued follow-up once', async () => {
+    vi.useFakeTimers()
+    const active = vi.fn<() => Promise<HeadlessActiveTurn[]>>(async () => [
+      { projectId: 'project-a', state: 'settling', waitingForTask: 'refresh-latency' },
+    ])
+    Object.assign(window.prime!.headless!, { active })
+    await render()
+    await pasteImage()
+    await typeAndSend('follow up')
+    expect(container.textContent).toContain('refresh-latency')
+    active.mockResolvedValue([{ projectId: 'project-a', state: 'settling', waitingForTask: 'next-delegate' }])
+    await act(async () => vi.advanceTimersByTimeAsync(4_000))
+    expect(container.textContent).toContain('next-delegate')
+    expect(container.textContent).not.toContain('refresh-latency')
+    expect(run).not.toHaveBeenCalled()
+    active.mockResolvedValue([])
+    await act(async () => vi.advanceTimersByTimeAsync(4_000))
+    expect(run).toHaveBeenCalledOnce()
+    expect(run.mock.calls[0][0].prompt).toBe('follow up')
+    expect(run.mock.calls[0][0].images).toEqual([{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }])
+    expect(container.textContent).not.toContain('refresh-latency')
   })
 
   it('retries a failed initial host query before dispatching queued input', async () => {

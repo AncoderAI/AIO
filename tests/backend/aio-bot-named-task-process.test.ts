@@ -145,6 +145,7 @@ async function buildSidecars(directory: string, inject: string[] = []): Promise<
         handoff: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/SKILL.md'), 'utf8'),
         handoffScript: await readFile(resolve('research/tauri-spike/project-bot/skills/project-handoff/scripts/handoff.mjs'), 'utf8'),
       }),
+      AIO_AGENT_SKILL_TEXT: JSON.stringify(await readFile(resolve('assets/aio-skills/aio-agent/SKILL.md'), 'utf8')),
       AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(resolve('assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
       AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
       AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-overview/SKILL.md'), 'utf8')),
@@ -216,25 +217,36 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       if (!prompt.startsWith(intro) || !prompt.includes(${JSON.stringify(BOT_PROMPT_BOUNDARY)})) {
         throw new Error('Bot prompt cannot be stripped from history')
       }
-      const required = ['Coordinate only', 'Status alone requires zero dispatch', 'independent work',
+      const required = ['Complete ordinary work directly', 'Assistance alone does not change your role', 'only orchestrate, monitor', 'Status alone requires zero dispatch', 'independent work',
         ordinaryTurn ? 'task-list --json' : 'project-task-list',
         ordinaryTurn ? 'task-continue' : 'project-task-continue',
         'Use input-next-turn only with an inbox ID returned by input-list',
         'without an inbox ID, never assume automatic requeue',
-        'dispatch a new named task via ' + (ordinaryTurn ? 'task-plan' : 'project-task-plan') + ' before ending this turn',
+        'if delegation is needed, use ' + (ordinaryTurn ? 'task-plan' : 'project-task-plan') + ' before ending this turn',
         'verify each native request against receipts and results',
         ordinaryTurn ? 'retain the delta' : 'retain only the undelivered change']
-      if (prompt.includes('anything not handled') || prompt.includes('input-next-turn for independent live inputs')) {
+      if (prompt.includes('name: aio-agent') || prompt.includes('Coordinate only') || prompt.includes('anything not handled') || prompt.includes('input-next-turn for independent live inputs')) {
         throw new Error('Native input must not rely on automatic requeue')
       }
       for (const rule of required) if (!prompt.includes(rule)) throw new Error('Missing Bot policy: ' + rule)
     }
     if (prompt.includes('remember-secret') || prompt.includes('recall-secret')) {
+      if (prompt.includes('verify-utf8') && !prompt.includes('中文检查')) throw new Error('Lost UTF-8 prompt')
       if (!prompt.includes('Do not recursively delegate') || prompt.includes('Coordinate only') || prompt.includes('You may delegate')) {
         throw new Error('Wrong named Agent role')
       }
     }
-    if (prompt.includes('OBSERVE GROK PROGRESS')) {
+    if (prompt.includes('DIRECT WORKSPACE REQUEST')) {
+      const bot = prompt.startsWith('You are the AIO Bot for this workspace.')
+      const path = require('node:path')
+      if (!path.isAbsolute(process.env.AIO_BOT_NODE) || !path.isAbsolute(process.env.AIO_BOT_CLI)
+        || path.basename(process.env.AIO_BOT_CLI) !== 'aio-bot-cli.cjs') throw new Error('Expected shared CLI')
+      if (!prompt.includes(bot ? 'Complete ordinary work directly' : 'Execute in this main session')
+        || prompt.includes('name: aio-agent') === bot || prompt.includes('## Dispatch policy') !== bot
+        || prompt.includes('Coordinate only')) throw new Error('Mixed workspace skills')
+      const rows = JSON.parse(await runCli(['task-list', '--json'])).tasks
+      text = (bot ? 'Bot' : 'Agent') + ' direct ' + rows.length
+    } else if (prompt.includes('OBSERVE GROK PROGRESS')) {
       let live = JSON.parse(await runCli(['task-start', 'stream', 'grok-build', 'inspect', '--timeout-ms', '500', '--json']))
       const deadline = Date.now() + 10000
       while (live.status === 'running' && !live.progress?.text && Date.now() < deadline) {
@@ -253,6 +265,32 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
           await runCli(['input-next-turn', receipt.id, '--json'])
           text = JSON.stringify(receipt)
         } else await new Promise(resolve => setTimeout(resolve, 100))
+      }
+    } else if (prompt.includes('WORKSPACE AGENT TURN')) {
+      if (!prompt.startsWith(${JSON.stringify(AIO_FOLLOW_UP_INTRO)}) || prompt.includes('Coordinate only')
+        || !prompt.includes('Execute in this main session') || !prompt.includes('Optional assistance leaves you executing')
+        || !prompt.includes('coordinate, monitor and summarize without executing') || !prompt.includes('AIO_BOT_NODE + AIO_BOT_CLI') || prompt.includes('## Dispatch policy')) throw new Error('Wrong workspace Agent policy')
+      const denied = await runCli(['events', '--json']).then(() => false, error => String(error).includes('Outside workspace Agent scope'))
+      if (!denied) throw new Error('Agent inherited Bot controls')
+      const projectDenied = await runCli(['project-task-list', '--json']).then(() => false, error => String(error).includes('Outside workspace Agent scope'))
+      if (!projectDenied) throw new Error('Agent inherited Project Bot controls')
+      const rows = JSON.parse(await runCli(['task-list', '--json'])).tasks
+      if (prompt.includes('FIRST WORKSPACE')) {
+        if (rows.length) throw new Error('Unexpected prior work')
+        const catalog = JSON.parse(await runCli(['agent-list', '--json']))
+        if (!catalog.agents.some(agent => agent.id === 'codex')) throw new Error('Missing Agent catalog')
+        if (!JSON.parse(await runCli(['agent-models', 'codex', '--json'])).models.length) throw new Error('Missing models')
+        const plan = JSON.stringify({ tasks: [{ task: 'persistent-child', agent: 'codex', prompt: 'remember-secret verify-utf8 中文检查', reason: '校验中文' }] })
+        const submit = () => runCli(['task-plan', '--stdin', '--request-id', 'agent-check', '--json'], plan)
+        const accepted = await Promise.all([submit(), submit()])
+        const replay = accepted.map(item => JSON.parse(item)).find(item => item.replayed)
+        if (!replay || replay.tasks.length !== 1) throw new Error('Duplicate Agent assignment')
+        const conflict = await runCli(['task-plan', '--stdin', '--request-id', 'agent-check', '--json'], plan.replace('中文检查', '不同任务')).then(() => false, () => true)
+        if (!conflict) throw new Error('Changed payload accepted')
+        text = await runCli(['task-wait', 'persistent-child', '--timeout-ms', '20000', '--json'])
+      } else {
+        if (rows.length !== 1 || rows[0].task !== 'persistent-child') throw new Error('Missing Agent receipt')
+        text = await runCli(['task-continue', 'persistent-child', '--stdin', '--request-id', 'agent-followup', '--json'], 'recall-secret')
       }
     } else if (ordinaryTurn) {
       send({ method: 'error', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', willRetry: false, error: { message: 'subagent-only failure' } } })
@@ -972,15 +1010,20 @@ describe('named Bot tasks through a restarted workbench process', () => {
     }
   }, 60_000)
 
-  it('restores the main Bot history and resumes its named Codex child through the bundled CLI', async () => {
+  it.each(['Bot', 'Agent'])('restores the main %s history and resumes its named Codex child through the bundled CLI', async (entry) => {
+    const bot = entry === 'Bot'
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))
     const profile = join(root, 'profile')
     await mkdir(profile)
-    const sidecars = await buildSidecars(root)
+    // The extensionless fake app-server must also work when TEMP is inside an ESM checkout.
+    await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'commonjs' }))
+    const packaged = process.env.AIO_TEST_AGENT_SIDECAR
+    const sidecars = packaged ? { service: join(packaged, 'workbench-service.cjs') } : await buildSidecars(root)
+    const node = packaged ? join(packaged, process.platform === 'win32' ? 'node.exe' : 'node') : process.execPath
     await configureCodex(profile)
     let service: WorkbenchProcess | undefined
     try {
-      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+      const start = () => new WorkbenchProcess(spawn(node, [sidecars.service, profile, root, '--live-cli-ui'], {
         env: workbenchEnv(),
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       }))
@@ -988,15 +1031,22 @@ describe('named Bot tasks through a restarted workbench process', () => {
       const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
       await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
 
+      const direct = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder, prompt: 'DIRECT WORKSPACE REQUEST',
+        ...(bot ? { role: 'bot' } : {}),
+      })
+      const result = await waitForJob(service, direct.id)
+      expect(result.text, result.error).toBe(entry + ' direct 0')
       const first = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
-        prompt: 'FIRST BOT TURN', role: 'bot', botConversationId: 'process-conversation',
+        resume: result.resume,
+        ...(bot ? { prompt: 'FIRST BOT TURN', role: 'bot', botConversationId: result.botConversationId } : { prompt: 'FIRST WORKSPACE AGENT TURN' }),
       })
       const firstResult = await waitForJob(service, first.id)
-      expect(firstResult).toMatchObject({ status: 'idle' })
+      expect(firstResult.status, firstResult.error).toBe(bot ? 'idle' : 'completed')
       expect(firstResult.text).toContain('CHILD_CREATED:child-thread')
       expect(firstResult.resume).toBeTruthy()
-      expect(firstResult.botConversationId).toBeTruthy()
+      expect(Boolean(firstResult.botConversationId)).toBe(bot)
       const namedState = JSON.parse(await readFile(join(profile, 'named-bot-tasks-v1.json'), 'utf8')) as { tasks: Array<{ task: string; resume?: string }> }
       expect(namedState.tasks.find(({ task }) => task === 'persistent-child')?.resume).toBe('child-thread')
       await service.close()
@@ -1004,14 +1054,16 @@ describe('named Bot tasks through a restarted workbench process', () => {
 
       service = start()
       const sessions = await service.request<Array<{ resume?: string; botConversationId?: string }>>('headless:list-sessions', project.id)
-      const restored = sessions.find(({ botConversationId }) => botConversationId === firstResult.botConversationId)
+      const restored = sessions.find(row => row.resume === firstResult.resume)
+      expect(restored?.botConversationId).toBe(firstResult.botConversationId)
       expect(restored?.resume).toBe(firstResult.resume)
       const second = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
-        prompt: 'SECOND BOT TURN', resume: restored?.resume, role: 'bot', botConversationId: firstResult.botConversationId,
+        resume: restored?.resume,
+        ...(bot ? { prompt: 'SECOND BOT TURN', role: 'bot', botConversationId: firstResult.botConversationId } : { prompt: 'SECOND WORKSPACE AGENT TURN' }),
       })
       const secondResult = await waitForJob(service, second.id)
-      expect(secondResult).toMatchObject({ status: 'idle' })
+      expect(secondResult.status, secondResult.error).toBe(bot ? 'idle' : 'completed')
       expect(secondResult.text).toContain('CHILD_RESUMED:child-thread')
     } finally {
       await service?.close().catch(() => undefined)

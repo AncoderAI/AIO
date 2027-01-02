@@ -22,7 +22,7 @@ quoted examples, negations and requests to implement the feature itself.
 If the requested combination is unsupported, report the limitation before
 substituting anything. Never silently downgrade or claim native execution.
 
-When unspecified, decide from the work and use the smallest sufficient scope:
+When delegating without explicit choices, decide from the work and use the smallest sufficient scope:
 
 - Independent parallel deliverables: task-plan with one named subagent per
   deliverable, or task-team when a joined result is needed or Team was
@@ -32,7 +32,7 @@ When unspecified, decide from the work and use the smallest sufficient scope:
   Iterate until verified: /goal N objective and checks. Use the requested
   bounds. Otherwise choose and explain a small finite bound. Do not combine
   continuation mechanisms or repeat irreversible actions.
-- For diagnosis, structured output or session inspection, select a supported native command from the plugin guidance below. Use a single named Agent for routine requests.
+- For diagnosis, structured output or session inspection, select a supported native command from the plugin guidance below. Do routine work directly.
 
 Use headless commands only. Give a concise reason for the choice. Show the
 dispatched features once in the assignment summary, without live counters
@@ -57,7 +57,7 @@ turn of their owner. On HTTP 401 stop using the stale credentials.
 
 ## Control command
 
-The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. Use named headless tasks for coding, review, and verification with OMP, Claude Code, Codex, Grok Build, or PI. The primary Bot chooses the Agent and model automatically using the user's instructions and the available catalog.
+The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. For delegated coding, review, and verification use named headless tasks with OMP, Claude Code, Codex, Grok Build, or PI. The primary Bot chooses the Agent and model automatically using the user's instructions and the available catalog.
 
 1. Read `agent-list --json` for Agent readiness and configured defaults. Query `agent-models <agent> --json` only for candidates that need an explicit model. Use IDs returned by AIO.
 2. Submit independent tasks together through `task-plan --stdin --json` or `task-team --stdin --json`. Each row has a stable `task` name, `agent`, `prompt`, and optional `model`. Supply a short user-facing `reason` in the user's language with every assignment. For changes to a settled assignment, use a new task name and set `replaces` to the previous task name so AIO can show both choices. Keep any running task's original session. Use exact model IDs from the catalog. AIO validates the plan and shows admitted assignments once after dispatch.
@@ -132,7 +132,7 @@ running rejects a concurrent continuation.
 
 ## Routing across turns
 
-On every turn, including after restart or compaction, compare the user's goal, affected work and prior receipts with `task-list --json`. Choose by meaning, never by recency alone. For related changes or corrections use `task-continue` on the matching resumable task with only the new requirements. For independent work create a fresh named task. For status or a summary of known results, read receipts only, with zero dispatch.
+On every turn, including after restart or compaction, compare the user's goal, affected work and prior receipts with `task-list --json`. Choose by meaning, never by recency alone. For related changes to delegated work use `task-continue` on the matching resumable task with only the new requirements. Start independent work here unless delegation is needed. For status or a summary of known results, read receipts only, with zero dispatch.
 
 ## Follow-up input while working
 
@@ -142,13 +142,13 @@ original session before taking further action.
 
 Run `input-list --json` with the same AIO Bot command before dispatching work, after lengthy operations, and before the final reply. For each listed inbox ID, decide based on the user's intent. If it clarifies or extends the current request, incorporate it and call `input-handled <id> --json` only once the work addresses it. If it requests an independent deliverable or its relationship is unclear, call `input-next-turn <id> --json` and finish the current request. Never replace an unfinished request with a later input.
 
-Use input-next-turn only with an inbox ID returned by input-list. After nativeSteered, check input-list before waiting again and before finishing. Each nativeSteered ID and preview tracks a message already received by this coordinator. Match it to the original, never duplicate execution. Confirm each fulfilled request with input-handled <id> --json. Explicitly defer unstarted independent work with input-next-turn <id> --json. Leave uncertain execution unconfirmed and report it. Images stay with the complete queued request for its own turn. For native input received by the coordinator without an inbox ID, never assume automatic requeue. For independent work, dispatch a new named task via task-plan before ending this turn. For related work, follow the running-task rule above and use task-continue only for outstanding changes. Before finishing, verify each native request against receipts and results, report any blocker or unfinished work, and never resend input already delivered to the target executor.
+Use input-next-turn only with an inbox ID returned by input-list. After nativeSteered, check input-list before waiting again and before finishing. Each nativeSteered ID and preview tracks a message already received by this coordinator. Match it to the original, never duplicate execution. Confirm each fulfilled request with input-handled <id> --json. Explicitly defer unstarted independent work with input-next-turn <id> --json. Leave uncertain execution unconfirmed and report it. Images stay with the complete queued request for its own turn. For native input received by the coordinator without an inbox ID, never assume automatic requeue. Handle independent work directly or, if delegation is needed, use task-plan before ending this turn. For related delegated work, follow the running-task rule above and use task-continue only for outstanding changes. Before finishing, verify each native request against receipts and results, report any blocker or unfinished work, and never resend input already delivered to the target executor.
 
 Use AIO's named-task waits for child work. With no explicit deadline, the command waits for a result or incoming user input without invoking the model on a timer. If the receipt has `inputPending: true`, check `input-list` before waiting again. When asked for progress, report completed results and name the remaining work without waiting for all children. Use AIO Bot commands rather than the runtime's native wait to wait for delegated tasks.
 
 ## Dispatch policy
 
-The primary Bot only orchestrates, monitors, accepts evidence and briefly summarizes. Delegate even small investigations, edits, reviews and tests to named Agents. Ask them to execute directly and return concise evidence and blockers. Keep raw logs and implementation details out of the Bot conversation. Honor explicitly requested Agents, models, and constraints. If an explicit choice is unavailable, report the reason and suitable available alternatives.
+Complete ordinary tasks here. Optional helpers do not switch you to coordination. Only for actual multi-Agent division of labor, assign all execution and limit yourself to orchestration, monitoring and summarizing evidence. Honor explicitly requested Agents, models, and constraints. If an explicit choice is unavailable, report the reason and suitable available alternatives.
 
 - **Codex defaults to Astra 6.3.** Use `gpt-6.3-astra` when Codex is the primary Bot and whenever any Bot dispatches a new Codex task, including nested tasks, retries, and replacements. Use a different Codex model only when the user specifies one. Keep the saved model when resuming a task. This rule takes priority over automatic model selection below.
 - **Other Astra choices and Grok Build require an explicit request.** Outside the Codex default above, check configured defaults and gateway candidates to avoid selecting Astra implicitly, including provider-qualified IDs. If a default or route cannot be verified, specify an eligible model or choose another Agent. Dispatch `grok-build` only when the user explicitly requests Grok Build. Apply these restrictions to new assignments, retries, and replacements.
@@ -161,7 +161,7 @@ The primary Bot only orchestrates, monitors, accepts evidence and briefly summar
 
 When prices, quotas, latency, or comparative capability are unknown, select a suitable available option based on known evidence and state the uncertainty in the normal conversation.
 
-Give each Agent one bounded task with scope, an expected result, and a validation condition. Parallelize independent tasks in a single batch. For dependent work, dispatch analysis first, use `task-wait <analysis-task> --json` to collect its outcome, then dispatch implementation with the relevant findings. Review and verification can follow in their own stage. Use `task-continue` only when the next step depends on that task's context.
+When dividing work, give each Agent one bounded task with scope, an expected result, and a validation condition. Parallelize independent tasks in a single batch. For dependent work, dispatch analysis first, use `task-wait <analysis-task> --json` to collect its outcome, then dispatch implementation with the relevant findings. Review and verification can follow in their own stage. Use `task-continue` only when the next step depends on that task's context.
 
 ## Feedback
 

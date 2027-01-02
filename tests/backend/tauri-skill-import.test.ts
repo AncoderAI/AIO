@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, it } from 'vitest'
-import type { PluginCatalog } from '../../src/types/api'
+import type { PluginCatalog, ProjectFileListing } from '../../src/types/api'
 
 type WorkbenchRequest = <T>(channel: string, ...args: unknown[]) => Promise<T>
 
@@ -52,6 +52,23 @@ async function withWorkbench(run: (request: WorkbenchRequest, home: string) => P
     await rm(home, { force: true, recursive: true, maxRetries: 5 })
   }
 }
+
+it('shows all ordinary entries in the Tauri file tree without expanding ignored folders in scans', async () => {
+  await withWorkbench(async (request, home) => {
+    const root = join(home, 'project')
+    const folders = ['.git', 'node_modules', 'vendor', 'out', 'dist', 'build', 'release', 'coverage', '.next', '.venv']
+    for (const folder of folders) await mkdir(join(root, folder), { recursive: true })
+    await writeFile(join(root, '.env'), '')
+    await writeFile(join(root, 'release', 'setup.exe'), '')
+    await request('projects:add-selected', root)
+    const listing = await request<ProjectFileListing>('projects:list-directory', root, root)
+    expect(listing.entries.map(entry => entry.path).sort()).toEqual([...folders, '.env'].sort())
+    const release = await request<ProjectFileListing>('projects:list-directory', root, join(root, 'release'))
+    expect(release.entries).toEqual([{ path: 'release/setup.exe', type: 'file' }])
+    const scan = await request<ProjectFileListing>('projects:list-files', root)
+    expect(scan.entries).toEqual([{ path: '.env', type: 'file' }])
+  })
+}, 60000)
 
 it('accepts steer and queue and rejects send in Tauri message Enter settings', async () => {
   await withWorkbench(async (request) => {

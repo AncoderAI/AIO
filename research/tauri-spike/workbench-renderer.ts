@@ -459,10 +459,10 @@ function domainApi(domain: DesktopDomain): object {
             else signal?.addEventListener('abort', cancel, { once: true })
             try {
               for (;;) {
-                const status = await readHeadlessReceipt(() => request<{ pending: true; queued?: boolean } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId]), signal)
+                const status = await readHeadlessReceipt(() => request<{ pending: true; queued?: boolean; waitingForTask?: string } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId]), signal)
                 if ('job' in status) return status.job
                 if ('error' in status) throw new Error(status.error)
-                if (!signal?.aborted) onUpdate?.onQueueChange?.(status.queued === true)
+                if (!signal?.aborted) onUpdate?.onQueueChange?.(status.queued === true, status.waitingForTask)
                 await new Promise<void>((resolve) => window.setTimeout(resolve, 500))
               }
             } catch (error) {

@@ -78,8 +78,17 @@ export interface HeadlessServiceDependencies {
     turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume' | 'images' | 'projectFiles'>,
     budgetRoot?: RootTicket,
   ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void }>
-  /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
-  prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string, deferred?: boolean) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  prepareFollowUp?(
+    cwd: string, projectId: string, conversationId: string, inputHandled: (id: string, deferred?: boolean) => void,
+    workspace?: {
+      pluginId: HeadlessProvider
+      resume?: string
+      managed: boolean
+      dispatchSummary: (summary: BotDispatchSummary) => void
+      withYieldedCapacity: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
+      budgetRoot?: RootTicket
+    },
+  ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; bindAgent?(resume: string): Promise<void> }>
   /** Override the follow-up inbox timeout (tests use a short value). */
   followUpInboxTimeoutMs?: number
   offerBotInput?(botId: string, inputId: string, text: string): boolean
@@ -332,7 +341,7 @@ export class HeadlessService {
     return lease ? lease.runYielded(task, signal) : task()
   }
 
-  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal, recoveryWarning?: string, ticket?: RootTicket): Promise<HeadlessJob> {
+  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal, recoveryWarning?: string, ticket?: RootTicket, workspaceAgent = false): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const options = startOptions(raw)
     const root = ticket ? { ...ticket } : freshRoot(options.projectId)
@@ -381,7 +390,7 @@ export class HeadlessService {
         if (requestedResumeKey && this.activeResumes.has(requestedResumeKey)) {
           throw new Error('This headless session is already running')
         }
-        return await this.startReserved(options, ownerProjectId, capacityLease, root, signal, recoveryWarning)
+        return await this.startReserved(options, ownerProjectId, capacityLease, root, signal, recoveryWarning, workspaceAgent)
       } catch (error) {
         capacityLease.release()
         throw error
@@ -400,6 +409,7 @@ export class HeadlessService {
     root: RootTicket,
     signal?: AbortSignal,
     recoveryWarning?: string,
+    workspaceAgent = false,
   ): Promise<HeadlessJob> {
     throwIfAborted(signal)
     this.dependencies.admission?.check(root)
@@ -436,7 +446,7 @@ export class HeadlessService {
     // Follow-up delivery is an optimization for ordinary turns. If its inbox
     // cannot start (or takes too long), the turn still runs and queued inputs
     // start the next turn.
-    let inbox: { id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void } | undefined
+    let inbox: { id: string; environment: Record<string, string>; systemPrompt: string; bindAgent?(resume: string): Promise<void>; commitMemory?(native: string): void } | undefined
     let job!: HeadlessJob
     this.dependencies.admission?.check(root)
     if (options.role === 'bot') {
@@ -452,7 +462,12 @@ export class HeadlessService {
       )
         ?? (() => { throw new Error('Headless Bot control is unavailable') })()
     } else if (prepareFollowUp) {
-      const preparation = prepareFollowUp(cwd, options.projectId, randomUUID(), inputHandled)
+      const preparation = prepareFollowUp(cwd, options.projectId, randomUUID(), inputHandled, workspaceAgent ? {
+        pluginId: options.pluginId, resume: options.resume, managed: Boolean(ownerProjectId),
+        dispatchSummary,
+        withYieldedCapacity: (task, signal) => job ? this.withYieldedCapacity(job.id, task, signal) : task(),
+        budgetRoot: this.dependencies.budget?.deadline(root) !== undefined ? root : undefined,
+      } : undefined)
         .catch((error: unknown) => {
           this.diagnostic(`[headless-service] follow-up inbox unavailable for ${options.pluginId} in ${options.projectId}: ${errorMessage(error)}`)
           return undefined
@@ -535,8 +550,10 @@ export class HeadlessService {
       this.publish(job)
       let botBinding: Promise<void> | undefined
       const bind = () => {
-        if (!starting.cancelRequested && botConversationId && job.resume) {
-          botBinding = this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
+        if (!starting.cancelRequested && job.resume) {
+          botBinding = botConversationId
+            ? this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
+            : inbox?.bindAgent?.(job.resume)
           // Admission can precede the provider receipt. Observe rejection immediately and rethrow at await.
           void botBinding?.catch(() => undefined)
         }
@@ -570,6 +587,7 @@ export class HeadlessService {
             )
           }
           job.resume = outcome.runtime?.sessionFile ?? job.resume
+          if (!starting.cancelRequested && job.resume && inbox?.bindAgent) await inbox.bindAgent(job.resume)
           if (!starting.cancelRequested && botConversationId && job.resume) {
             await this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
           }

@@ -1,7 +1,7 @@
 {
   "version": "1.0.0",
-  "lastScanned": 1798888211923,
-  "projectRoot": "D:\\Github\\Ancoder\\AIO.worktrees\\claude-3caff9f3",
+  "lastScanned": 1796884503196,
+  "projectRoot": "D:\\Github\\Ancoder\\AIO",
   "techStack": {
     "languages": [
       {
@@ -49,7 +49,6 @@
     "lintCommand": "npm run lint",
     "devCommand": "npm run dev",
     "scripts": {
-      "build:memory": "node research/tauri-spike/build-memory.mjs",
       "dev": "electron-vite dev",
       "build": "npm run typecheck && npm run build:bundle",
       "build:bundle": "electron-vite build",
@@ -108,7 +107,7 @@
       "path": "assets",
       "purpose": "Static assets",
       "fileCount": 3,
-      "lastAccessed": 1798888211854,
+      "lastAccessed": 1796884503036,
       "keyFiles": [
         "icon.icns",
         "icon.png",
@@ -119,7 +118,7 @@
       "path": "build",
       "purpose": "Build output",
       "fileCount": 2,
-      "lastAccessed": 1798888211855,
+      "lastAccessed": 1796884503037,
       "keyFiles": [
         "entitlements.mac.inherit.plist",
         "entitlements.mac.plist"
@@ -128,40 +127,52 @@
     "docs": {
       "path": "docs",
       "purpose": "Documentation",
-      "fileCount": 0,
-      "lastAccessed": 1798888211868,
-      "keyFiles": []
+      "fileCount": 7,
+      "lastAccessed": 1796884503054,
+      "keyFiles": [
+        "2026-12-07-bot-automatic-dispatch-plan.md",
+        "2026-12-08-bot-restart-recovery-plan.md",
+        "aio-bot-workflow.md",
+        "bot-child-session-resume.md",
+        "bot-full-regression-failures.md"
+      ]
     },
     "electron": {
       "path": "electron",
       "purpose": null,
       "fileCount": 0,
-      "lastAccessed": 1798888211868,
-      "keyFiles": []
-    },
-    "packages": {
-      "path": "packages",
-      "purpose": null,
-      "fileCount": 0,
-      "lastAccessed": 1798888211868,
+      "lastAccessed": 1796884503054,
       "keyFiles": []
     },
     "public": {
       "path": "public",
       "purpose": "Public files",
       "fileCount": 3,
-      "lastAccessed": 1798888211869,
+      "lastAccessed": 1796884503055,
       "keyFiles": [
         "prime-intellect-logo.svg",
         "prime-intellect-mark-dark.svg",
         "prime-intellect-mark.svg"
       ]
     },
+    "release": {
+      "path": "release",
+      "purpose": null,
+      "fileCount": 19,
+      "lastAccessed": 1796884503055,
+      "keyFiles": [
+        "AIO_2.0.16_x64-claude-4293ad10-portable.exe",
+        "AIO_2.0.16_x64-claude-4293ad10-setup.exe",
+        "AIO_2.0.16_x64-claude-4293ad10-trial-portable.exe",
+        "AIO_2.0.16_x64-claude-4293ad10-trial-setup.exe",
+        "AIO_2.0.16_x64-claude-6911ff99-portable.exe"
+      ]
+    },
     "research": {
       "path": "research",
       "purpose": null,
       "fileCount": 3,
-      "lastAccessed": 1798888211869,
+      "lastAccessed": 1796884503055,
       "keyFiles": [
         "prime-list.json",
         "prime-list.stderr",
@@ -172,14 +183,14 @@
       "path": "scripts",
       "purpose": "Build/utility scripts",
       "fileCount": 0,
-      "lastAccessed": 1798888211870,
+      "lastAccessed": 1796884503055,
       "keyFiles": []
     },
     "src": {
       "path": "src",
       "purpose": "Source code",
       "fileCount": 4,
-      "lastAccessed": 1798888211870,
+      "lastAccessed": 1796884503057,
       "keyFiles": [
         "App.tsx",
         "main.tsx",
@@ -191,7 +202,7 @@
       "path": "tests",
       "purpose": "Test files",
       "fileCount": 3,
-      "lastAccessed": 1798888211870,
+      "lastAccessed": 1796884503058,
       "keyFiles": [
         "release-scripts.test.ts",
         "security-policy-documentation.test.ts",
@@ -202,7 +213,7 @@
       "path": "vendor",
       "purpose": "Third-party code",
       "fileCount": 5,
-      "lastAccessed": 1798888211871,
+      "lastAccessed": 1796884503058,
       "keyFiles": [
         "npm-12.0.2.md",
         "npm-12.0.2.tgz",
@@ -215,7 +226,7 @@
       "path": "src\\app",
       "purpose": "Application code",
       "fileCount": 6,
-      "lastAccessed": 1798888211873,
+      "lastAccessed": 1796884503060,
       "keyFiles": [
         "agent-events.ts",
         "scoped-request.ts",
@@ -226,36 +237,36 @@
       "path": "src\\assets",
       "purpose": "Static assets",
       "fileCount": 0,
-      "lastAccessed": 1798888211873,
+      "lastAccessed": 1796884503061,
       "keyFiles": []
     },
     "src\\components": {
       "path": "src\\components",
       "purpose": "UI components",
-      "fileCount": 76,
-      "lastAccessed": 1798888211874,
+      "fileCount": 43,
+      "lastAccessed": 1796884503061,
       "keyFiles": [
-        "AcpPanel.css",
-        "AcpPanel.tsx",
-        "AgentBrowserLayer.tsx"
+        "AgentBrowserLayer.tsx",
+        "AgentWorktreeList.css",
+        "AgentWorktreeList.tsx"
       ]
     },
     "src\\lib": {
       "path": "src\\lib",
       "purpose": "Library code",
-      "fileCount": 64,
-      "lastAccessed": 1798888211874,
+      "fileCount": 46,
+      "lastAccessed": 1796884503061,
       "keyFiles": [
         "annotation-picker.ts",
         "app-shortcuts.ts",
-        "bot-handoff.ts"
+        "browser-annotations.ts"
       ]
     },
     "src\\pages": {
       "path": "src\\pages",
       "purpose": "Page components",
-      "fileCount": 6,
-      "lastAccessed": 1798888211875,
+      "fileCount": 5,
+      "lastAccessed": 1796884503062,
       "keyFiles": [
         "ActivityPage.tsx",
         "PluginsPage.tsx",
@@ -266,7 +277,7 @@
       "path": "tests\\helpers",
       "purpose": "Helper functions",
       "fileCount": 1,
-      "lastAccessed": 1798888211875,
+      "lastAccessed": 1796884503063,
       "keyFiles": [
         "wait.ts"
       ]
@@ -292,39 +303,27 @@
       "type": "file"
     },
     {
-      "path": "research/tauri-spike/gateway/gateway-service.ts",
-      "accessCount": 13,
-      "lastAccessed": 1798890572236,
-      "type": "file"
-    },
-    {
       "path": "src/App.tsx",
-      "accessCount": 12,
-      "lastAccessed": 1798888354621,
+      "accessCount": 7,
+      "lastAccessed": 1796886470348,
       "type": "file"
-    },
-    {
-      "path": "research/tauri-spike/workbench-service.ts",
-      "accessCount": 10,
-      "lastAccessed": 1798890208114,
-      "type": "file"
-    },
-    {
-      "path": "",
-      "accessCount": 8,
-      "lastAccessed": 1798888381731,
-      "type": "directory"
     },
     {
       "path": "src",
-      "accessCount": 7,
-      "lastAccessed": 1798888233854,
+      "accessCount": 6,
+      "lastAccessed": 1796886648347,
       "type": "directory"
     },
     {
-      "path": "research/tauri-spike/src-tauri/src/main.rs",
+      "path": "",
       "accessCount": 5,
-      "lastAccessed": 1798888312685,
+      "lastAccessed": 1796884615444,
+      "type": "directory"
+    },
+    {
+      "path": "research/tauri-spike/workbench-service.ts",
+      "accessCount": 3,
+      "lastAccessed": 1796885338879,
       "type": "file"
     },
     {
@@ -332,24 +331,6 @@
       "accessCount": 3,
       "lastAccessed": 1796885619963,
       "type": "file"
-    },
-    {
-      "path": "research/tauri-spike",
-      "accessCount": 3,
-      "lastAccessed": 1798888251479,
-      "type": "directory"
-    },
-    {
-      "path": "research/tauri-spike/src-tauri/src/workbench.rs",
-      "accessCount": 3,
-      "lastAccessed": 1798888293884,
-      "type": "file"
-    },
-    {
-      "path": "src/lib/i18n.tsx",
-      "accessCount": 3,
-      "lastAccessed": 1798888363305,
-      "type": "directory"
     },
     {
       "path": "research/tauri-spike/headless-service.ts",
@@ -362,42 +343,6 @@
       "accessCount": 2,
       "lastAccessed": 1796886634023,
       "type": "file"
-    },
-    {
-      "path": "src/components/TitleToolbar.tsx",
-      "accessCount": 2,
-      "lastAccessed": 1798888246497,
-      "type": "directory"
-    },
-    {
-      "path": "research/tauri-spike/src-tauri",
-      "accessCount": 2,
-      "lastAccessed": 1798888269509,
-      "type": "directory"
-    },
-    {
-      "path": "src/styles",
-      "accessCount": 2,
-      "lastAccessed": 1798888362516,
-      "type": "directory"
-    },
-    {
-      "path": "tests",
-      "accessCount": 2,
-      "lastAccessed": 1798888362818,
-      "type": "directory"
-    },
-    {
-      "path": "research/tauri-spike/gateway/gateway-runtime.ts",
-      "accessCount": 2,
-      "lastAccessed": 1798888384500,
-      "type": "file"
-    },
-    {
-      "path": "tests/frontend/app-shortcuts.test.tsx",
-      "accessCount": 2,
-      "lastAccessed": 1798888391031,
-      "type": "directory"
     },
     {
       "path": ".tmp/queue-inline-review.json",
@@ -424,6 +369,12 @@
       "type": "file"
     },
     {
+      "path": "research/tauri-spike",
+      "accessCount": 1,
+      "lastAccessed": 1796884721222,
+      "type": "directory"
+    },
+    {
       "path": "C:/Users/beyon/AppData/Roaming/ai.ancoder.work.spike/headless-worktree-recovery-v1.json",
       "accessCount": 1,
       "lastAccessed": 1796884768825,
@@ -440,6 +391,12 @@
       "accessCount": 1,
       "lastAccessed": 1796885115066,
       "type": "file"
+    },
+    {
+      "path": "src/lib/i18n.tsx",
+      "accessCount": 1,
+      "lastAccessed": 1796885145091,
+      "type": "directory"
     },
     {
       "path": "C:/Users/beyon/AppData/Local/Temp/claude/pending_extract.py",
@@ -493,84 +450,6 @@
       "path": "research/tauri-spike/windows-packaging.md",
       "accessCount": 1,
       "lastAccessed": 1796887982029,
-      "type": "file"
-    },
-    {
-      "path": "research/tauri-spike/gateway/gateway-autostart.ts",
-      "accessCount": 1,
-      "lastAccessed": 1798888236950,
-      "type": "file"
-    },
-    {
-      "path": "src/hooks/useGatewayAgentModels.ts",
-      "accessCount": 1,
-      "lastAccessed": 1798888264870,
-      "type": "file"
-    },
-    {
-      "path": "src/pages/settings/GatewaySettings.tsx",
-      "accessCount": 1,
-      "lastAccessed": 1798888265123,
-      "type": "file"
-    },
-    {
-      "path": "tests/backend/gateway-autostart.test.ts",
-      "accessCount": 1,
-      "lastAccessed": 1798888285166,
-      "type": "file"
-    },
-    {
-      "path": "research/tauri-spike/workbench-renderer.ts",
-      "accessCount": 1,
-      "lastAccessed": 1798888309937,
-      "type": "directory"
-    },
-    {
-      "path": "src/pages/settings/GatewayProviders.tsx",
-      "accessCount": 1,
-      "lastAccessed": 1798888326936,
-      "type": "file"
-    },
-    {
-      "path": "src/components/ui.tsx",
-      "accessCount": 1,
-      "lastAccessed": 1798888354967,
-      "type": "directory"
-    },
-    {
-      "path": "tests/frontend/gateway-agent-models.test.tsx",
-      "accessCount": 1,
-      "lastAccessed": 1798888367467,
-      "type": "file"
-    },
-    {
-      "path": "src/styles/workbench.css",
-      "accessCount": 1,
-      "lastAccessed": 1798888391165,
-      "type": "file"
-    },
-    {
-      "path": "tests/frontend/gateway-settings.test.tsx",
-      "accessCount": 1,
-      "lastAccessed": 1798888399847,
-      "type": "file"
-    },
-    {
-      "path": "tests/frontend",
-      "accessCount": 1,
-      "lastAccessed": 1798888400238,
-      "type": "directory"
-    },
-    {
-      "path": "C:/Users/beyon/AppData/Local/Temp/claude/D--Github-Ancoder-AIO-worktrees-claude-3caff9f3/ec2dfbbf-d2c9-4e87-9385-dd756270d55c/tasks/b0cp0oq2l.output",
-      "accessCount": 1,
-      "lastAccessed": 1798888751566,
-      "type": "file"
-    },
-    {
-      "path": "docs/user/2027-01-02-gateway-red-dot.md",
-      "accessCount": 1,
-      "lastAccessed": 1798889942473,
       "type": "file"
     }
   ],

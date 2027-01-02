@@ -1,7 +1,0 @@
-{
-  "tool_name": "Bash",
-  "tool_input_preview": "{\"command\":\"\\\"$AIO_BOT_NODE\\\" \\\"$AIO_BOT_CLI\\\" input-list --json; echo ---; git status --short --branch; echo ---; tail -20 '/c/Users/beyon/AppData/Local/Temp/claude/D--Github-Ancoder-AIO-worktrees-cl...",
-  "error": "Exit code 2\n{\"inputs\":[]}\n---\n## aio/session/claude-3caff9f3\n M .omc/project-memory.json\n M .omc/state/idle-notif-cooldown.json\n M .omc/state/last-tool-error.json\n M research/tauri-spike/gateway/gateway-runtime.ts\n M research/tauri-spike/gateway/gateway-service.ts\n M research/tauri-spike/sidecar/aio-bot-cli.cjs\n M research/tauri-spike/workbench-service.ts\n M src/App.tsx\n M src/lib/i18n.tsx\n M src/styles/workbench.css\n M tests/backend/llm-gateway-service.test.ts\n M tests/frontend/app-shortcuts.te...",
-  "timestamp": "2027-01-02T11:52:24.077Z",
-  "retry_count": 1
-}

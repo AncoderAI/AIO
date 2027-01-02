@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Clock3, RefreshCw } from 'lucide-react'
+import { Clock3, RefreshCw } from 'lucide-react'
 import { useCallback, useId, useRef, useState } from 'react'
 import { useI18n, type Translate } from '@/lib/i18n'
 import type { PrimeWorkApi } from '@/types/api'
@@ -111,7 +111,6 @@ export function ScheduledTasksSection({ api }: Props) {
   return (
     <section className="scheduled-tasks" aria-label={t('projectTools.scheduledTasks.title')}>
       <button type="button" className="scheduled-tasks__toggle" aria-expanded={open} aria-controls={bodyId} onClick={toggle}>
-        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         <Clock3 size={15} />
         <span>{t('projectTools.scheduledTasks.title')}</span>
         {status === 'ready' && <span className="scheduled-tasks__count">{t('projectTools.scheduledTasks.count', { count: tasks.length })}</span>}

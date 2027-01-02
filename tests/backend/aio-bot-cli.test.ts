@@ -120,7 +120,7 @@ describe('AIO Bot CLI', () => {
       const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'project-fixture' }
       await expect(runBotCli(['project-agent-list', '--json'], env)).resolves.toBe(JSON.stringify(agents))
       await expect(runBotCli(['project-agent-models', 'codex', '--json'], env)).resolves.toBe(JSON.stringify(models))
-      await expect(runBotCli(['project-task-plan', '--stdin', '--json'], env,
+      await expect(runBotCli(['project-task-plan', '--stdin', '--request-id', plan.id, '--json'], env,
         Readable.from([JSON.stringify({ tasks: [task] })]))).resolves.toBe(JSON.stringify(plan))
       await expect(runBotCli(['project-task-list', '--json'], env)).resolves.toBe(JSON.stringify(tasks))
       await expect(runBotCli(['project-task-wait', 'inspect', '--json'], env)).resolves.toBe(JSON.stringify(firstResult))
@@ -145,12 +145,68 @@ describe('AIO Bot CLI', () => {
       .rejects.toThrow(/only accepts a tasks array/)
   })
 
+  describe.each(['task-plan', 'project-task-plan', 'task-team'])('%s dispatch ID', command => {
+    const input = () => Readable.from([JSON.stringify({ tasks: [{ task: 'check', agent: 'pi', prompt: 'Inspect' }] })])
+    const args = (id: string) => [command, '--stdin', '--request-id', id, '--json']
+
+    it.each(['job.1:retry', ...[64, 65, 128].map(n => 'a'.repeat(n))])('accepts a matching ID %s', async id => {
+      await withJsonSequence([{ id, status: 'started', tasks: [{ task: 'check', status: 'idle', generation: 1 }] }], async (baseUrl, calls) => {
+        const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+        expect(JSON.parse(await runBotCli(args(id), env, input())).id).toBe(id)
+        expect(calls.map(call => call.body)).toEqual([expect.objectContaining({ requestId: id })])
+      })
+    })
+
+    it('rejects invalid IDs before sending', () => {
+      for (const id of ['', '.bad', ':bad', 'a b', 'a/b', 'a'.repeat(129)]) {
+        expect(() => parseBotCliArgs(args(id))).toThrow(/request-id/)
+      }
+    })
+
+    it('does not replace invalid programmatic IDs with generated IDs', async () => {
+      await withJsonSequence([], async (baseUrl, calls) => {
+        const parsed = parseBotCliArgs(args('valid'))
+        if ('help' in parsed) throw new Error('Expected a plan')
+        for (const requestId of [null, 123, 'bad id']) {
+          await expect(requestBotControl(baseUrl, 'fixture', { ...parsed, args: { ...parsed.args, requestId } }))
+            .rejects.toThrow(/request-id/)
+        }
+        expect(calls).toHaveLength(0)
+      })
+    })
+
+    it.each(['started', 'failed'])('rejects malformed or unrelated %s receipts before waiting', async status => {
+      const ids = ['Other', 'case', 'bad id', 'a'.repeat(129), null, 42, undefined]
+      await withJsonSequence(ids.map(id => ({ id, status, tasks: [{ task: 'check', status: 'running', generation: 1 }] })),
+        async (baseUrl, calls) => {
+          const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+          for (const id of ids) {
+            await expect(runBotCli(args('Case'), env, input()), String(id)).rejects.toThrow(/invalid dispatch result/)
+          }
+          expect(calls.map(call => call.method)).toEqual(ids.map(() => 'POST'))
+        })
+    })
+
+    it('checks generated IDs as well', async () => {
+      await withJsonSequence([{ id: 'other', status: 'started', tasks: [] }], async (baseUrl, calls) => {
+        const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+        await expect(runBotCli([command, '--stdin', '--json'], env, input())).rejects.toThrow(/invalid dispatch result/)
+        expect(calls).toHaveLength(1)
+      })
+    })
+  })
+
+  it('keeps the task name grammar independent of request IDs', () => {
+    expect(() => parseBotCliArgs(['task-wait', 'a'.repeat(64)])).not.toThrow()
+    for (const task of ['a.b', 'a:b', 'a'.repeat(65)]) expect(() => parseBotCliArgs(['task-wait', task])).toThrow(/task name/)
+  })
+
   it('submits a named dispatch plan once and returns the started task', async () => {
     const task = { task: 'inspect', agent: 'pi', prompt: 'Inspect the project' }
     const started = { id: 'plan-1', status: 'started', tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }] }
     await withJsonSequence([started], async (baseUrl, calls) => {
       const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
-      expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks: [task] })]))))
+      expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--request-id', started.id, '--json'], env, Readable.from([JSON.stringify({ tasks: [task] })]))))
         .toEqual(started)
       expect(calls).toEqual([
         { url: '/v1/task-plans', method: 'POST', body: { tasks: [task], requestId: expect.any(String) } },
@@ -165,7 +221,7 @@ describe('AIO Bot CLI', () => {
     ] }
     await withJsonSequence([failed], async (baseUrl, calls) => {
       const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
-      expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks })]))))
+      expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--request-id', failed.id, '--json'], env, Readable.from([JSON.stringify({ tasks })]))))
         .toEqual(failed)
       expect(calls).toEqual([{ url: '/v1/task-plans', method: 'POST', body: { tasks, requestId: expect.any(String) } }])
     })
@@ -234,16 +290,16 @@ describe('AIO Bot CLI', () => {
         calls.push(JSON.parse(body))
         if (calls.length === 1) return req.socket.destroy()
         res.end(JSON.stringify({
-          id: 'fixed-plan', status: 'started',
+          id: 'fixed.plan:1', status: 'started',
           tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }],
         }))
       })
     }, async (baseUrl) => {
       const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'test' }
-      await runBotCli(['task-plan', '--stdin', '--request-id', 'fixed-plan', '--json'], env,
+      await runBotCli(['task-plan', '--stdin', '--request-id', 'fixed.plan:1', '--json'], env,
         Readable.from([JSON.stringify({ tasks })]))
       expect(calls).toEqual([
-        { tasks, requestId: 'fixed-plan' }, { tasks, requestId: 'fixed-plan' },
+        { tasks, requestId: 'fixed.plan:1' }, { tasks, requestId: 'fixed.plan:1' },
       ])
       await expect(runBotCli(['task-plan', '--stdin', '--request-id', 'bad id', '--json'], env,
         Readable.from([JSON.stringify({ tasks })]))).rejects.toThrow(/request-id/)

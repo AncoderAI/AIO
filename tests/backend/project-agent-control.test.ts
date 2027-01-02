@@ -217,7 +217,7 @@ describe('Project Bot Agent control', () => {
 
   it('PB23 executes an authorized coordinator plan once and rejects ordinary and cross-project authority', async () => {
     const { alpha, beta, ordinary, tasks, runs, native } = await fixture()
-    const plan = { requestId: 'goal-pb23-001', tasks: ['api', 'ui'].map(task => ({
+    const plan = { requestId: 'goal.pb23:' + 'a'.repeat(118), tasks: ['api', 'ui'].map(task => ({
       task, agent: 'codex', prompt: 'Check ' + task + ' secret ' + randomUUID(),
     })) }
     const dispatch = (env: Record<string, string>, body: unknown) => request(env, '/v1/project-task-plans', {
@@ -230,7 +230,9 @@ describe('Project Bot Agent control', () => {
     expect(result.status).toBe(202)
     expect(await result.json()).toMatchObject({ status: 'started', tasks: [{ task: 'api' }, { task: 'ui' }] })
     await tasks.waitForProject('alpha')
-    expect(await (await dispatch(alpha.env, plan)).json()).toMatchObject({ replayed: true })
+    const replay = await runBotCli(['project-task-plan', '--stdin', '--request-id', plan.requestId, '--json'],
+      alpha.env, Readable.from([JSON.stringify({ tasks: plan.tasks })]))
+    expect(JSON.parse(replay)).toMatchObject({ id: plan.requestId, replayed: true })
     expect(runs).toHaveLength(2)
     expect(native.size).toBe(2)
     expect([...native.values()].every(session => session.projectId === 'alpha')).toBe(true)

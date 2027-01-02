@@ -71,11 +71,15 @@ it('expands on demand, lists every registered task, and refreshes in place', asy
   const { host, toggle, unmount } = await mount(list)
 
   expect(toggle().getAttribute('aria-expanded')).toBe('false')
+  expect(toggle().querySelectorAll('svg')).toHaveLength(1)
+  expect(toggle().querySelector('svg:first-child.lucide-clock-3')).toBeTruthy()
   expect(list).not.toHaveBeenCalled()
   expect(host.textContent).not.toContain('AIO-old-worktree')
 
   await act(async () => toggle().click())
   expect(toggle().getAttribute('aria-expanded')).toBe('true')
+  expect(toggle().querySelectorAll('svg')).toHaveLength(1)
+  expect(toggle().querySelector('svg:first-child.lucide-clock-3')).toBeTruthy()
   expect(list).toHaveBeenCalledTimes(1)
   expect(host.textContent).toContain('2 registered')
   expect(host.textContent).toContain('AIO-old-worktree')

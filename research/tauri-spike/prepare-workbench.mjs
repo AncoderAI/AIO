@@ -57,6 +57,7 @@ await esbuild.build({
     AIO_AGENT_SAFETY_ENTRY: JSON.stringify('agent-safety.cjs'),
     AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
     AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
+    AIO_AGENT_SKILL_TEXT: JSON.stringify(await readFile(local('../../assets/aio-skills/aio-agent/SKILL.md'), 'utf8')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
   },
   plugins: [{
