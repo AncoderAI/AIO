@@ -9,6 +9,7 @@ export interface HeadlessWorkspaceOverviewEntry {
   branch?: string
   cwd?: string
   running?: boolean
+  pendingStart?: 'starting' | 'queued'
   unsent?: boolean
   lastActivityAt?: number
   preview?: string
@@ -143,7 +144,9 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
               const agent = entry.agent?.trim()
               const location = entry.branch || entry.cwd
               const activity = entry.lastActivityAt ? activityLabel(entry.lastActivityAt, locale) : undefined
-              const status = entry.running
+              const status = entry.pendingStart
+                ? { label: entry.pendingStart === 'queued' ? (chinese ? '排队中' : 'Queued') : (chinese ? '启动中' : 'Starting'), title: undefined, kind: 'running' }
+                : entry.running
                 ? { label: chinese ? '运行中' : 'Running', title: undefined, kind: 'running' }
                 : entry.unsent
                   ? { label: chinese ? '待发送' : 'Ready to send', title: undefined, kind: 'unsent' }

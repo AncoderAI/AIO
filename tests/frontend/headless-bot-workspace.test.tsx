@@ -2882,6 +2882,12 @@ describe('HeadlessBotWorkspace', () => {
     run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
     await render()
     await typeAndSend('keep this draft')
+    expect(container.textContent).toContain('Starting')
+    const listener = run.mock.calls.at(-1)?.[1] as { onQueueChange?(queued: boolean): void }
+    await act(async () => listener.onQueueChange?.(true))
+    expect(container.textContent).toContain('Queued for an available slot')
+    await act(async () => listener.onQueueChange?.(false))
+    expect(container.textContent).not.toContain('Queued for an available slot')
     const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
     expect(input.disabled).toBe(false)
     await act(async () => input.form!.requestSubmit())

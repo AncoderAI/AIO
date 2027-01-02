@@ -1,6 +1,7 @@
 import { predictionRequestId, visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import { createHash, randomUUID } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, createReadStream } from 'node:fs'
+import { createInterface } from 'node:readline'
 import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join } from 'node:path'
 import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSessionProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
@@ -30,6 +31,8 @@ const MAX_PROFILE_BYTES = 24 * 1024 * 1024
 const MAX_PROFILE_LOAD_BYTES = 256 * 1024 * 1024
 const MAX_SESSION_HISTORY_BYTES = 16 * 1024 * 1024
 const MAX_MESSAGE_ARCHIVE_LOAD_BYTES = 256 * 1024 * 1024
+const MAX_HISTORY_CACHE_BYTES = 2 * 1024 * 1024
+const MAX_HISTORY_CACHE_PAGES = 64
 const MAX_ARCHIVE_PAGE_BYTES = 24 * 1024 * 1024
 const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 const DELTA_COALESCE_MS = 16
@@ -504,12 +507,89 @@ export class CodingCliService {
     }
   }
 
-  async listHeadlessHistory(projectId: string, ownsCwd: (cwd: string) => Promise<boolean>): Promise<HeadlessSessionSummary[]> {
+  async listHeadlessHistory(projectId: string, ownsCwd: (cwd: string) => Promise<boolean>, recentOnly = false): Promise<HeadlessSessionSummary[]> {
     await this.restore()
-    const archived = await this.readArchivedSessions()
-    const sessions = [...archived.filter((session) => !this.sessions.has(session.id)), ...this.sessions.values()].reverse()
-    const allowed = await Promise.all(sessions.map((session) => ownsCwd(session.cwd)))
-    return sessions.flatMap((session, index) => allowed[index] ? [this.historySummary(projectId, session)] : [])
+    const archived = new Map<string, HeadlessSessionSummary>()
+    if (!recentOnly) {
+      const pages = await this.archiveFiles()
+      const files = new Set(pages)
+      for (const file of this.historyPages.keys()) if (!files.has(file)) this.dropHistoryPage(file)
+      for (const file of pages) {
+        for (const row of await this.historyPageSummaries(file)) {
+          archived.delete(row.id)
+          archived.set(row.id, row)
+        }
+      }
+    }
+    // Cache neither grants nor live transcripts. Filter before computing live titles.
+    const live = [...this.sessions.values()].reverse()
+    for (const session of live) archived.delete('coding:' + session.id)
+    const older = [...archived.values()].reverse()
+    const [allowed, allowedOlder] = await Promise.all([
+      Promise.all(live.map(session => ownsCwd(session.cwd))),
+      Promise.all(older.map(row => ownsCwd(row.cwd))),
+    ])
+    return [
+      ...live.flatMap((session, index) => allowed[index] ? [this.historySummary(projectId, session)] : []),
+      ...older.flatMap((row, index) => allowedOlder[index] ? [{ ...row, projectId }] : []),
+    ]
+  }
+
+  // Cache compact UTF-8 metadata only. A short JS substring can otherwise retain a multi-MiB prompt.
+  private readonly historyPages = new Map<string, { stamp: string; data: Buffer }>()
+  private readonly loadingHistory = new Map<string, { stamp: string; rows: Promise<HeadlessSessionSummary[]> }>()
+  private historyBytes = 0
+
+  private dropHistoryPage(file: string): void {
+    const page = this.historyPages.get(file)
+    if (page) {
+      this.historyBytes -= page.data.length
+      this.historyPages.delete(file)
+    }
+  }
+
+  private async historyPageSummaries(file: string): Promise<HeadlessSessionSummary[]> {
+    const info = await stat(file, { bigint: true })
+    const stamp = [info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')
+    const cached = this.historyPages.get(file)
+    if (cached?.stamp === stamp) return JSON.parse(cached.data.toString('utf8'))
+    this.dropHistoryPage(file)
+    const pending = this.loadingHistory.get(file)
+    if (pending?.stamp === stamp) return pending.rows
+    const rows = this.scanHistoryPage(file)
+    this.loadingHistory.set(file, { stamp, rows })
+    try {
+      const summaries = await rows
+      if (this.loadingHistory.get(file)?.rows === rows && this.historyPages.size < MAX_HISTORY_CACHE_PAGES) {
+        const json = JSON.stringify(summaries)
+        if (this.historyBytes + Buffer.byteLength(json) <= MAX_HISTORY_CACHE_BYTES) {
+          const data = Buffer.from(json)
+          this.historyBytes += data.length
+          this.historyPages.set(file, { stamp, data })
+        }
+      }
+      return summaries
+    } finally {
+      if (this.loadingHistory.get(file)?.rows === rows) this.loadingHistory.delete(file)
+    }
+  }
+
+  private async scanHistoryPage(file: string): Promise<HeadlessSessionSummary[]> {
+    const input = createReadStream(file, { encoding: 'utf8', highWaterMark: 256 * 1024 })
+    const rows: HeadlessSessionSummary[] = []
+    try {
+      for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+        if (!line) continue
+        let session: unknown
+        try { session = JSON.parse(line) } catch { continue }
+        if (storedSession(session)) {
+          const row = this.historySummary('', { ...session, messages: session.messages.slice(0, 1) })
+          // Detach all sliced strings before advancing to the next full transcript.
+          rows.push(JSON.parse(JSON.stringify(row)))
+        }
+      }
+      return rows
+    } finally { input.destroy() }
   }
 
   async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>, before?: string, compactLimit?: number): Promise<HeadlessSession | null> {

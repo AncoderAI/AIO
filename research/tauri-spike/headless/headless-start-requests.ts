@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { errorMessage } from '../../../src/lib/errors'
 import type { HeadlessJob } from '../../../src/types/api'
 
-type Receipt = { pending: true } | { job: HeadlessJob } | { error: string }
+type Receipt = { pending: true; queued?: boolean } | { job: HeadlessJob } | { error: string }
 interface StartRequest {
   beforeCancel?: (job?: HeadlessJob) => void
   controller: AbortController
@@ -30,10 +30,11 @@ export class HeadlessStartRequests {
     return { requestId }
   }
 
-  read(id: string): Receipt {
+  read(id: string, isWaiting?: (signal: AbortSignal) => boolean): Receipt {
     const request = this.requests.get(id)
     if (!request) throw new Error('Headless start request is unavailable')
     if (!('pending' in request.receipt)) this.requests.delete(id)
+    else if (isWaiting?.(request.controller.signal)) return { pending: true, queued: true }
     return request.receipt
   }
 

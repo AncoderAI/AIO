@@ -421,7 +421,7 @@ describe('sidebar terminal restoration', () => {
     expect(container.querySelector('.project-working, .session-status-mark--running')).toBeNull()
   })
 
-  it('shows blue running dots on expanded rows and the collapsed project', async () => {
+  it('keeps the project dot visible during admission and when a running row is expanded', async () => {
     const runningSession: SessionRecord = { ...oldSession, id: 'running-session', title: 'Running conversation', status: 'running' }
     const headless: HeadlessSessionSummary = {
       id: 'headless-running', projectId: firstProject.id, cwd: firstProject.primaryFolder,
@@ -448,8 +448,13 @@ describe('sidebar terminal restoration', () => {
       onArchiveSession: async () => undefined,
     }
 
+    await act(async () => root.render(<Sidebar {...props} sessions={[]} runningHeadlessJobs={[]}
+      busyHeadlessProjects={new Set([firstProject.id])} expandedHistoryProjects={new Set([firstProject.id])} />))
+    expect(container.querySelector('.project-working')).not.toBeNull()
+    expect(container.querySelector('.session-status-mark--running')).toBeNull()
+
     await act(async () => root.render(<Sidebar {...props} expandedHistoryProjects={new Set([firstProject.id])} />))
-    expect(container.querySelector('.project-working')).toBeNull()
+    expect(container.querySelector('.project-working')).not.toBeNull()
     const rowDots = container.querySelectorAll('.session-status-mark--running')
     expect(rowDots).toHaveLength(2)
     expect([...rowDots].every((dot) => dot.querySelector('svg') === null)).toBe(true)

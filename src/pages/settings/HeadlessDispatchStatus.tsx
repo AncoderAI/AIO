@@ -26,8 +26,8 @@ export function HeadlessDispatchStatus() {
   if (!status) return null
   const chinese = locale.startsWith('zh')
   const pressure = chinese
-    ? { none: '资源正常', cpu: 'CPU 繁忙，暂停新增', memory: '可用内存不足，暂停新增', 'cpu-memory': 'CPU 和内存紧张，暂停新增', unknown: '暂时无法读取资源状态' }
-    : { none: 'Resources available', cpu: 'High CPU load, starts paused', memory: 'Low available memory, starts paused', 'cpu-memory': 'CPU and memory pressure, starts paused', unknown: 'Resource readings unavailable' }
+    ? { none: '资源正常', cpu: 'CPU 繁忙，暂停扩容', memory: '可用内存不足，暂停新增', 'cpu-memory': 'CPU 和内存紧张，暂停新增', unknown: '暂时无法读取资源状态' }
+    : { none: 'Resources available', cpu: 'High CPU load, expansion paused', memory: 'Low available memory, starts paused', 'cpu-memory': 'CPU and memory pressure, starts paused', unknown: 'Resource readings unavailable' }
   const reason = status.pressure !== 'none' ? pressure[status.pressure]
     : status.reason === 'resource-limited' ? (chinese ? '受 CPU 或可用内存限制' : 'Limited by CPU or available memory')
       : status.reason === 'ramping' ? (chinese ? '正在分批增加额度' : 'Increasing capacity in steps')

@@ -14,26 +14,25 @@ const healthy = (overrides: Partial<CapacityResourceSnapshot> = {}): CapacityRes
 })
 
 describe('AdaptiveCapacityController', () => {
-  it('holds the baseline without excess demand and pauses when resource sampling fails', async () => {
-    vi.useFakeTimers()
-    const sample = vi.fn(() => healthy({ parallelism: 256, cpuUtilization: 0 }))
+  it.each(['busy', 'unavailable'])('keeps base slots usable when CPU is %s', async (state) => {
+    const sample = vi.fn(() => {
+      if (state === 'unavailable') throw new Error('CPU reading failed')
+      return healthy({ cpuUtilization: 1 })
+    })
     const controller = new AdaptiveCapacityController({
-      getConfiguredLimit: () => 100,
-      getAutomatic: () => true,
-      readResources: sample,
+      baseline: 1, getConfiguredLimit: () => 100, getAutomatic: () => true, readResources: sample,
     })
     try {
-      expect(controller.stats().effectiveLimit).toBe(32)
-      sample.mockImplementation(() => { throw new Error('resource sample unavailable') })
-      vi.advanceTimersByTime(500)
-      const waiting = controller.acquire({ projectId: 'waiting' }).catch((error: unknown) => error)
-      expect(controller.stats()).toMatchObject({ pressure: 'unknown', effectiveLimit: 0, pendingCount: 1 })
-      controller.close()
-      expect(await waiting).toBeInstanceOf(AdaptiveCapacityError)
-    } finally {
-      controller.close()
-      vi.useRealTimers()
-    }
+      expect(sample).not.toHaveBeenCalled()
+      const first = await controller.acquire({ projectId: 'one' })
+      expect(sample).not.toHaveBeenCalled()
+      const second = controller.acquire({ projectId: 'two' })
+      expect(controller.stats()).toMatchObject({ pendingCount: 1, effectiveLimit: 1 })
+      first.release()
+      expect(controller.stats()).toMatchObject({ activeCount: 1, pendingCount: 0, pressure: 'none' })
+      ;(await second).release()
+      expect(sample).toHaveBeenCalledOnce()
+    } finally { controller.close() }
   })
 
   it('checks shared resource headroom on the 33rd request and returns to 32 when demand drops', async () => {
@@ -102,34 +101,52 @@ describe('AdaptiveCapacityController', () => {
     controller.close()
   })
 
-  it('ramps automatic capacity in sampled steps without resampling on stats reads', () => {
-    const readResources = vi.fn(() => healthy({ parallelism: 48 }))
+  it('samples only blocked expansion and stops the timer on recovery or cancellation', async () => {
+    vi.useFakeTimers()
+    const sample = vi.fn(() => healthy({ cpuUtilization: 1 }))
     const controller = new AdaptiveCapacityController({
-      getConfiguredLimit: () => 100,
-      getAutomatic: () => true,
-      readResources,
+      baseline: 1, getConfiguredLimit: () => 100, getAutomatic: () => true, readResources: sample,
     })
-    const stats = controller.stats()
-    expect(stats.effectiveLimit).toBeGreaterThan(0)
-    expect(stats.effectiveLimit).toBeLessThan(32)
-    expect(stats.effectiveLimit).toBeLessThanOrEqual(10_000)
-    expect(stats).toMatchObject({ automatic: true, configuredLimit: 100, pressure: 'none', reason: 'ramping' })
-    controller.stats()
-    expect(readResources).toHaveBeenCalledOnce()
-    controller.close()
+    try {
+      vi.advanceTimersByTime(60_000)
+      expect(sample).not.toHaveBeenCalled()
+      const first = await controller.acquire({ projectId: 'one' })
+      const abort = new AbortController()
+      const second = controller.acquire({ projectId: 'two', signal: abort.signal })
+      expect(controller.stats()).toMatchObject({ pressure: 'cpu', effectiveLimit: 1, pendingCount: 1 })
+      vi.advanceTimersByTime(1999)
+      expect(sample).toHaveBeenCalledOnce()
+      abort.abort()
+      await expect(second).rejects.toMatchObject({ name: 'AbortError' })
+      expect(vi.getTimerCount()).toBe(0)
+      vi.advanceTimersByTime(10_000)
+      expect(sample).toHaveBeenCalledOnce()
+      const third = controller.acquire({ projectId: 'three' })
+      sample.mockImplementation(() => healthy({ parallelism: 4 }))
+      vi.advanceTimersByTime(2000)
+      expect(controller.stats()).toMatchObject({ activeCount: 2, pendingCount: 0, effectiveLimit: 3 })
+      expect(vi.getTimerCount()).toBe(0)
+      ;(await third).release()
+      first.release()
+    } finally {
+      controller.close()
+      vi.useRealTimers()
+    }
   })
 
-  it('limits the baseline burst when memory is barely above the hard reserve', () => {
+  it('limits the baseline burst when memory is barely above the hard reserve', async () => {
     const controller = new AdaptiveCapacityController({
       getConfiguredLimit: () => 100,
       getAutomatic: () => true,
-      readResources: () => healthy({
+      readMemory: () => healthy({
         parallelism: 128,
         totalMemoryBytes: 64 * 1024 ** 3,
         freeMemoryBytes: Math.floor(64 * 1024 ** 3 * 0.06),
       }),
     })
+    const first = await controller.acquire({ projectId: 'one' })
     expect(controller.stats()).toMatchObject({ effectiveLimit: 5, reason: 'resource-limited' })
+    first.release()
     controller.close()
   })
 
@@ -138,7 +155,7 @@ describe('AdaptiveCapacityController', () => {
     const controller = new AdaptiveCapacityController({
       getConfiguredLimit: () => 100,
       getAutomatic: () => true,
-      readResources: () => resources,
+      readMemory: () => resources,
     })
     let admitted = false
     const pending = controller.acquire({ projectId: 'one' }).then((lease) => {
@@ -152,37 +169,25 @@ describe('AdaptiveCapacityController', () => {
     const lease = await vi.waitFor(async () => {
       expect(admitted).toBe(true)
       return pending
-    }, { timeout: 2_000 })
+    }, { timeout: 4_000 })
     ;(await lease).release()
     controller.close()
   })
 
-  it('does not admit a replacement when an active lease releases during cached pressure', async () => {
-    let resources = healthy()
+  it('waits for release at a fixed cap without polling CPU', async () => {
+    const sample = vi.fn(() => healthy({ cpuUtilization: 1 }))
     const controller = new AdaptiveCapacityController({
-      getConfiguredLimit: () => 1,
-      getAutomatic: () => false,
-      readResources: () => resources,
+      getConfiguredLimit: () => 1, getAutomatic: () => false, readResources: sample,
     })
-    const active = await controller.acquire({ projectId: 'active' })
-    resources = healthy({ cpuUtilization: 0.99 })
-    await new Promise((resolve) => setTimeout(resolve, 550))
-    let admitted = false
-    const pending = controller.acquire({ projectId: 'pending' }).then((lease) => {
-      admitted = true
-      return lease
-    })
-    expect(controller.stats().pressure).toBe('cpu')
-    active.release()
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    expect(admitted).toBe(false)
-    resources = healthy({ cpuUtilization: 0.5 })
-    const lease = await vi.waitFor(async () => {
-      expect(admitted).toBe(true)
-      return pending
-    }, { timeout: 2_000 })
-    ;(await lease).release()
-    controller.close()
+    try {
+      const active = await controller.acquire({ projectId: 'active' })
+      const pending = controller.acquire({ projectId: 'pending' })
+      expect(controller.stats().pendingCount).toBe(1)
+      active.release()
+      expect(controller.stats().pendingCount).toBe(0)
+      ;(await pending).release()
+      expect(sample).not.toHaveBeenCalled()
+    } finally { controller.close() }
   })
 
   it('admits queued projects in round-robin order', async () => {

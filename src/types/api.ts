@@ -1765,6 +1765,11 @@ export interface HeadlessJob {
   error?: string
 }
 
+export interface HeadlessJobListener {
+  (job: HeadlessJob): void
+  onQueueChange?(queued: boolean): void
+}
+
 export interface HeadlessTask {
   id: string
   result: Promise<HeadlessJob>
@@ -2027,7 +2032,7 @@ export interface PrimeWorkApi {
     setPredictionEnabled?(enabled: boolean): Promise<void>
     setInputPredictionEnabled?(enabled: boolean): Promise<void>
     predictInput?(id: string, draft: string, cursor: number): Promise<string | undefined>
-    run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
+    run(options: HeadlessStartOptions, onUpdate?: HeadlessJobListener, signal?: AbortSignal): Promise<HeadlessTask>
     listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     projectState?(projectId: string): Promise<HeadlessProjectState>
@@ -2046,6 +2051,7 @@ export interface PrimeWorkApi {
     projectBotDefaults?(projectId: string): Promise<{ agent?: HeadlessProvider; model?: string; reasoningEffort?: string }>
     onBotResultsChanged?(listener: () => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
+    listRecentSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
   app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; readTranscriptFile?(path: string): Promise<string>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }

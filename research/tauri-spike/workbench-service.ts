@@ -974,11 +974,11 @@ async function listOmpHeadlessHistory(context: ServiceContext, scope: OmpHistory
   return Promise.all(summaries.map((summary) => restoreHistoryBot(context, scope, summary)))
 }
 
-async function listProjectHeadlessSessions(context: ServiceContext, scope: OmpHistoryScope) {
+async function listProjectHeadlessSessions(context: ServiceContext, scope: OmpHistoryScope, recentOnly = false) {
   const [coding, omp] = await Promise.all([
     context.coding.listHeadlessHistory(scope.projectId, async (cwd) =>
-      scope.discarded?.some((job) => job.pluginId !== 'omp' && relative(job.cwd, cwd) === '') || scope.ownsCwd(cwd)),
-    listOmpHeadlessHistory(context, scope),
+      scope.discarded?.some((job) => job.pluginId !== 'omp' && relative(job.cwd, cwd) === '') || scope.ownsCwd(cwd), recentOnly),
+    recentOnly ? [] : listOmpHeadlessHistory(context, scope),
   ])
   const allowed = scope.discarded?.length && await Promise.all(coding.map((row) => ownsTranscript(scope, row.cwd, row.pluginId, row.resume)))
   const visible = allowed ? coding.filter((_, i) => allowed[i]) : coding
@@ -1504,7 +1504,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         if (job) void context.headless.cancel(job.id).catch(error => diagnostic(errorMessage(error)))
       }) : start(startSignal)
     }
-    case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'))
+    case 'headless:read-start': return context.headlessStarts.read(requireId(first, 'headless start request'), signal => context.headlessCapacity.isWaiting(signal))
     case 'headless:cancel-start': return context.headlessStarts.cancel(requireId(first, 'headless start request'))
     case 'headless:dispatch-status': return context.headlessCapacity.stats()
     case 'headless:list-running-jobs': {
@@ -1597,7 +1597,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'headless:steer': return context.headless.steer(first, second, third, fourth)
     case 'headless:offer-bot-input': return context.headless.offerBotInput(first, second, third)
     case 'headless:list-sessions':
-      return listProjectHeadlessSessions(context, await projectHistoryScope(context, first))
+      return listProjectHeadlessSessions(context, await projectHistoryScope(context, first), second === 'recent')
     case 'headless:read-session': {
       const scope = await projectHistoryScope(context, first)
       const id = requireString(second, 'headless session id', { min: 1, max: 136 })

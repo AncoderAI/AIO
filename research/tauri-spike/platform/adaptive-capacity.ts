@@ -1,11 +1,10 @@
-import { availableParallelism, cpus, freemem, loadavg, totalmem } from 'node:os'
+import { availableParallelism, cpus, freemem, totalmem } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { HEADLESS_ADAPTIVE_THRESHOLD, HEADLESS_DEFAULT_CONCURRENCY, HEADLESS_MAX_CONCURRENCY } from '../../../src/lib/headless-limits'
 
 const MIB = 1024 * 1024
 const DEFAULT_MAX_PENDING = 10_000
-const RESOURCE_RECHECK_MS = 250
-const RESOURCE_SAMPLE_MS = 500
+const RESOURCE_RECHECK_MS = 2_000
 
 export type CapacityPressure = 'none' | 'cpu' | 'memory' | 'cpu-memory' | 'unknown'
 export type CapacityReason = 'fixed' | 'baseline' | 'adaptive' | 'resource-limited' | 'ramping' | 'cpu-pressure' | 'memory-pressure' | 'cpu-memory-pressure'
@@ -55,7 +54,8 @@ export interface PendingCapacityPage {
 export interface AdaptiveCapacityOptions {
   getConfiguredLimit(): number
   getAutomatic(): boolean
-  readResources?: () => CapacityResourceSnapshot
+  readMemory?: () => Pick<CapacityResourceSnapshot, 'freeMemoryBytes' | 'totalMemoryBytes'>
+  readResources?: () => Pick<CapacityResourceSnapshot, 'parallelism' | 'cpuUtilization'> | undefined
   baseline?: number
   hardMax?: number
   maxPending?: number
@@ -98,9 +98,9 @@ function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
-function makeResourceReader(): () => CapacityResourceSnapshot {
+function makeResourceReader() {
   let previous: { idle: number; total: number } | undefined
-  let lastCpuUtilization = clamp(loadavg()[0] / Math.max(1, availableParallelism()), 0, 1) || 0.5
+  let sampledAt = 0
   return () => {
     const samples = cpus()
     const idle = samples.reduce((sum, cpu) => sum + cpu.times.idle, 0)
@@ -109,13 +109,12 @@ function makeResourceReader(): () => CapacityResourceSnapshot {
     const idleDelta = previous ? idle - previous.idle : 0
     const totalDelta = previous ? total - previous.total : 0
     previous = { idle, total }
-    if (totalDelta > 0) lastCpuUtilization = clamp(1 - idleDelta / totalDelta, 0, 1)
-    return {
-      parallelism: Math.max(1, availableParallelism()),
-      cpuUtilization: lastCpuUtilization,
-      totalMemoryBytes: totalmem(),
-      freeMemoryBytes: freemem(),
-    }
+    const now = Date.now()
+    const stale = now - sampledAt > RESOURCE_RECHECK_MS * 3
+    sampledAt = now
+    // A single counter snapshot cannot establish CPU headroom.
+    if (totalDelta <= 0 || stale) return undefined
+    return { parallelism: availableParallelism(), cpuUtilization: clamp(1 - idleDelta / totalDelta, 0, 1) }
   }
 }
 
@@ -124,8 +123,9 @@ export class AdaptiveCapacityController {
   private readonly fixedBaseline: number
   private readonly hardMax: number
   private readonly maxPending: number
-  private readonly readResources: () => CapacityResourceSnapshot
+  private readonly readResources: NonNullable<AdaptiveCapacityOptions['readResources']>
   private readonly queues = new Map<string, WaitingRequest[]>()
+  private readonly waitingSignals = new WeakSet<AbortSignal>()
   private projectOrder: string[] = []
   private nextProject = 0
   private active = 0
@@ -133,14 +133,10 @@ export class AdaptiveCapacityController {
   private closed = false
   private recheckTimer?: ReturnType<typeof setTimeout>
   private resources: CapacityResourceSnapshot = { parallelism: 1, cpuUtilization: 0, totalMemoryBytes: 0, freeMemoryBytes: 0 }
-  private resourceReadingValid = false
-  private resourcesReadAt: number
+  private nextSampleAt = 0
   private pressure: CapacityPressure = 'none'
   private reason: CapacityReason = 'baseline'
   private effectiveLimit: number
-  private lastAutomatic: boolean
-  private lastConfiguredLimit: number
-  private lastExcessDemand = false
 
   constructor(private readonly options: AdaptiveCapacityOptions) {
     this.hardMax = boundedInteger(options.hardMax ?? HEADLESS_MAX_CONCURRENCY, HEADLESS_MAX_CONCURRENCY, 1, HEADLESS_MAX_CONCURRENCY)
@@ -148,11 +144,8 @@ export class AdaptiveCapacityController {
     this.fixedBaseline = Math.min(HEADLESS_DEFAULT_CONCURRENCY, this.hardMax)
     this.maxPending = boundedInteger(options.maxPending ?? DEFAULT_MAX_PENDING, DEFAULT_MAX_PENDING, 0, HEADLESS_MAX_CONCURRENCY)
     this.readResources = options.readResources ?? makeResourceReader()
-    this.resourcesReadAt = Date.now()
-    this.lastAutomatic = options.getAutomatic()
-    this.lastConfiguredLimit = this.configuredLimit()
-    this.effectiveLimit = this.lastAutomatic ? 0 : Math.min(this.fixedBaseline, this.lastConfiguredLimit)
-    this.refreshCapacity(this.resourcesReadAt, true)
+    this.effectiveLimit = this.baseLimit()
+    this.reason = this.options.getAutomatic() ? 'baseline' : 'fixed'
   }
 
   stats(): AdaptiveCapacityStats {
@@ -171,7 +164,12 @@ export class AdaptiveCapacityController {
     }
   }
 
+  private baseLimit(): number {
+    return this.options.getAutomatic() ? this.baseline : Math.min(this.fixedBaseline, this.configuredLimit())
+  }
+
   settingsChanged(): void {
+    this.effectiveLimit = this.baseLimit()
     this.drain()
   }
 
@@ -198,6 +196,7 @@ export class AdaptiveCapacityController {
           reject(new DOMException('Capacity request was cancelled', 'AbortError'))
           this.drain()
         }
+        this.waitingSignals.add(request.signal)
         request.signal.addEventListener('abort', waiting.abort, { once: true })
       }
       const queue = this.queues.get(request.projectId)
@@ -210,10 +209,15 @@ export class AdaptiveCapacityController {
       this.pending += 1
       this.drain()
       if (this.pending > this.maxPending && this.remove(waiting)) {
+        this.drain()
         reject(new AdaptiveCapacityError('Adaptive capacity queue is full', 'queue-full'))
         return
       }
     })
+  }
+
+  isWaiting(signal: AbortSignal): boolean {
+    return this.waitingSignals.has(signal)
   }
 
   listPending(afterId?: string): PendingCapacityPage {
@@ -236,6 +240,7 @@ export class AdaptiveCapacityController {
     this.recheckTimer = undefined
     const error = new AdaptiveCapacityError('Adaptive capacity controller is closed', 'closed')
     for (const queue of this.queues.values()) for (const waiting of queue.splice(0)) {
+      if (waiting.signal) this.waitingSignals.delete(waiting.signal)
       waiting.signal?.removeEventListener('abort', waiting.abort!)
       waiting.reject(error)
     }
@@ -246,14 +251,17 @@ export class AdaptiveCapacityController {
 
   private drain(): void {
     if (this.closed) return
-    this.refreshCapacity()
-    let available = this.pressure === 'none' ? this.effectiveLimit - this.active : 0
+    const base = this.baseLimit()
+    if (this.active + this.pending <= base) this.effectiveLimit = base
+    if (this.pending && this.active < this.ceiling()) this.refreshCapacity(base)
+    let available = this.effectiveLimit - this.active
     while (available > 0 && this.pending > 0) {
       const waiting = this.takeNext()
       if (!waiting) break
       this.pending -= 1
       this.active += 1
       available -= 1
+      if (waiting.signal) this.waitingSignals.delete(waiting.signal)
       waiting.signal?.removeEventListener('abort', waiting.abort!)
       let state: LeaseState = {
         kind: 'active',
@@ -317,80 +325,79 @@ export class AdaptiveCapacityController {
         runYielded,
       })
     }
-    if (this.pending > 0) this.scheduleRecheck()
+    if (!this.pending) {
+      clearTimeout(this.recheckTimer)
+      this.recheckTimer = undefined
+      this.pressure = 'none'
+      if (this.effectiveLimit === base) this.reason = this.options.getAutomatic() ? 'baseline' : 'fixed'
+    } else if (this.effectiveLimit < this.ceiling() || this.pressure === 'memory') {
+      this.scheduleRecheck()
+    }
   }
 
-  private refreshCapacity(now = Date.now(), force = false): void {
-    const automatic = this.options.getAutomatic()
-    const configuredLimit = this.configuredLimit()
-    const baseline = automatic ? this.baseline : this.fixedBaseline
-    const excessDemand = this.active + this.pending > baseline
-    const settingsChanged = automatic !== this.lastAutomatic || configuredLimit !== this.lastConfiguredLimit
-    const sampled = now - this.resourcesReadAt >= RESOURCE_SAMPLE_MS
-    if (sampled || force) {
-      try {
-        const reading = this.readResources()
-        this.resourceReadingValid = Number.isFinite(reading.cpuUtilization)
-          && reading.cpuUtilization >= 0 && reading.cpuUtilization <= 1
-          && Number.isFinite(reading.parallelism) && reading.parallelism >= 1
-          && Number.isFinite(reading.totalMemoryBytes) && reading.totalMemoryBytes > 0
-          && Number.isFinite(reading.freeMemoryBytes) && reading.freeMemoryBytes >= 0
-        if (this.resourceReadingValid) this.resources = reading
-      } catch {
-        this.resourceReadingValid = false
-      }
-      this.resourcesReadAt = now
+  private ceiling(): number {
+    return this.options.getAutomatic() ? this.hardMax : this.configuredLimit()
+  }
+
+  private refreshCapacity(base: number): void {
+    // The cheap memory guard is independent of the per-core CPU counters.
+    let memory
+    try {
+      memory = this.options.readMemory?.() ?? { freeMemoryBytes: freemem(), totalMemoryBytes: totalmem() }
+    } catch {
+      memory = undefined
     }
-    if (!force && !sampled && !settingsChanged && excessDemand === this.lastExcessDemand) return
-    this.lastAutomatic = automatic
-    this.lastConfiguredLimit = configuredLimit
-    this.lastExcessDemand = excessDemand
-    if (!this.resourceReadingValid) {
+    if (!memory || !Number.isFinite(memory.freeMemoryBytes) || memory.freeMemoryBytes < 0 ||
+      !Number.isFinite(memory.totalMemoryBytes) || memory.totalMemoryBytes <= 0) {
       this.pressure = 'unknown'
-      this.effectiveLimit = 0
       this.reason = 'resource-limited'
+      this.effectiveLimit = 0
       return
     }
-    const cpuWasPressured = this.pressure === 'cpu' || this.pressure === 'cpu-memory'
-    const memoryWasPressured = this.pressure === 'memory' || this.pressure === 'cpu-memory'
-    const cpu = cpuWasPressured ? this.resources.cpuUtilization >= 0.9 : this.resources.cpuUtilization >= 0.98
-    const memoryEnter = Math.max(512 * MIB, this.resources.totalMemoryBytes * 0.05)
-    const memoryExit = Math.max(1024 * MIB, this.resources.totalMemoryBytes * 0.08)
-    const memory = this.resources.freeMemoryBytes <= (memoryWasPressured ? memoryExit : memoryEnter)
-    this.pressure = cpu && memory ? 'cpu-memory' : cpu ? 'cpu' : memory ? 'memory' : 'none'
-    if (this.pressure !== 'none') {
-      this.effectiveLimit = this.active
-      this.reason = this.pressure === 'cpu-memory' ? 'cpu-memory-pressure'
-        : this.pressure === 'cpu' ? 'cpu-pressure' : 'memory-pressure'
+    const { freeMemoryBytes: free, totalMemoryBytes: total } = memory
+    Object.assign(this.resources, { freeMemoryBytes: free, totalMemoryBytes: total })
+    const floor = Math.max(512 * MIB, total * 0.05)
+    if (free <= (this.pressure === 'memory' ? Math.max(1024 * MIB, total * 0.08) : floor)) {
+      this.pressure = 'memory'
+      this.reason = 'memory-pressure'
+      this.effectiveLimit = 0
       return
     }
-    if (!automatic && configuredLimit <= baseline) {
-      this.effectiveLimit = configuredLimit
-      this.reason = 'fixed'
+
+    const memoryLimit = Math.max(1, Math.floor((free - floor) / (128 * MIB)))
+    this.effectiveLimit = Math.min(memoryLimit, Math.max(base, this.effectiveLimit))
+    const ceiling = this.ceiling()
+    if (this.effectiveLimit < base || this.active + this.pending <= this.effectiveLimit || ceiling <= this.effectiveLimit) {
+      this.pressure = 'none'
+      this.reason = this.effectiveLimit < base ? 'resource-limited'
+        : this.effectiveLimit > base ? 'adaptive' : this.options.getAutomatic() ? 'baseline' : 'fixed'
       return
     }
-    const cpuHeadroom = clamp((0.9 - this.resources.cpuUtilization) / 0.65, 0, 1)
-    const memoryFloor = Math.max(512 * MIB, this.resources.totalMemoryBytes * 0.05)
-    const cpuBaselineSlots = Math.floor(this.resources.parallelism * 8 * cpuHeadroom)
-    const memoryBaselineSlots = Math.floor(Math.max(0, this.resources.freeMemoryBytes - memoryFloor) / (128 * MIB))
-    const baselineTarget = Math.min(baseline, Math.max(1, Math.min(cpuBaselineSlots, memoryBaselineSlots)))
-    const cpuExtra = Math.floor(this.resources.parallelism * 16 * cpuHeadroom)
-    const memoryReserve = Math.max(1024 * MIB, this.resources.totalMemoryBytes * 0.1)
-    const memoryExtra = Math.max(0, Math.floor((this.resources.freeMemoryBytes - memoryReserve) / (256 * MIB)))
-    const ceiling = automatic ? this.hardMax : configuredLimit
-    const desired = baselineTarget < baseline || !excessDemand
-      ? baselineTarget
-      : Math.min(ceiling, baseline + Math.min(cpuExtra, memoryExtra))
-    if (desired <= this.effectiveLimit) {
-      this.effectiveLimit = desired
-      this.reason = desired < baseline ? 'resource-limited' : desired > baseline ? 'adaptive' : 'baseline'
+
+    // Only expansion waits on CPU. A release always makes the base slot usable.
+    const now = Date.now()
+    if (now < this.nextSampleAt) return
+    this.nextSampleAt = now + RESOURCE_RECHECK_MS
+    let reading
+    try { reading = this.readResources() } catch { reading = undefined }
+    if (!reading || !Number.isFinite(reading.cpuUtilization) || reading.cpuUtilization < 0 ||
+      reading.cpuUtilization > 1 || !Number.isFinite(reading.parallelism) || reading.parallelism < 1) {
+      this.pressure = 'unknown'
+      this.reason = 'resource-limited'
+      this.effectiveLimit = base
       return
     }
-    const expansionStep = Math.max(1, Math.ceil(this.resources.parallelism / 2))
-    this.effectiveLimit = Math.min(desired, this.effectiveLimit + expansionStep)
-    this.reason = this.effectiveLimit < desired ? 'ramping'
-      : desired < baseline ? 'resource-limited'
-        : desired > baseline ? 'adaptive' : 'baseline'
+    const { parallelism, cpuUtilization } = reading
+    Object.assign(this.resources, { parallelism, cpuUtilization })
+    const busy = cpuUtilization >= (this.pressure === 'cpu' ? 0.9 : 0.98)
+    this.pressure = busy ? 'cpu' : 'none'
+    const headroom = clamp((0.9 - cpuUtilization) / 0.65, 0, 1)
+    const cpuExtra = Math.floor(parallelism * 16 * headroom)
+    const memoryExtra = Math.floor(Math.max(0, free - Math.max(1024 * MIB, total * 0.1)) / (256 * MIB))
+    const desired = Math.min(ceiling, memoryLimit, base + Math.min(cpuExtra, memoryExtra))
+    this.effectiveLimit = Math.min(desired, this.effectiveLimit + Math.ceil(parallelism / 2))
+    this.reason = busy ? 'cpu-pressure' : desired === base ? 'resource-limited'
+      : this.effectiveLimit < desired ? 'ramping' : 'adaptive'
   }
 
   private scheduleRecheck(): void {
@@ -428,6 +435,7 @@ export class AdaptiveCapacityController {
     const index = queue?.indexOf(waiting) ?? -1
     if (!queue || index < 0) return false
     queue.splice(index, 1)
+    if (waiting.signal) this.waitingSignals.delete(waiting.signal)
     waiting.signal?.removeEventListener('abort', waiting.abort!)
     this.pending -= 1
     if (!queue.length) {

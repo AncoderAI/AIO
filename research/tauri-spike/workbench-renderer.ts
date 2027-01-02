@@ -3,7 +3,7 @@ import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import {
   isValidDistributionResult, normalizeDistributionCapabilities, type BotRecoveryResult, type DistributionCapabilities,
-  type HeadlessJob, type HeadlessStartOptions, type PrimeWorkApi,
+  type HeadlessJob, type HeadlessJobListener, type HeadlessStartOptions, type PrimeWorkApi,
   type TerminalCreatedEvent, type TerminalDataEvent, type TerminalExitEvent,
 } from '../../src/types/api'
 import { parseDistributionRequest, type DistributionRequest } from './contracts/plugins/distribution'
@@ -429,6 +429,9 @@ function domainApi(domain: DesktopDomain): object {
           }
         }
       }
+      if (domain === 'headless' && property === 'listRecentSessions') {
+        return (projectId: string) => request('headless:list-sessions', [projectId, 'recent'])
+      }
       if (domain === 'headless' && property === 'listRunningJobs') {
         return async (scope?: 'sidebar') => {
           const jobs = new Map<string, HeadlessJob>()
@@ -445,7 +448,7 @@ function domainApi(domain: DesktopDomain): object {
         }
       }
       if (domain === 'headless' && property === 'run') {
-        return (options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal) => runHeadlessTask({
+        return (options: HeadlessStartOptions, onUpdate?: HeadlessJobListener, signal?: AbortSignal) => runHeadlessTask({
           start: async (input) => {
             signal?.throwIfAborted()
             const receipt = await request<HeadlessJob | { requestId: string }>('headless:start', [input, true])
@@ -456,9 +459,10 @@ function domainApi(domain: DesktopDomain): object {
             else signal?.addEventListener('abort', cancel, { once: true })
             try {
               for (;;) {
-                const status = await request<{ pending: true } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId])
+                const status = await request<{ pending: true; queued?: boolean } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId])
                 if ('job' in status) return status.job
                 if ('error' in status) throw new Error(status.error)
+                if (!signal?.aborted) onUpdate?.onQueueChange?.(status.queued === true)
                 await new Promise<void>((resolve) => window.setTimeout(resolve, 500))
               }
             } catch (error) {

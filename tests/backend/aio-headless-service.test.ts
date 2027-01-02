@@ -408,6 +408,7 @@ describe('headless coding CLI service', () => {
         getConfiguredLimit: () => 200,
         getAutomatic: () => false,
         baseline: 200,
+        readMemory: () => ({ totalMemoryBytes: 64 * 1024 ** 3, freeMemoryBytes: 48 * 1024 ** 3 }),
         readResources: () => ({ parallelism: 32, cpuUtilization: 0, totalMemoryBytes: 64 * 1024 ** 3, freeMemoryBytes: 48 * 1024 ** 3 }),
       }),
       authorize: async (_project, cwd) => cwd,

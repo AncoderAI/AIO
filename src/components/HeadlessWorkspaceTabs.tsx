@@ -44,6 +44,7 @@ interface HeadlessWorkspaceTab {
   botConversationId?: string
   ordinal: number
   running: boolean
+  pendingStart?: 'starting' | 'queued'
   runningModelRoute?: string
   codexModel?: string
   codexReasoningEffort?: string
@@ -328,13 +329,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   getModelRoute?(provider: HeadlessProvider): string | undefined
   resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
   renderModelPicker?(provider: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, companion?: boolean): ReactNode
+  onBusyProjectsChange?(ids: ReadonlySet<string>): void
   onActiveHistoryChange?(id?: string): void
   onNavigate?(matches?: (projectId: string, summary?: HeadlessSessionSummary) => boolean): void
   onActiveProjectBotChange?(activeOwnerId?: string): void
   onTrashChange?(): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ previewSession, projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyAgent, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ previewSession, projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyAgent, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onBusyProjectsChange, onActiveHistoryChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -1013,13 +1015,23 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(projectId, scope)
   }
 
-  const setRunning = (scope: string, id: string, running: boolean, route?: string) => {
+  useEffect(() => {
+    if (!onBusyProjectsChange) return
+    const ids = new Set<string>()
+    for (const group of Object.values(scopes)) {
+      for (const tab of group.tabs) if (!tab.closed && tab.running && tab.ownerProjectId) ids.add(tab.ownerProjectId)
+    }
+    onBusyProjectsChange(ids)
+  }, [scopes, onBusyProjectsChange])
+  useEffect(() => () => onBusyProjectsChange?.(new Set()), [onBusyProjectsChange])
+
+  const setRunning = (scope: string, id: string, running: boolean, route?: string, pendingStart?: 'starting' | 'queued') => {
     const changedAt = Date.now()
     setScopes((current) => {
       const existing = current[scope]
       if (!existing) return current
       return { ...current, [scope]: { ...existing, tabs: existing.tabs.map((tab) => tab.id === id
-        ? { ...tab, running, runningModelRoute: running ? route : undefined,
+        ? { ...tab, running, pendingStart, runningModelRoute: running ? route : undefined,
           ...(tab.running && !running ? { lastActivityAt: changedAt } : {}),
         }
         : tab) } }
@@ -1374,6 +1386,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         branch: tab.branch ?? tab.sourceBranch,
         cwd: tab.cwd,
         running: tab.running,
+        pendingStart: tab.pendingStart,
         unsent: tab.submitted === false,
         lastActivityAt: tabActivityTime(tab) ?? activityTimestamp(summary?.updatedAt),
         onPrefetch: () => {
@@ -1537,7 +1550,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           messageEnterAction={messageEnterAction}
           preview={preview === tab}
           visible={preview !== tab && scope === panelScope && panelId === tab.id}
-          onRunningChange={(running, route) => setRunning(scope, tab.id, running, route)}
+          onRunningChange={(running, route, pending) => setRunning(scope, tab.id, running, route, pending)}
           onOpenFileLink={onOpenFileLink}
           onOpenOriginalSession={isProjectBot(tab, tab.ownerProjectId) ? async (sessionId, resultCwd) => {
             for (const [targetScope, value] of Object.entries(scopesRef.current)) {

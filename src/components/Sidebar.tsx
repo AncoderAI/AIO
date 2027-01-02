@@ -62,6 +62,7 @@ export interface SidebarProps {
   terminalSessions?: Readonly<Record<string, readonly TerminalRestoreEntry[]>>
   headlessSessions?: Readonly<Record<string, readonly HeadlessSessionSummary[]>>
   trashedWorktrees?: readonly AgentWorktreeTrashEntry[]
+  busyHeadlessProjects?: ReadonlySet<string>
   runningHeadlessJobs?: readonly HeadlessJob[]
   pendingHeadlessSession?: HeadlessSessionSummary
   activeHeadlessSessionId?: string
@@ -367,7 +368,7 @@ function PairingDialog({ project, onClose }: { project: ProjectRecord; onClose()
   </Modal>
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, trashedWorktrees, runningHeadlessJobs = [], pendingHeadlessSession, activeHeadlessSessionId, activeProjectBotOwnerId, onOpenProjectBot, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, expandedHistoryProjects, pendingHistoryProjects, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onOpenProjectFolder, onWarmProjectHistory, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, trashedWorktrees, runningHeadlessJobs = [], busyHeadlessProjects, pendingHeadlessSession, activeHeadlessSessionId, activeProjectBotOwnerId, onOpenProjectBot, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, expandedHistoryProjects, pendingHistoryProjects, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onOpenProjectFolder, onWarmProjectHistory, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const warmTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(warmTimer.current), [])
   const { t, locale } = useI18n()
@@ -568,16 +569,16 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           const historyPending = !isCollapsed && ((catalogLoading && project.id === activeProjectId) || pendingHistoryProjects?.has(project.id) === true)
           const runningHistoryIds = new Set<string>()
           let projectBotRunning = false
-          let showProjectDot = (sessionsByProject.get(project.id) ?? []).some(session =>
-            session.status === 'running' && (isCollapsed || !displayedSessions.includes(session)))
+          let showProjectDot = busyHeadlessProjects?.has(project.id) || (sessionsByProject.get(project.id) ?? []).some(session =>
+            session.status === 'running')
           for (const job of runningHeadlessJobs) {
             if (job.status !== 'running' || (job.ownerProjectId && job.ownerProjectId !== project.id)) continue
             const id = runningHistoryId(job, history, platform)
             if ((job.ownerProjectId ?? job.projectId) !== project.id && !(id && (job.resume || job.botConversationId))) continue
-            if (isCollapsed) showProjectDot = true
-            else if (onOpenProjectBot && isProjectBot(job, project.id)) projectBotRunning = true
+            showProjectDot = true
+            if (isCollapsed) continue
+            if (onOpenProjectBot && isProjectBot(job, project.id)) projectBotRunning = true
             else if (id && displayedHeadless.some(row => row.id === id)) runningHistoryIds.add(id)
-            else showProjectDot = true
           }
           const selected = selectedProjectIds.has(project.id)
           const projectBotSelected = !pendingHeadlessSession && activeProjectBotOwnerId === project.id && activeView === 'session'
@@ -814,6 +815,7 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.headlessSessions === next.headlessSessions
     && previous.trashedWorktrees === next.trashedWorktrees
     && previous.runningHeadlessJobs === next.runningHeadlessJobs
+    && previous.busyHeadlessProjects === next.busyHeadlessProjects
     && previous.pendingHeadlessSession === next.pendingHeadlessSession
     && previous.activeHeadlessSessionId === next.activeHeadlessSessionId
     && previous.activeProjectBotOwnerId === next.activeProjectBotOwnerId

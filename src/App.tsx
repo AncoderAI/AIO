@@ -1303,6 +1303,10 @@ export default function App() {
   useEffect(() => {
     if (workspaceReady) refreshTrashedWorktrees()
   }, [bridge, workspaceReady, refreshTrashedWorktrees])
+  const [busyHeadlessProjects, setBusyHeadlessProjects] = useState<ReadonlySet<string>>(new Set())
+  const updateBusyProjects = useCallback((ids: ReadonlySet<string>) => {
+    setBusyHeadlessProjects(previous => previous.size === ids.size && [...ids].every(id => previous.has(id)) ? previous : ids)
+  }, [])
   const [runningHeadlessJobs, setRunningHeadlessJobs] = useState<HeadlessJob[]>([])
   const [backgroundSidebarSessions, setBackgroundSidebarSessions] = useState<Record<string, SessionRecord[]>>({})
   const shouldLoadSidebarProject = useStableCallback((id: string) => expandedHistoryProjects.has(id)
@@ -1386,10 +1390,18 @@ export default function App() {
         warmSummaryUntil.current = 0
         continue
       }
-      refreshHeadlessHistory(id)
+      const full = refreshHeadlessHistory(id)
+      const recent = bridge.headless.listRecentSessions
+      if (full && recent && !headlessHistory[id]) {
+        // Show current sessions while a cold archive is read. Never overwrite a newer result.
+        void recent(id).then(rows => {
+          if (!rows.length || historyRequests.current.get(id) !== full || !requestedHistory.current.has(id)) return
+          setHeadlessHistory(previous => previous[id] ? previous : { ...previous, [id]: rows })
+        }).catch(() => { /* The full request owns error reporting. */ })
+      }
     }
     requestedHistory.current = expandedHistoryProjects
-  }, [bridge, dualWorkspaceEnabled, expandedHistoryProjects, refreshHeadlessHistory, workspaceReady])
+  }, [bridge, dualWorkspaceEnabled, expandedHistoryProjects, headlessHistory, refreshHeadlessHistory, workspaceReady])
   const refreshJobHistory = useStableCallback((job: HeadlessJob) => {
     const id = job.ownerProjectId ?? job.projectId
     if (!id || !expandedHistoryProjects.has(id)) return
@@ -1996,7 +2008,7 @@ export default function App() {
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={activeRailView === 'settings' ? 'is-active' : ''} aria-current={activeRailView === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
     <div className="workbench-content" inert={railPage !== null || undefined}>
-    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} pendingHeadlessSession={currentHistory?.summary} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} busyHeadlessProjects={busyHeadlessProjects} pendingHeadlessSession={currentHistory?.summary} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {projectToolsOpen && activeProjectId && activeCwd ? (
       <section id="workbench-project-tools" key={workflowScope.key} className="project-tools-panel" aria-labelledby="workbench-project-tools-button">
@@ -2093,6 +2105,7 @@ export default function App() {
                   getModelRoute={configuredGatewayRoute}
                   resolveModelRoute={resolveGatewayRoute}
                   renderModelPicker={headlessModelPicker}
+                  onBusyProjectsChange={updateBusyProjects}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   onActiveProjectBotChange={setActiveProjectBotOwnerId}
                   onTrashChange={refreshTrashedWorktrees}

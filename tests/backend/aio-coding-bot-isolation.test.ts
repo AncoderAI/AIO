@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -9,6 +9,58 @@ import { CodingCliService } from '../../research/tauri-spike/coding/service'
 import { buildAgentHandoffPrompt, buildBotHandoffPrompt } from '../../src/lib/bot-handoff'
 
 describe('coding Bot session isolation', () => {
+  it('shares archive reads across projects and reloads changed pages without sharing permissions', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-history-'))
+    const file = join(cwd, 'coding.json')
+    const service = new CodingCliService(file, async path => path, () => {})
+    const page = join(file + '.archive', 'page-000001.jsonl')
+    const record = (id: string) => JSON.stringify({
+      id, provider: 'codex', cwd, status: 'idle', revision: 1, messages: [{ role: 'user', text: id }],
+    }) + '\n'
+    const read = vi.spyOn(service as unknown as { scanHistoryPage(path: string): Promise<unknown[]> }, 'scanHistoryPage')
+    try {
+      await mkdir(file + '.archive')
+      await writeFile(page, record('first'))
+      expect(await service.listHeadlessHistory('owner', async () => true, true)).toEqual([])
+      expect(read).not.toHaveBeenCalled()
+      const list = () => service.listHeadlessHistory('owner', async path => path === cwd)
+      const [allowed, denied] = await Promise.all([list(), service.listHeadlessHistory('other', async () => false)])
+      expect(denied).toEqual([])
+      expect(allowed).toHaveLength(1)
+      await list()
+      expect(read).toHaveBeenCalledTimes(1)
+      await writeFile(page, record('first') + record('second'))
+      expect(await list()).toHaveLength(2)
+      expect(read).toHaveBeenCalledTimes(2)
+      await rm(page)
+      expect(await list()).toEqual([])
+    } finally {
+      await service.stopAll()
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('does not retain an oversized page of summaries and keeps normal pages reusable', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-history-bound-'))
+    const file = join(cwd, 'coding.json')
+    const service = new CodingCliService(file, async path => path, () => {})
+    const read = vi.spyOn(service as unknown as { scanHistoryPage(path: string): Promise<unknown[]> }, 'scanHistoryPage')
+    try {
+      await mkdir(file + '.archive')
+      const record = (id: number) => JSON.stringify({
+        id: String(id), provider: 'codex', cwd, status: 'idle', revision: 1,
+        messages: [{ role: 'user', text: 'X'.repeat(512) }],
+      }) + '\n'
+      await writeFile(join(file + '.archive', 'page-000001.jsonl'), record(0))
+      await writeFile(join(file + '.archive', 'page-000002.jsonl'), Array.from({ length: 4096 }, (_, i) => record(i + 1)).join(''))
+      for (let i = 0; i < 2; i++) expect(await service.listHeadlessHistory('owner', async () => true)).toHaveLength(4097)
+      expect(read).toHaveBeenCalledTimes(3)
+    } finally {
+      await service.stopAll()
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('hides Bot sessions and deltas from ordinary history while using an isolated runner', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-coding-bot-'))
     const cwd = join(directory, 'project')
@@ -168,7 +220,11 @@ describe('coding Bot session isolation', () => {
     let service: CodingCliService | undefined
     try {
       await writeFile(file, JSON.stringify(oldSessions))
-      const created = new CodingCliService(file, async () => cwd, () => {}, async () => process.execPath, { claude: run, codex: run })
+      let finish!: (session: CodingSession) => void
+      const finished = new Promise<CodingSession>(resolve => { finish = resolve })
+      const created = new CodingCliService(file, async () => cwd, session => {
+        if (session.id === 'old-200' && session.status !== 'running') finish(session)
+      }, async () => process.execPath, { claude: run, codex: run })
       service = created
       const restored = await created.list(cwd)
       expect(restored).toHaveLength(200)
@@ -185,7 +241,8 @@ describe('coding Bot session isolation', () => {
       await expect(created.read(cwd, 'old-0')).resolves.toMatchObject({ id: 'old-0' })
 
       await created.send({ cwd, provider: 'claude', sessionId: 'old-200', prompt: 'Continue' })
-      await vi.waitFor(async () => expect((await created.read(cwd, 'old-200')).status).toBe('idle'))
+      expect((await finished).status).toBe('idle')
+      expect((await created.read(cwd, 'old-200')).status).toBe('idle')
       const saved = JSON.parse(await readFile(file, 'utf8')) as CodingSession[]
       expect(saved).toHaveLength(200)
       expect(saved.find(({ id }) => id === 'old-200')?.messages).toHaveLength(10_000)

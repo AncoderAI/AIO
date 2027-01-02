@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { HeadlessStartRequests } from '../../research/tauri-spike/headless/headless-start-requests'
+import { AdaptiveCapacityController } from '../../research/tauri-spike/platform/adaptive-capacity'
 import type { HeadlessJob } from '../../src/types/api'
 
 const started: HeadlessJob = { id: 'job-1', pluginId: 'omp', status: 'running', text: '' }
@@ -14,6 +15,26 @@ describe('headless start receipts', () => {
     await Promise.resolve()
     expect(requests.read(requestId)).toEqual({ job: started })
     expect(() => requests.read(requestId)).toThrow('unavailable')
+  })
+
+  it('reports only its own wait for capacity and clears it when cancelled', async () => {
+    const requests = new HeadlessStartRequests()
+    const pool = new AdaptiveCapacityController({ getAutomatic: () => false, getConfiguredLimit: () => 1 })
+    const active = await pool.acquire({ projectId: 'owner' })
+    const queued = requests.start(async signal => {
+      const slot = await pool.acquire({ projectId: 'queued', signal })
+      slot.release()
+      return started
+    })
+    const other = requests.start(() => Promise.resolve(started))
+    const waiting = (signal: AbortSignal) => pool.isWaiting(signal)
+    expect(requests.read(queued.requestId, waiting)).toEqual({ pending: true, queued: true })
+    expect(requests.read(other.requestId, waiting)).toEqual({ pending: true })
+    requests.cancel(queued.requestId)
+    expect(pool.stats().pendingCount).toBe(0)
+    active.release()
+    pool.close()
+    requests.close()
   })
 
   it('cancels a waiting start without admitting it', async () => {
