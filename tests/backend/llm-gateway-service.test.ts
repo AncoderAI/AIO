@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { build } from 'esbuild'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
 import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
@@ -409,6 +411,222 @@ describe('LLM gateway service', () => {
     }
   })
 
+  it('passes the workbench PID and notifies listeners of an unexpected runtime exit', async () => {
+    const { directory, service } = await tempService()
+    await writeFile(join(directory, 'gateway-runtime.cjs'), [
+      `if (process.env.AIO_GATEWAY_PARENT_PID !== '${process.pid}') process.exit(1)`,
+      `process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }) + '\\n')`,
+      'setTimeout(() => process.exit(17), 100)',
+    ].join('\n'))
+    await service.saveConfig({
+      port: 0,
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    })
+    const stopped = new Promise<void>((resolve) => {
+      const off = service.onChanged((status) => {
+        if (status.phase !== 'stopped') return
+        off()
+        resolve()
+      })
+    })
+    try {
+      expect((await service.start()).phase).toBe('running')
+      await stopped
+      expect(service.status()).toMatchObject({ phase: 'stopped', error: 'Gateway exited unexpectedly (17)' })
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('reopens the gateway after an unexpected exit while AIO is open', async () => {
+    const { directory } = await tempService()
+    const runsFile = join(directory, 'runs.txt')
+    const fake = join(directory, 'gateway-runtime.cjs')
+    await writeFile(fake, [
+      "const { existsSync, readFileSync, writeFileSync } = require('node:fs')",
+      `const runsFile = ${JSON.stringify(runsFile)}`,
+      "const runs = existsSync(runsFile) ? Number(readFileSync(runsFile, 'utf8')) : 0",
+      'writeFileSync(runsFile, String(runs + 1))',
+      "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3427, url: 'http://127.0.0.1:3427' }) + '\\n')",
+      'if (runs === 0) setTimeout(() => process.exit(17), 60)',
+      'else setInterval(() => undefined, 1000)',
+    ].join('\n'))
+    const onRestarted = vi.fn()
+    const service = new LlmGatewayService(directory, directory, undefined, {
+      initialDelayMs: 40,
+      maxDelayMs: 80,
+      stableMs: 5_000,
+      onRestarted,
+    })
+    await service.saveConfig({
+      port: 0,
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    })
+    let sawStopped = false
+    const reopened = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { off(); reject(new Error('Gateway was not reopened')) }, 5_000)
+      const off = service.onChanged((status) => {
+        if (status.phase === 'stopped') sawStopped = true
+        else if (sawStopped && status.phase === 'running') {
+          clearTimeout(timer)
+          off()
+          resolve()
+        }
+      })
+    })
+    try {
+      expect((await service.start()).phase).toBe('running')
+      await reopened
+      expect(Number(await readFile(runsFile, 'utf8'))).toBe(2)
+      expect(service.status()).toMatchObject({ phase: 'running' })
+      expect(service.status().error).toBeUndefined()
+      expect(onRestarted).toHaveBeenCalledOnce()
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('keeps reopening after a restart attempt fails before it is ready', async () => {
+    const { directory } = await tempService()
+    const runsFile = join(directory, 'runs.txt')
+    const fake = join(directory, 'gateway-runtime.cjs')
+    await writeFile(fake, [
+      "const { existsSync, readFileSync, writeFileSync } = require('node:fs')",
+      `const runsFile = ${JSON.stringify(runsFile)}`,
+      "const runs = existsSync(runsFile) ? Number(readFileSync(runsFile, 'utf8')) : 0",
+      'writeFileSync(runsFile, String(runs + 1))',
+      "if (runs === 1) { process.stderr.write('transient start failure\\n'); process.exit(1) }",
+      "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3428, url: 'http://127.0.0.1:3428' }) + '\\n')",
+      'if (runs === 0) setTimeout(() => process.exit(17), 60)',
+      'else setInterval(() => undefined, 1000)',
+    ].join('\n'))
+    const service = new LlmGatewayService(directory, directory, undefined, {
+      initialDelayMs: 30,
+      maxDelayMs: 60,
+      stableMs: 5_000,
+    })
+    await service.saveConfig({
+      port: 0,
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    })
+    let interrupted = false
+    const reopened = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => { off(); reject(new Error('Gateway was not reopened after retry')) }, 5_000)
+      const off = service.onChanged((status) => {
+        if (status.phase === 'stopped' || status.phase === 'failed') interrupted = true
+        else if (interrupted && status.phase === 'running') {
+          clearTimeout(timer)
+          off()
+          resolve()
+        }
+      })
+    })
+    try {
+      expect((await service.start()).phase).toBe('running')
+      await reopened
+      expect(Number(await readFile(runsFile, 'utf8'))).toBe(3)
+      expect(service.status().phase).toBe('running')
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('does not reopen the gateway after an explicit stop', async () => {
+    const { directory } = await tempService()
+    const runsFile = join(directory, 'runs.txt')
+    const fake = join(directory, 'gateway-runtime.cjs')
+    await writeFile(fake, [
+      "const { existsSync, readFileSync, writeFileSync } = require('node:fs')",
+      `const runsFile = ${JSON.stringify(runsFile)}`,
+      "const runs = existsSync(runsFile) ? Number(readFileSync(runsFile, 'utf8')) : 0",
+      'writeFileSync(runsFile, String(runs + 1))',
+      "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3429, url: 'http://127.0.0.1:3429' }) + '\\n')",
+      'setInterval(() => undefined, 1000)',
+    ].join('\n'))
+    const service = new LlmGatewayService(directory, directory, undefined, {
+      initialDelayMs: 30,
+      maxDelayMs: 60,
+    })
+    await service.saveConfig({
+      port: 0,
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    })
+    try {
+      await service.start()
+      await service.stop()
+      await new Promise((resolve) => setTimeout(resolve, 180))
+      expect(Number(await readFile(runsFile, 'utf8'))).toBe(1)
+      expect(service.status().phase).toBe('stopped')
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('cancels a pending reopen when AIO closes', async () => {
+    const { directory } = await tempService()
+    const runsFile = join(directory, 'runs.txt')
+    const fake = join(directory, 'gateway-runtime.cjs')
+    await writeFile(fake, [
+      "const { existsSync, readFileSync, writeFileSync } = require('node:fs')",
+      `const runsFile = ${JSON.stringify(runsFile)}`,
+      "const runs = existsSync(runsFile) ? Number(readFileSync(runsFile, 'utf8')) : 0",
+      'writeFileSync(runsFile, String(runs + 1))',
+      "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3430, url: 'http://127.0.0.1:3430' }) + '\\n')",
+      'setInterval(() => undefined, 1000)',
+      'setTimeout(() => process.exit(17), 40)',
+    ].join('\n'))
+    const service = new LlmGatewayService(directory, directory, undefined, {
+      initialDelayMs: 150,
+      maxDelayMs: 300,
+    })
+    await service.saveConfig({
+      port: 0,
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    })
+    const stopped = new Promise<void>((resolve) => {
+      const off = service.onChanged((status) => {
+        if (status.phase !== 'stopped') return
+        off()
+        resolve()
+      })
+    })
+    try {
+      expect((await service.start()).phase).toBe('running')
+      await stopped
+      await service.dispose()
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      expect(Number(await readFile(runsFile, 'utf8'))).toBe(1)
+      expect(service.status().phase).toBe('stopped')
+    } finally {
+      await service.dispose()
+    }
+  })
+
+  it('closes the listening runtime when its workbench PID is gone', async () => {
+    const { directory } = await tempService()
+    await buildGatewayRuntime(directory)
+    const config = join(directory, 'config.json')
+    await writeFile(config, JSON.stringify({
+      port: 0,
+      tokenEnv: 'AIO_GATEWAY_TEST_TOKEN',
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    }))
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      join(directory, 'gateway-runtime.cjs'), '--config', config, '--watch-config',
+    ], {
+      env: { ...process.env, AIO_GATEWAY_PARENT_PID: '2147483647', AIO_GATEWAY_TEST_TOKEN: '0123456789abcdef' },
+      windowsHide: true,
+      timeout: 8_000,
+    })
+    expect(JSON.parse(stdout).port).toBeGreaterThan(0)
+  }, 10_000)
+
   it('reports a gateway that exits before it is ready', async () => {
     const { directory, service } = await tempService()
     const fake = join(directory, 'gateway-runtime.cjs')
@@ -424,6 +642,7 @@ describe('LLM gateway service', () => {
       await expect(service.start()).rejects.toThrow(/missing driver/)
       expect(service.status().phase).toBe('failed')
     } finally {
+      await service.dispose()
       delete process.env.AIO_GATEWAY_TEST_TOKEN
     }
   })

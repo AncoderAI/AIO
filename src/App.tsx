@@ -52,6 +52,7 @@ import { useBrowserAnnotations } from '@/hooks/useBrowserAnnotations'
 import { useDualWorkspaceLayout } from '@/hooks/useDualWorkspaceLayout'
 import { useExtensionUi } from '@/hooks/useExtensionUi'
 import { useGatewayAgentModels } from '@/hooks/useGatewayAgentModels'
+import { showGatewayAlert } from '@/lib/gateway-alert'
 import { INSPECTOR_DEFAULT, INSPECTOR_MIN, TERMINAL_DEFAULT, TERMINAL_MIN, usePanelLayout } from '@/hooks/usePanelLayout'
 import { usePluginSkills } from '@/hooks/usePluginSkills'
 import { useProviderCatalog } from '@/hooks/useProviderCatalog'
@@ -191,6 +192,7 @@ export default function App() {
   const bridge = hasBridge() ? window.prime : null
   const projectResources = useMemo(() => bridge?.plugins.resources, [bridge])
   const gatewayModels = useGatewayAgentModels(bridge)
+  const gatewayAlert = showGatewayAlert(gatewayModels.status, gatewayModels.config)
   const initialProject = bridge ? undefined : SAMPLE_PROJECTS[0]
   const initialSession = bridge ? undefined : SAMPLE_SESSIONS[0]
   const [projects, setProjects] = useState<ProjectRecord[]>(() => bridge ? [] : SAMPLE_PROJECTS)
@@ -2021,7 +2023,16 @@ export default function App() {
       <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(subscriptionsOpen ? null : 'subscriptions') }}><Wallet size={17} /></IconButton>
       {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(worktreeTrashOpen ? null : 'trash') }}><Trash2 size={17} /></IconButton> : null}
       <IconButton id="workbench-usage-button" label={t('usage.title')} className={activeRailView === 'usage' ? 'is-active' : ''} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
-      <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={activeRailView === 'gateway' ? 'is-active' : ''} aria-current={activeRailView === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
+      <IconButton
+        id="workbench-gateway-button"
+        label={t(gatewayAlert ? 'gateway.navStopped' : 'gateway.title')}
+        className={activeRailView === 'gateway' ? 'is-active' : ''}
+        aria-current={activeRailView === 'gateway' ? 'page' : undefined}
+        onClick={() => setView('gateway')}
+      >
+        <Network size={17} />
+        {gatewayAlert && <span className="gateway-alert-dot" data-testid="gateway-alert-dot" aria-hidden="true" />}
+      </IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={activeRailView === 'settings' ? 'is-active' : ''} aria-current={activeRailView === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
     <div className="workbench-content" inert={railPage !== null || undefined}>

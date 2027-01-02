@@ -61,7 +61,7 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
-  it('keeps the rail interactive when opening, switching, and dismissing full-page overlays', async () => {
+  function stubRailBridge(gateway?: object) {
     const empty = async () => []
     const subscribe = () => () => undefined
     vi.stubGlobal('__TAURI__', {
@@ -69,6 +69,7 @@ describe('app keyboard shortcuts lifecycle', () => {
       event: { listen: async () => () => undefined },
     })
     vi.stubGlobal('prime', {
+      gateway,
       app: { getMeta: async () => ({ platform: 'win32', harnesses: { omp: { path: '/omp' } } }) },
       settings: { get: async () => ({ ...DEFAULT_SETTINGS, locale: 'en', onboardingCompleted: true }) },
       projects: { list: empty, listTrashedAgentWorktrees: empty },
@@ -89,6 +90,51 @@ describe('app keyboard shortcuts lifecycle', () => {
       subscriptions: { list: empty },
       terminal: {},
     })
+  }
+
+  it('updates the gateway alert and accessible label on gateway changes', async () => {
+    let phase = 'stopped'
+    let configured = false
+    let notify: ((status: { phase: string }) => void) | undefined
+    stubRailBridge({
+      status: async () => ({ phase }),
+      config: async () => configured
+        ? { upstreams: [{ id: 'p', baseURL: 'https://p.test' }], routes: { demo: [{ provider: 'p', model: 'm' }] } }
+        : { upstreams: [], routes: {} },
+      agents: async () => null,
+      onChanged(callback: typeof notify) {
+        notify = callback
+        return () => { notify = undefined }
+      },
+    })
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    try {
+      await act(async () => root.render(<App />))
+      const button = container.querySelector<HTMLButtonElement>('#workbench-gateway-button')!
+      const dot = () => button.querySelector('[data-testid="gateway-alert-dot"]')
+      expect(dot()).toBeNull()
+      configured = true
+      await act(async () => notify?.({ phase }))
+      expect(dot()?.getAttribute('aria-hidden')).toBe('true')
+      expect(button.getAttribute('aria-label')).toBe('LLM Gateway is stopped')
+      expect(button.title).toBe('LLM Gateway is stopped')
+      phase = 'running'
+      await act(async () => notify?.({ phase }))
+      expect(dot()).toBeNull()
+      expect(button.title).toBe('LLM Gateway')
+      phase = 'stopped'
+      await act(async () => notify?.({ phase }))
+      expect(dot()).not.toBeNull()
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps the rail interactive when opening, switching, and dismissing full-page overlays', async () => {
+    stubRailBridge()
     const container = document.body.appendChild(document.createElement('div'))
     const root = createRoot(container)
     const sidebarToggle = '[data-testid="sidebar-hover-trigger"]'

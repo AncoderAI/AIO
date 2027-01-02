@@ -404,9 +404,25 @@ async function main() {
   if (!config) throw new Error('gateway requires --config <path>')
   const gateway = await runGateway({ config, trace: value('--routing-trace'), watch: args.includes('--watch-config') })
   process.stdout.write(`${JSON.stringify(gateway.address)}\n`)
-  const stop = () => { void gateway.close().finally(() => process.exit(0)) }
+  let stopping = false
+  const stop = () => {
+    if (stopping) return
+    stopping = true
+    void gateway.close().finally(() => process.exit(0))
+  }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  const parentPid = Number(process.env.AIO_GATEWAY_PARENT_PID)
+  if (Number.isInteger(parentPid) && parentPid > 0 && parentPid <= 0x7fffffff) {
+    setInterval(() => {
+      try {
+        process.kill(parentPid, 0)
+      } catch (error) {
+        // Permission errors do not mean the workbench has exited.
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') stop()
+      }
+    }, 2_000).unref()
+  }
 }
 
 if (process.argv[1] && /gateway-runtime\.(?:[cm]?js|ts)$/.test(process.argv[1])) {

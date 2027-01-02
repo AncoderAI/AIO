@@ -2395,7 +2395,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const projectSearch = new ProjectSearchService((rootValue) => authorizedCwd(context, rootValue))
   const desktopIdes = new DesktopIdeService((rootValue) => authorizedCwd(context, rootValue))
   const gateway = new LlmGatewayService(appDataPath, resourceRoot, async (): Promise<string | undefined> =>
-    (await gatewayAgents.state()).claude.model)
+    (await gatewayAgents.state()).claude.model, {
+    onRestarted: () => gatewayAgents.refresh()
+      .then(() => undefined)
+      .catch((error) => diagnostic(`[workbench-service] gateway agent refresh: ${errorMessage(error)}`)),
+  })
   gateway.onChanged((status) => emit({ event: 'gateway:changed', payload: status }))
   const gatewayAgents = new GatewayAgentConfig({
     appDataPath,

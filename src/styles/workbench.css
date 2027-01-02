@@ -7,6 +7,8 @@
 .app-shell[data-platform='darwin']:not([data-native-titlebar]) .sidebar-rail { padding-top: 32px; }
 .sidebar-rail > .icon-button, .sidebar-rail .long-run-panel__trigger--rail { width: 32px; height: 32px; }
 .sidebar-rail > #workbench-memory-button { margin-top: auto; }
+.sidebar-rail > #workbench-gateway-button { position: relative; }
+.gateway-alert-dot { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 0 1px var(--canvas); pointer-events: none; }
 .sidebar-rail > .icon-button:disabled { opacity: .5; }
 .app-shell:has(.workbench-files-pane) { --files-pane-width: clamp(var(--files-pane-min-width, 120px), var(--files-pane-user-width, 220px), max(var(--files-pane-min-width, 120px), calc(100vw - var(--sidebar-rail-width) - var(--files-dock-sidebar-width) - var(--project-tools-width, 0px) - 80px))); }
 .app-shell:has(.workbench-files-pane):has(.auto-hide-panel--sidebar:not([data-collapsed])) { --files-dock-sidebar-width: 280px; }

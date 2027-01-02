@@ -43,6 +43,9 @@ const MAX_TRACE_ENTRIES = 500
 const STDERR_LIMIT = 16 * 1024
 const START_TIMEOUT_MS = 15_000
 const PROBE_TIMEOUT_MS = 20_000
+const RESTART_INITIAL_DELAY_MS = 2_000
+const RESTART_MAX_DELAY_MS = 30_000
+const RESTART_STABLE_MS = 30_000
 const DEFAULT_TOKEN_ENV = 'AIO_GATEWAY_TOKEN'
 const STRATEGIES: Readonly<Record<LlmGatewayStrategy, true>> = { order: true, rotate: true }
 const AUTO_SWITCH_STRATEGIES: Readonly<Record<LlmGatewayAutoSwitchStrategy, true>> = { health: true, balanced: true, rotate: true }
@@ -51,6 +54,13 @@ const DRIVERS: Readonly<Record<string, true>> = { 'openai-compatible': true, 'an
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PROVIDER_ID = /^[a-z0-9][a-z0-9._-]*$/
 export const CLAUDE_TERMINAL_ROUTE = 'aio-claude-terminal'
+
+export interface LlmGatewayRestartOptions {
+  initialDelayMs?: number
+  maxDelayMs?: number
+  stableMs?: number
+  onRestarted?: () => void | Promise<void>
+}
 
 /**
  * Tauri hands the sidecar its resource root as an extended-length Windows path
@@ -379,11 +389,25 @@ export class LlmGatewayService {
   #autoLastChangeAt?: number
   #autoLastChanged: string[] = []
   #autoError?: string
+  #desired = false
+  #disposed = false
+  #intent = 0
+  #restartTimer?: ReturnType<typeof setTimeout>
+  #stableTimer?: ReturnType<typeof setTimeout>
+  #restartAttempt = 0
+  readonly #restartInitialDelayMs: number
+  readonly #restartMaxDelayMs: number
+  readonly #restartStableMs: number
+  readonly #onRestarted?: () => void | Promise<void>
 
-  constructor(appDataPath: string, resourceRoot: string, private readonly claudeRoute?: () => Promise<string | undefined>) {
+  constructor(appDataPath: string, resourceRoot: string, private readonly claudeRoute?: () => Promise<string | undefined>, restart: LlmGatewayRestartOptions = {}) {
     const appData = stripWindowsExtendedPath(appDataPath)
     const resources = stripWindowsExtendedPath(resourceRoot)
     if (!isAbsolute(appData) || !isAbsolute(resources)) throw new TypeError('Gateway paths must be absolute')
+    this.#restartInitialDelayMs = Math.max(0, restart.initialDelayMs ?? RESTART_INITIAL_DELAY_MS)
+    this.#restartMaxDelayMs = Math.max(this.#restartInitialDelayMs, restart.maxDelayMs ?? RESTART_MAX_DELAY_MS)
+    this.#restartStableMs = Math.max(0, restart.stableMs ?? RESTART_STABLE_MS)
+    this.#onRestarted = restart.onRestarted
     this.#resourceRoot = resources
     this.configPath = resolve(appData, 'llm-gateway.json')
     this.runtimeConfigPath = resolve(appData, 'llm-gateway.runtime.json')
@@ -441,18 +465,23 @@ export class LlmGatewayService {
 
   async start(): Promise<LlmGatewayStatus> {
     if (this.#status.phase === 'running' || this.#status.phase === 'starting') return this.status()
+    const intent = ++this.#intent
+    this.#clearRestartTimer()
     let config = await this.#loadConfig()
     if (!config.upstreams.length) throw new Error('Add at least one provider before starting the gateway')
     if (!Object.keys(withGatewayAutoGroups(config).routes).length) throw new Error('Add at least one routing group before starting the gateway')
+    if (this.#intent !== intent) return this.status()
     const preferredPort = config.port ?? DEFAULT_GATEWAY_PORT
     let portFallbackFrom: number | undefined
     if (preferredPort > 0 && !(await portAvailable(preferredPort))) {
       const fallback = await findFreePort(preferredPort + 1)
+      if (this.#intent !== intent) return this.status()
       config = { ...config, port: fallback }
       portFallbackFrom = preferredPort
       this.#config = config
       await this.#writeConfig(config)
     }
+    if (this.#intent !== intent) return this.status()
     const { env: keyEnv } = runtimeGatewayConfig(config)
     const runtime = this.#gatewayRuntime()
     if (!this.#runtimeAvailable()) throw new Error('AIO gateway runtime was not found')
@@ -465,9 +494,11 @@ export class LlmGatewayService {
       await this.#writeConfig(this.#config)
       this.#generatedToken = token
     }
+    if (this.#intent !== intent || this.#disposed) return this.status()
     this.#tokenEnv = tokenEnv
     this.#configuredPort = config.port ?? DEFAULT_GATEWAY_PORT
     this.#stderr = ''
+    this.#clearStableTimer()
     this.#setStatus({
       ...this.#status,
       phase: 'starting',
@@ -483,7 +514,7 @@ export class LlmGatewayService {
     const preload = `await import(${JSON.stringify(observer)}).catch(() => {})`
     const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, runtime, 'gateway', '--config', this.runtimeConfigPath, '--routing-trace', this.tracePath, '--watch-config'], {
       cwd: this.#resourceRoot,
-      env: { ...process.env, ...keyEnv, [tokenEnv]: token },
+      env: { ...process.env, ...keyEnv, [tokenEnv]: token, AIO_GATEWAY_PARENT_PID: String(process.pid) },
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -496,14 +527,20 @@ export class LlmGatewayService {
       if (this.#child !== child) return
       this.#child = undefined
       this.#stopAutoSwitch()
+      this.#clearStableTimer()
       const failed = this.#status.phase === 'starting'
       this.#setStatus({
         ...this.#status,
         phase: failed ? 'failed' : 'stopped',
         url: undefined,
         pid: undefined,
-        error: failed ? this.#stderr.trim() || `Gateway exited before it was ready (${signal ?? code ?? 'unknown'})` : undefined,
+        port: undefined,
+        startedAt: undefined,
+        error: failed
+          ? this.#stderr.trim() || `Gateway exited before it was ready (${signal ?? code ?? 'unknown'})`
+          : `Gateway exited unexpectedly (${signal ?? code ?? 'unknown'})`,
       })
+      if (this.#desired && !this.#disposed) this.#scheduleRestart()
     })
     const address = await this.#readAddress(child).catch(async (error) => {
       if (child.exitCode === null && child.signalCode === null) {
@@ -519,6 +556,14 @@ export class LlmGatewayService {
       }
       throw error
     })
+    if (this.#intent !== intent || this.#disposed) {
+      if (this.#child === child) {
+        this.#child = undefined
+        child.kill()
+      }
+      return this.status()
+    }
+    this.#desired = true
     this.#setStatus({
       ...this.#status,
       phase: 'running',
@@ -528,11 +573,17 @@ export class LlmGatewayService {
       startedAt: Date.now(),
       error: undefined,
     })
+    this.#scheduleStableReset()
     this.#syncAutoSwitch()
     return this.status()
   }
 
   async stop(): Promise<LlmGatewayStatus> {
+    this.#desired = false
+    this.#intent += 1
+    this.#clearRestartTimer()
+    this.#clearStableTimer()
+    this.#restartAttempt = 0
     const child = this.#child
     this.#stopAutoSwitch()
     if (child) {
@@ -647,8 +698,71 @@ export class LlmGatewayService {
   }
 
   async dispose(): Promise<void> {
+    this.#disposed = true
+    this.#desired = false
+    this.#intent += 1
+    this.#clearRestartTimer()
+    this.#clearStableTimer()
     await this.stop()
     this.#listeners.clear()
+  }
+
+  #clearRestartTimer(): void {
+    if (this.#restartTimer) clearTimeout(this.#restartTimer)
+    this.#restartTimer = undefined
+  }
+
+  #clearStableTimer(): void {
+    if (this.#stableTimer) clearTimeout(this.#stableTimer)
+    this.#stableTimer = undefined
+  }
+
+  #scheduleStableReset(): void {
+    this.#clearStableTimer()
+    if (this.#restartStableMs <= 0) {
+      this.#restartAttempt = 0
+      return
+    }
+    this.#stableTimer = setTimeout(() => {
+      this.#stableTimer = undefined
+      if (this.#status.phase === 'running') this.#restartAttempt = 0
+    }, this.#restartStableMs)
+    this.#stableTimer.unref?.()
+  }
+
+  #scheduleRestart(): void {
+    if (!this.#desired || this.#disposed || this.#restartTimer) return
+    if (this.#status.phase === 'running' || this.#status.phase === 'starting') return
+    const exponent = Math.min(this.#restartAttempt, 16)
+    const delay = Math.min(this.#restartMaxDelayMs, this.#restartInitialDelayMs * 2 ** exponent)
+    this.#restartAttempt += 1
+    this.#restartTimer = setTimeout(() => {
+      this.#restartTimer = undefined
+      void this.#restartAfterExit()
+    }, delay)
+    this.#restartTimer.unref?.()
+  }
+
+  async #restartAfterExit(): Promise<void> {
+    if (!this.#desired || this.#disposed) return
+    if (this.#status.phase === 'running' || this.#status.phase === 'starting') return
+    try {
+      const status = await this.start()
+      if (!this.#desired || this.#disposed || status.phase !== 'running') return
+      try {
+        await this.#onRestarted?.()
+      } catch {
+        /* A restart hook cannot break gateway supervision. */
+      }
+    } catch (error) {
+      if (!this.#desired || this.#disposed) return
+      const message = error instanceof Error ? error.message : String(error)
+      if (/^Add at least one (provider|routing group)/.test(message)) {
+        this.#desired = false
+        return
+      }
+      this.#scheduleRestart()
+    }
   }
 
   #autoSwitchStatus(): LlmGatewayAutoSwitchStatus | undefined {
