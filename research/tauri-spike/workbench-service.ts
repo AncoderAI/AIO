@@ -3712,7 +3712,7 @@ After context compaction or a restart, use task-list --json to find your existin
     waitForShutdown('Bot conversation checkpoint', context.botConversations.flush(), 1_200, shutdownDeadline),
     waitForShutdown('launch ledger close', context.launchLedger.close(), 1_200, shutdownDeadline),
     waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),
-    waitForShutdown('scheduled task cleanup', scheduledTaskCleanup, 1_800, shutdownDeadline),
+    waitForShutdown('scheduled task cleanup', scheduledTaskCleanup, SHUTDOWN_BUDGET_MS, shutdownDeadline - 600),
   ])
   const closed = await waitForShutdown('workspace store shutdown', context.store.beginShutdown(), 600, shutdownDeadline)
   if (!writesFinished || !botControlStopped || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')

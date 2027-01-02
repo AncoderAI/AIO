@@ -29,6 +29,8 @@ pub const CHILD: &str = "--aio-plugin-probe-child-v1";
 pub const LIMIT: Duration = Duration::from_secs(15);
 const IMAGE: &str = "probe.exe";
 const LOCK: &str = "running.lock";
+const CLEAN_BUDGET: Duration = Duration::from_millis(500);
+const CLEAN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
@@ -177,14 +179,42 @@ impl Scratch {
     }
 
     fn clean(&self) -> io::Result<()> {
+        let deadline = Instant::now() + CLEAN_BUDGET;
+        let mut first = None;
         for name in [plugin_review::INPUT, LOCK, IMAGE] {
-            if let Err(e) = fs::remove_file(self.0.join(name)) {
-                if e.kind() != io::ErrorKind::NotFound {
-                    return Err(e);
-                }
+            if let Err(error) = remove(&self.0.join(name), false, deadline) {
+                first.get_or_insert(error);
             }
         }
-        fs::remove_dir(&self.0)
+        if let Err(error) = remove(&self.0, true, deadline) {
+            first.get_or_insert(error);
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+fn remove(path: &Path, dir: bool, deadline: Instant) -> io::Result<()> {
+    loop {
+        let result = if dir {
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error)
+                if matches!(error.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline =>
+            {
+                thread::sleep(CLEAN_RETRY_DELAY);
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("remove {}: {error}", path.display()),
+                ));
+            }
+        }
     }
 }
 
@@ -494,13 +524,25 @@ pub fn sandbox(
     let sid = Sid::create(&name)?;
     let result = Scratch::new(&name).and_then(|dir| {
         let result = supervise(&dir, &sid, input, deadline, review);
-        dir.clean()?;
-        result
+        match (result, dir.clean()) {
+            (Ok(line), Ok(())) => Ok(line),
+            (Err(primary), Ok(())) => Err(primary),
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            (Err(primary), Err(cleanup)) => Err(io::Error::new(
+                primary.kind(),
+                format!("{primary}; cleanup failed: {cleanup}"),
+            )),
+        }
     });
     let hr = unsafe { DeleteAppContainerProfile(sid.1.as_ptr()) };
-    if hr != 0 {
-        return Err(io::Error::other(format!("delete AppContainer: {hr:#x}")));
-    }
+    let result = match (result, hr) {
+        (result, 0) => result,
+        (Ok(_), hr) => Err(io::Error::other(format!("delete AppContainer: {hr:#x}"))),
+        (Err(primary), hr) => Err(io::Error::new(
+            primary.kind(),
+            format!("{primary}; delete AppContainer: {hr:#x}"),
+        )),
+    };
     let line = result?;
     if review.is_some() && cancelled(input, Duration::ZERO)? {
         return Err(io::ErrorKind::Interrupted.into());
@@ -509,4 +551,75 @@ pub fn sandbox(
         return Err(io::ErrorKind::TimedOut.into());
     }
     publish(&line)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{
+        os::windows::fs::OpenOptionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    fn scratch() -> Scratch {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "aio.probe.test.{}.{}.{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        Scratch::new(&name).unwrap()
+    }
+
+    fn exclusive(path: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn clean_retries_sharing_violation_until_handle_closes() {
+        let dir = scratch();
+        let path = dir.0.join(LOCK);
+        let handle = exclusive(&path);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(handle);
+        });
+
+        dir.clean().unwrap();
+        releaser.join().unwrap();
+        assert!(!path.try_exists().unwrap());
+        assert!(!dir.0.try_exists().unwrap());
+    }
+
+    #[test]
+    fn clean_reports_persistent_sharing_violation_with_path() {
+        let dir = scratch();
+        let path = dir.0.join(LOCK);
+        let handle = exclusive(&path);
+        let started = Instant::now();
+
+        let error = dir.clean().unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cleanup retry budget exceeded: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.to_string().contains(path.to_string_lossy().as_ref()),
+            "error does not name {path:?}: {error}"
+        );
+
+        drop(handle);
+        dir.clean().unwrap();
+        assert!(!dir.0.try_exists().unwrap());
+    }
 }

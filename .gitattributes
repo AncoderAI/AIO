@@ -7,3 +7,6 @@ playwright.config.ts text eol=lf
 vitest.config.ts text eol=lf
 tests/release-scripts.test.ts text eol=lf
 .github/workflows/*.yml text eol=lf
+scripts/plugin-p8/** text eol=lf
+research/tauri-spike/plugin-sdk/** text eol=lf
+*.SHA256SUMS.txt text eol=lf
