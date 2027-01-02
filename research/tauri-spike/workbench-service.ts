@@ -205,7 +205,6 @@ interface ServiceContext {
 // native desktop frame limit.
 const MAX_WIRE_LINE_BYTES = 8 * 1024 * 1024
 const MAX_PROJECT_FILE_ENTRIES = 50_000
-const MAX_PROJECT_DIRECTORY_ENTRIES = 5_000
 // The desktop host force-stops this service after nine seconds.
 const SHUTDOWN_BUDGET_MS = 8_000
 const IGNORED_PROJECT_DIRECTORIES = new Set(['.git', 'node_modules', 'vendor', 'out', 'dist', 'build', 'release', 'coverage', '.next', '.venv'])
@@ -291,13 +290,13 @@ function errorMessage(error: unknown): string {
 }
 function unavailable(channel: string): never { throw new Error(`${channel} is not available in the Tauri workbench yet`) }
 
-async function visibleProjectChildren(directory: string) {
+async function visibleProjectChildren(directory: string, mode: 'browse' | 'scan') {
   try {
     const children = await readdir(directory, { withFileTypes: true })
     return children
       .filter((entry) => !entry.isSymbolicLink()
         && (entry.isDirectory() || entry.isFile())
-        && !(entry.isDirectory() && IGNORED_PROJECT_DIRECTORIES.has(entry.name)))
+        && !(mode === 'scan' && entry.isDirectory() && IGNORED_PROJECT_DIRECTORIES.has(entry.name)))
       .sort((left, right) => Number(right.isDirectory()) - Number(left.isDirectory()) || left.name.localeCompare(right.name))
   } catch { return null }
 }
@@ -311,13 +310,13 @@ async function listProjectDirectory(context: ServiceContext, rootValue: unknown,
   const root = await authorizedCwd(context, requireString(rootValue, 'project root', { min: 1, max: 4_096 }))
   const directory = await authorizedCwd(context, requireString(directoryValue, 'project directory', { min: 1, max: 4_096 }))
   if (!isPathWithin(root, directory) && root !== directory) throw new TypeError('directory must be inside project root')
-  const children = await visibleProjectChildren(directory)
+  const children = await visibleProjectChildren(directory, 'browse')
   if (!children) return { entries: [], skipped: 1, truncated: false }
-  const entries: ProjectFileEntry[] = children.slice(0, MAX_PROJECT_DIRECTORY_ENTRIES).map((entry) => ({
+  const entries: ProjectFileEntry[] = children.map((entry) => ({
     path: relativeProjectPath(root, resolve(directory, entry.name)),
     type: entry.isDirectory() ? 'directory' : 'file',
   }))
-  return { entries, skipped: 0, truncated: children.length > entries.length }
+  return { entries, skipped: 0, truncated: false }
 }
 
 async function listProjectFiles(context: ServiceContext, rootValue: unknown): Promise<ProjectFileListing> {
@@ -326,7 +325,7 @@ async function listProjectFiles(context: ServiceContext, rootValue: unknown): Pr
   let skipped = 0
   const visit = async (directory: string): Promise<void> => {
     if (entries.length >= MAX_PROJECT_FILE_ENTRIES) return
-    const children = await visibleProjectChildren(directory)
+    const children = await visibleProjectChildren(directory, 'scan')
     if (!children) { skipped += 1; return }
     for (const entry of children) {
       if (entries.length >= MAX_PROJECT_FILE_ENTRIES) break
